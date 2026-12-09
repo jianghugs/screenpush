@@ -210,6 +210,7 @@ public class ApiServer {
         o.put("serial", Status.serial == null || Status.serial.isEmpty() ? Dev.serial(app) : Status.serial);
         o.put("model", Dev.model());
         o.put("consentCached", Status.projData != null);
+        o.put("consentReusable", Consent.reusable());
         o.put("serviceAlive", StreamService.INSTANCE != null);
         o.put("version", BuildConfig.VERSION_NAME);
         o.put("versionCode", BuildConfig.VERSION_CODE);
@@ -267,10 +268,14 @@ public class ApiServer {
         if (Status.projData == null) {
             // Android 14 起录屏授权结果是一次性的：每次推流会话都必须重新征得用户同意，
             // 不能提前缓存复用，因此屏幕源无法完全远程启动（摄像头源不受此限制）。
+            // Android 13 及以下缓存可复用；走到这里说明进程里没有缓存（没授权过，或进程重启过）。
             JSONObject e = err("need_projection_consent",
-                    "屏幕源每次推流都要在手机上确认系统录屏授权：请打开 App 点一次「开始推流」");
-            e.put("hint", "Android 14+ 系统限制，录屏授权不可缓存；摄像头源不需要录屏授权，但需前台操作");
+                    "屏幕源需要在手机上确认一次系统录屏授权：请打开 App 点一次「开始推流」");
+            e.put("hint", Consent.reusable()
+                    ? "Android 13 及以下：授权一次后，进程存活期间可远程反复 start/stop"
+                    : "Android 14+ 系统限制：每次推流会话都要重新授权，无法远程冷启动；摄像头源不需要录屏授权");
             e.put("requiresUserConsent", true);
+            e.put("consentReusable", Consent.reusable());
             return e;
         }
 
@@ -294,6 +299,13 @@ public class ApiServer {
             i.putExtra(StreamService.EXTRA_RC, Status.projRc);
             i.putExtra(StreamService.EXTRA_DATA, Status.projData);
             app.startForegroundService(i);
+        }
+
+        // Android 14+ 的 token 一次性，已交给服务，立刻清掉避免下次误用失效 token；
+        // Android 13 及以下保留缓存，供后续远程 start 复用（免再弹框）。
+        if (!Consent.reusable()) {
+            Status.projData = null;
+            Status.projRc = 0;
         }
 
         JSONObject o = new JSONObject();

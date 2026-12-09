@@ -42,9 +42,12 @@ curl -X POST http://<手机IP>:8866/api/v1/start -H 'Content-Type: application/j
 
 ## 二、前置条件（重要）
 
-- **录屏授权必须人工点一次，且每次起流都要点。** Android 的录屏授权框任何 App 都无法绕过，远程接口也一样。
-- Android 14 起系统不允许复用授权结果（Android 15 更严）：**每次**开始推流都要在系统弹窗里点「立即开始」，授权 token 无法缓存。旧版本那种「授权一次之后远程 start 不再弹框」在 Android 14+ 上已不成立。
-- 因此屏幕源**无法完全远程启动**：`POST /api/v1/start` 返回 **HTTP 409**，错误码 `need_projection_consent`，请在手机上点一次「开始推流」完成授权。
+- **录屏授权必须人工点一次。** Android 的录屏授权框任何 App 都无法绕过，远程接口也一样。
+- 能不能复用授权，取决于系统版本（本 App 自动识别）：
+  - **Android 13 及以下**：授权一次后，进程存活期间可在进程内复用——远程 `start/stop` 反复调用都不再弹框。
+  - **Android 14 / 15**：系统不允许复用授权结果，**每次**开始推流都要在系统弹窗里点「立即开始」，授权 token 用完即弃。
+- 因此 Android 14+ 上屏幕源**无法完全远程启动**：`POST /api/v1/start` 返回 **HTTP 409**，错误码 `need_projection_consent`，请在手机上点一次「开始推流」完成授权。Android 13 及以下在手机上授权过一次后，远程 `start` 可直接生效。
+- 无论哪个版本，授权 token 都绑定进程：**手机重启或 App 被系统杀掉后必须重新授权一次**，所以「屏幕源开机自启」不可能完全自动。
 - **摄像头源（source=back/front）不需要录屏授权**，不弹这个框；但仍只能前台操作——预览与编码共用同一路相机，远程 start 返回 **HTTP 409**，错误码 `need_foreground`。
 
 ---
@@ -91,6 +94,7 @@ curl http://<手机IP>:8866/api/v1/status
   "serial": "s8dakvqkz9t8voso",
   "model": "Redmi K40 Gaming",
   "consentCached": false,
+  "consentReusable": false,
   "serviceAlive": true,
   "version": "3.2",
   "versionCode": 8,
@@ -108,7 +112,8 @@ curl http://<手机IP>:8866/api/v1/status
 - `source` 视频源：`screen` / `back` / `front`
 - `serial` 设备序列号（与 adb devices 显示的一致，每台设备不同）
 - `model` 设备型号
-- `consentCached` 当前进程是否持有可用录屏授权；Android 14+ 起恒为 `false`（授权用完即弃，字段保留兼容）
+- `consentCached` 当前进程是否持有可用录屏授权：Android 13 及以下授权后为 `true`（可远程复用），Android 14+ 恒为 `false`（用完即弃，字段保留兼容）
+- `consentReusable` 本机系统是否允许复用录屏授权：Android 13 及以下 `true`，Android 14+ `false`
 - `serviceAlive` 推流服务是否存活
 
 ---
@@ -137,7 +142,7 @@ curl http://<手机IP>:8866/api/v1/status
 失败（未授权录屏）：
 
 ```json
-{"ok": false, "error": "need_projection_consent", "message": "屏幕源每次推流都要在手机上确认系统录屏授权：请打开 App 点一次「开始推流」", "requiresUserConsent": true}
+{"ok": false, "error": "need_projection_consent", "message": "屏幕源需要在手机上确认一次系统录屏授权：请打开 App 点一次「开始推流」", "requiresUserConsent": true, "consentReusable": false}
 ```
 
 ---
@@ -213,7 +218,7 @@ curl -X DELETE 'http://<手机IP>:8866/api/v1/targets?id=t2'
 
 ## 十、错误码
 
-- `need_projection_consent` (409) 屏幕源需要人工确认录屏授权（Android 14+ 每次起流都要确认），去手机点一次「开始推流」
+- `need_projection_consent` (409) 屏幕源需要人工确认录屏授权（Android 14+ 每次起流都要确认；Android 13 及以下仅需首次确认），去手机点一次「开始推流」
 - `no_url` (400) 没有推流地址
 - `target_not_found` (400) 指定的 target id 不存在
 - `empty_body` (400) 需要请求体但为空
@@ -226,5 +231,5 @@ curl -X DELETE 'http://<手机IP>:8866/api/v1/targets?id=t2'
 ## 十一、排查
 
 - 连不上：确认手机和电脑同一 Wi-Fi；确认 App 在运行（下拉通知里有「屏幕推流」常驻通知）。
-- `consentCached=false`：打开 App 点一次「开始推流」，弹框点「立即开始」。
+- `consentCached=false`：打开 App 点一次「开始推流」，弹框点「立即开始」。Android 13 及以下做完这一次，后续远程 `start` 就不必再弹框；Android 14+ 每次都要点。
 - 起流后没画面：看 `status.size` 是否出现尺寸；`lastError` 是否非空。

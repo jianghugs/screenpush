@@ -22,3 +22,6 @@ sb_small.png
 # 本地签名配置（不入库）
 keystore.properties
 *.jks
+
+# Windows/MSYS 控制台设备名，勿提交
+CON

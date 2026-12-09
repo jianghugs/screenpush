@@ -743,7 +743,9 @@ public class MainActivity extends Activity {
                     btnL2.setTypeface(null, Typeface.NORMAL);
                     st(btnL2, "\u70b9\u4e00\u4e0b\u5373\u53ef");
                     st(btnL3, "");
-                    st(tvHint, "\u63a8\u6d41\u4e2d\u518d\u70b9\u4e00\u6b21\u5373\u505c\u6b62\uff08\u5c4f\u5e55\u6e90\u6bcf\u6b21\u9700\u7cfb\u7edf\u786e\u8ba4\uff09");
+                    st(tvHint, Consent.reusable()
+                            ? "推流中再点一次即停止（屏幕源授权可复用）"
+                            : "推流中再点一次即停止（屏幕源每次需系统确认）");
                 }
                 String info = "";
                 if ("\u5df2\u505c\u6b62".equals(Status.state) || "\u5df2\u65ad\u5f00".equals(Status.state)
@@ -778,11 +780,17 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_AUDIO_PERM);
             return;
         }
-        // 录屏授权 token 一次性：Android 14 起同一个授权结果再用一次会被系统直接拒绝，
-        // Android 15 更严——每次推流会话都要重新征得用户同意。
-        // 所以这里不能复用缓存 token，必须每次都走系统授权弹窗。
-        Status.projData = null;
-        Status.projRc = 0;
+        // 录屏授权能否复用按系统版本分叉（见 Consent）：
+        // Android 13 及以下：token 可在进程内复用，有缓存就直接起流，不弹系统框；
+        // Android 14 起：一次会话一次授权，复用旧 token 会被拒或立刻 onStop，必须重新征得同意。
+        if (Consent.reusable() && Status.projData != null) {
+            startStream(Status.projRc, Status.projData);
+            return;
+        }
+        if (!Consent.reusable()) {
+            Status.projData = null;
+            Status.projRc = 0;
+        }
         askNotificationThenProjection();
     }
 
@@ -861,9 +869,12 @@ public class MainActivity extends Activity {
         i.putExtra(StreamService.EXTRA_SOURCE, t.source);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
 
-        // 授权 token 一次性，已交给 Service 使用，这里立刻从进程里清掉，避免下次误用失效 token
-        Status.projData = null;
-        Status.projRc = 0;
+        // Android 14+ 的 token 一次性，已交给 Service，立刻从进程里清掉避免下次误用失效 token；
+        // Android 13 及以下保留缓存，供远程 API start 复用（不必再弹框）。
+        if (!Consent.reusable()) {
+            Status.projData = null;
+            Status.projRc = 0;
+        }
 
         // 关键体验：点一下启动后立刻退到后台，让被推的内容露出来
         moveTaskToBack(true);
