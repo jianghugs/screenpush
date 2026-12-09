@@ -59,7 +59,9 @@
 
 ## 截图
 
-> 截图中的内网地址、设备号已隐去。
+> 截图中的内网地址、设备号已隐去。横竖屏各有对应布局。
+
+**横屏 · 两栏**
 
 | 主界面 · 摄像头待机（默认不出画面） | 目标列表 |
 |---|---|
@@ -72,6 +74,16 @@
 | 首次启动 · 开工准备 | 内置接口文档（App 内可看） |
 |---|---|
 | ![](docs/images/onboarding.jpg) | ![](docs/images/api-doc.jpg) |
+
+**竖屏 · 单栏**
+
+| 主界面 · 摄像头待机（默认不出画面） | 目标列表 |
+|---|---|
+| ![](docs/images/portrait-main.jpg) | ![](docs/images/portrait-targets.jpg) |
+
+| 编辑目标 | 首次启动 · 开工准备 |
+|---|---|
+| ![](docs/images/portrait-edit.jpg) | ![](docs/images/portrait-guide.jpg) |
 
 ---
 
