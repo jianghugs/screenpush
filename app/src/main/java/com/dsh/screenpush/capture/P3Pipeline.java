@@ -12,6 +12,7 @@ import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.WindowManager;
 
+import com.dsh.screenpush.Consent;
 import com.dsh.screenpush.Status;
 
 /**
@@ -58,6 +59,8 @@ public class P3Pipeline {
 
     private volatile boolean running = false;
     private volatile boolean rotating = false;
+    /** 主动 stop() 造成的 onStop 回调，不是「授权被系统收回」 */
+    private volatile boolean selfStopping = false;
     private long lastRotateMs = 0;
     private long timeBaseNanos = 0;
     private DisplayManager dm;
@@ -104,8 +107,14 @@ public class P3Pipeline {
             return;
         }
         // Android 14+ 要求先注册回调，否则 createVirtualDisplay 直接抛异常
+        selfStopping = false;
         projection.registerCallback(new MediaProjection.Callback() {
             @Override public void onStop() {
+                if (selfStopping) {
+                    // 我们自己调 stop() 触发的回调，属于正常停止，不是授权失效
+                    if (!Consent.reusable()) clearToken();
+                    return;
+                }
                 // Android 14+ 每次推流会话都必须重新授权，旧 token 会被系统收回
                 clearToken();
                 fail("录屏授权被系统收回（Android 14+ 每次推流都需重新授权）");
@@ -279,6 +288,7 @@ public class P3Pipeline {
         if (!running && publisher == null && projection == null) return;
         running = false;
         rotating = false;
+        selfStopping = true;
         unregisterDisplayWatch();
         if (publisher != null) {
             try { publisher.disconnect(); } catch (Throwable ignored) { }
