@@ -12,6 +12,7 @@
 
 ## 目录
 
+- [下载安装](#下载安装)
 - [特性](#特性)
 - [截图](#截图)
 - [快速开始](#快速开始)
@@ -20,6 +21,17 @@
 - [工作原理](#工作原理)
 - [已知限制](#已知限制)
 - [License](#license)
+
+---
+
+## 下载安装
+
+直接装现成包：[**Releases · v3.2**](https://github.com/jianghugs/screenpush/releases/latest) → `screenpush-v3.2.apk`
+
+- 要求 Android 10（API 29）及以上
+- release 签名，可直接安装
+
+自己编译见 [快速开始](#快速开始)。
 
 ---
 
