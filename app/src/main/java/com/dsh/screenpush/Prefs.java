@@ -1,0 +1,231 @@
+package com.dsh.screenpush;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/** 推流目标模型 + 存取 */
+public class Prefs {
+    private static final String FILE = "screenpush";
+    private static final String K_TARGETS = "targets";
+    private static final String K_CURRENT = "current_id";
+    private static final String K_SERIAL = "serial";
+    private static final String K_GUIDE = "guide_done";
+    private static final String K_PREVIEW = "cam_preview_on";
+
+    public static final int ORIENT_PORTRAIT = 0;
+    public static final int ORIENT_LANDSCAPE = 1;
+    public static final int ORIENT_FOLLOW = 2;
+
+    public static final int AUDIO_INTERNAL = 0;
+    public static final int AUDIO_MIC = 1;
+    public static final int AUDIO_NONE = 2;
+
+    /** 视频源：屏幕 / 后置摄像头 / 前置摄像头 */
+    public static final int SRC_SCREEN = 0;
+    public static final int SRC_BACK = 1;
+    public static final int SRC_FRONT = 2;
+
+    public static class Target {
+        public String id = "";
+        public String name = "新目标";
+        public String url = "rtmp://192.168.0.213:1935/cam";
+        public int orient = ORIENT_PORTRAIT;   // 0 竖屏 1 横屏 2 跟随
+        public int res = 1080;                 // 短边像素 720/1080
+        public int fps = 30;
+        public int bitrate = 4500;             // kbps
+        public int audio = AUDIO_INTERNAL;     // 0 内部 1 麦克风 2 静音
+        public int source = SRC_SCREEN;        // 0 屏幕 1 后置 2 前置
+        public boolean autoStart = false;      // 开机自动推流
+
+        public boolean isCamera() { return source != SRC_SCREEN; }
+
+        public String sourceText() {
+            return source == SRC_BACK ? "后置" : source == SRC_FRONT ? "前置" : "屏幕";
+        }
+
+        public String orientText() {
+            return orient == ORIENT_LANDSCAPE ? "横屏 16:9" : orient == ORIENT_FOLLOW ? "跟随屏幕" : "竖屏 9:16";
+        }
+
+        public String audioText() {
+            return audio == AUDIO_MIC ? "麦克风" : audio == AUDIO_NONE ? "静音" : "内部声音";
+        }
+
+        public String metaLine() {
+            return sourceText() + " · " + res + "p · " + fps + "fps · " + bitrate + "k · H264 · " + audioText();
+        }
+
+        public Target copy() {
+            Target t = new Target();
+            t.id = id; t.name = name; t.url = url; t.orient = orient;
+            t.res = res; t.fps = fps; t.bitrate = bitrate; t.audio = audio;
+            t.source = source; t.autoStart = autoStart;
+            return t;
+        }
+
+        public JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("id", id); o.put("name", name); o.put("url", url);
+                o.put("orient", orient); o.put("res", res); o.put("fps", fps);
+                o.put("bitrate", bitrate); o.put("audio", audio);
+                o.put("source", source); o.put("sourceText", sourceText());
+                o.put("autoStart", autoStart);
+            } catch (Exception ignored) { }
+            return o;
+        }
+
+        public static Target fromJson(JSONObject o) {
+            Target t = new Target();
+            t.id = o.optString("id", "");
+            t.name = o.optString("name", "目标");
+            t.url = o.optString("url", "rtmp://192.168.0.213:1935/cam");
+            t.orient = o.optInt("orient", ORIENT_PORTRAIT);
+            t.res = o.optInt("res", 1080);
+            t.fps = o.optInt("fps", 30);
+            t.bitrate = o.optInt("bitrate", 4500);
+            t.audio = o.optInt("audio", AUDIO_INTERNAL);
+            t.source = parseSource(o.opt("source"));
+            t.autoStart = o.optBoolean("autoStart", false);
+            if (t.id == null || t.id.isEmpty()) t.id = String.valueOf(System.currentTimeMillis());
+            return t;
+        }
+    }
+
+    /** 兼容 "screen"/"back"/"front" 与 0/1/2 两种写法 */
+    public static int parseSource(Object v) {
+        if (v instanceof Number) {
+            int n = ((Number) v).intValue();
+            return (n == SRC_BACK || n == SRC_FRONT) ? n : SRC_SCREEN;
+        }
+        if (v == null) return SRC_SCREEN;
+        String s = v.toString().trim().toLowerCase();
+        if ("back".equals(s) || "rear".equals(s) || "后置".equals(s)) return SRC_BACK;
+        if ("front".equals(s) || "前置".equals(s)) return SRC_FRONT;
+        return SRC_SCREEN;
+    }
+
+    static SharedPreferences sp(Context c) {
+        return c.getSharedPreferences(FILE, Context.MODE_PRIVATE);
+    }
+
+    /** 设备号：优先用人工/接口写入的自定义值（安卓 10+ 普通应用读不到 ro.serialno） */
+    public static String serial(Context c) {
+        String s = sp(c).getString(K_SERIAL, "");
+        return s == null ? "" : s.trim();
+    }
+
+    /** 首启「开工准备」引导是否已关闭 */
+    public static boolean guideDone(Context c) {
+        return sp(c).getBoolean(K_GUIDE, false);
+    }
+
+    public static void setGuideDone(Context c) {
+        sp(c).edit().putBoolean(K_GUIDE, true).apply();
+    }
+
+    /** 摄像头画面是否显示（用户手动开关，默认关：进 App 不打开相机） */
+    public static boolean previewOn(Context c) {
+        return sp(c).getBoolean(K_PREVIEW, false);
+    }
+
+    public static void setPreviewOn(Context c, boolean on) {
+        sp(c).edit().putBoolean(K_PREVIEW, on).apply();
+    }
+
+    public static void setSerial(Context c, String s) {
+        sp(c).edit().putString(K_SERIAL, s == null ? "" : s.trim()).apply();
+    }
+
+    public static List<Target> targets(Context c) {
+        List<Target> out = new ArrayList<>();
+        String raw = sp(c).getString(K_TARGETS, "");
+        if (raw == null || raw.isEmpty()) return out;
+        try {
+            JSONArray arr = new JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o != null) out.add(Target.fromJson(o));
+            }
+        } catch (Exception ignored) { }
+        return out;
+    }
+
+    public static void saveTargets(Context c, List<Target> list) {
+        JSONArray arr = new JSONArray();
+        for (Target t : list) arr.put(t.toJson());
+        sp(c).edit().putString(K_TARGETS, arr.toString()).apply();
+    }
+
+    /** 首次启动塞一个默认目标 */
+    public static void ensureDefault(Context c) {
+        if (!targets(c).isEmpty()) return;
+        Target a = new Target();
+        a.id = "t1";
+        a.name = "PC1080";
+        a.url = "rtmp://192.168.0.213:1935/cam";
+        a.orient = ORIENT_PORTRAIT;
+        a.res = 1080; a.fps = 30; a.bitrate = 4500; a.audio = AUDIO_INTERNAL;
+        a.source = SRC_SCREEN;
+        List<Target> l = new ArrayList<>();
+        l.add(a);
+        saveTargets(c, l);
+        setCurrentId(c, a.id);
+    }
+
+    public static String currentId(Context c) {
+        return sp(c).getString(K_CURRENT, "");
+    }
+
+    public static void setCurrentId(Context c, String id) {
+        sp(c).edit().putString(K_CURRENT, id).apply();
+    }
+
+    public static Target current(Context c) {
+        ensureDefault(c);
+        List<Target> l = targets(c);
+        String cid = currentId(c);
+        for (Target t : l) if (t.id.equals(cid)) return t;
+        if (!l.isEmpty()) {
+            setCurrentId(c, l.get(0).id);
+            return l.get(0);
+        }
+        return new Target();
+    }
+
+    /** 新增或按 id 覆盖 */
+    public static void upsert(Context c, Target t) {
+        List<Target> l = targets(c);
+        if (t.id == null || t.id.isEmpty()) t.id = String.valueOf(System.currentTimeMillis());
+        boolean hit = false;
+        for (int i = 0; i < l.size(); i++) {
+            if (l.get(i).id.equals(t.id)) { l.set(i, t); hit = true; break; }
+        }
+        if (!hit) l.add(t);
+        saveTargets(c, l);
+        if (currentId(c) == null || currentId(c).isEmpty()) setCurrentId(c, t.id);
+    }
+
+    public static void remove(Context c, String id) {
+        List<Target> l = targets(c);
+        for (int i = 0; i < l.size(); i++) {
+            if (l.get(i).id.equals(id)) { l.remove(i); break; }
+        }
+        saveTargets(c, l);
+        if (id.equals(currentId(c))) {
+            setCurrentId(c, l.isEmpty() ? "" : l.get(0).id);
+        }
+    }
+
+    /** 开机要自动推流的目标（最多一个：第一个开了自启的） */
+    public static Target autoStartTarget(Context c) {
+        for (Target t : targets(c)) if (t.autoStart) return t;
+        return null;
+    }
+}

@@ -1,0 +1,367 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "屏幕推流器 内置接口",
+    "version": "3.2",
+    "description": "App 内置 HTTP 接口，无鉴权，局域网可直连。可远程启动/停止推流、读写配置与目标。录屏授权 token 需在手机上人工授权一次。"
+  },
+  "servers": [
+    {
+      "url": "http://{host}:8866",
+      "variables": {
+        "host": {
+          "default": "192.168.0.90"
+        }
+      }
+    }
+  ],
+  "paths": {
+    "/api/v1/status": {
+      "get": {
+        "summary": "当前状态",
+        "responses": {
+          "200": {
+            "description": "状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/start": {
+      "post": {
+        "summary": "开始推流",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "已受理"
+          },
+          "409": {
+            "description": "need_projection_consent（录屏未授权）或 need_foreground（摄像头源需前台操作）"
+          },
+          "400": {
+            "description": "参数错误"
+          }
+        }
+      }
+    },
+    "/api/v1/stop": {
+      "post": {
+        "summary": "停止推流",
+        "responses": {
+          "200": {
+            "description": "已受理"
+          }
+        }
+      }
+    },
+    "/api/v1/config": {
+      "get": {
+        "summary": "读取当前目标",
+        "responses": {
+          "200": {
+            "description": "当前目标",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "current": {
+                      "$ref": "#/components/schemas/Target"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "修改当前目标（落盘）",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Target"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "修改后的目标"
+          }
+        }
+      }
+    },
+    "/api/v1/targets": {
+      "get": {
+        "summary": "目标列表",
+        "responses": {
+          "200": {
+            "description": "列表",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TargetList"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "新增或更新目标",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Target"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "保存后的目标"
+          },
+          "400": {
+            "description": "参数错误"
+          }
+        }
+      },
+      "delete": {
+        "summary": "删除目标",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已删除"
+          }
+        }
+      }
+    },
+    "/api/v1/version": {
+      "get": {
+        "summary": "版本信息",
+        "responses": {
+          "200": {
+            "description": "版本"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Status": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "state": {
+            "type": "string",
+            "example": "推流中"
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "url": {
+            "type": "string"
+          },
+          "size": {
+            "type": "string",
+            "example": "1080x2400@30"
+          },
+          "bitrateKbps": {
+            "type": "integer"
+          },
+          "uptimeSec": {
+            "type": "integer"
+          },
+          "retry": {
+            "type": "integer"
+          },
+          "lastError": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string"
+          },
+          "consentCached": {
+            "type": "boolean"
+          },
+          "serviceAlive": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "screen",
+              "back",
+              "front"
+            ],
+            "description": "视频源"
+          },
+          "serial": {
+            "type": "string",
+            "example": "s8dakvqkz9t8voso",
+            "description": "设备序列号（同 adb devices）"
+          },
+          "model": {
+            "type": "string",
+            "example": "Redmi K40 Gaming",
+            "description": "设备型号"
+          }
+        }
+      },
+      "StartRequest": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "string",
+            "description": "目标 id"
+          },
+          "url": {
+            "type": "string",
+            "example": "rtmp://192.168.0.213:1935/cam"
+          },
+          "res": {
+            "type": "integer",
+            "enum": [
+              720,
+              1080
+            ]
+          },
+          "fps": {
+            "type": "integer",
+            "example": 30
+          },
+          "bitrate": {
+            "type": "integer",
+            "example": 4500
+          },
+          "audio": {
+            "type": "string",
+            "enum": [
+              "internal",
+              "mic",
+              "none"
+            ]
+          },
+          "orient": {
+            "type": "string",
+            "enum": [
+              "portrait",
+              "landscape",
+              "follow"
+            ]
+          },
+          "save": {
+            "type": "boolean",
+            "description": "是否写入当前目标"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "screen",
+              "back",
+              "front"
+            ],
+            "description": "视频源；back/front 需前台操作，远程 start 返回 409 need_foreground"
+          }
+        }
+      },
+      "Target": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "res": {
+            "type": "integer"
+          },
+          "fps": {
+            "type": "integer"
+          },
+          "bitrate": {
+            "type": "integer"
+          },
+          "orient": {
+            "type": "integer",
+            "description": "0 竖屏 / 1 横屏 / 2 跟随"
+          },
+          "audio": {
+            "type": "integer",
+            "description": "0 内部 / 1 麦克风 / 2 静音"
+          },
+          "source": {
+            "type": "integer",
+            "description": "0 屏幕 / 1 后置 / 2 前置"
+          },
+          "autoStart": {
+            "type": "boolean",
+            "description": "开机自动推流（全局唯一）"
+          }
+        }
+      },
+      "TargetList": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "currentId": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Target"
+            }
+          }
+        }
+      }
+    }
+  }
+}

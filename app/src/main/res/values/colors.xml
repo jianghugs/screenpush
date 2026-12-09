@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#12141A</color>
+    <color name="card">#1B1E26</color>
+    <color name="field">#232733</color>
+    <color name="line">#2B3040</color>
+    <color name="txt">#E8EAF0</color>
+    <color name="sub">#868DA3</color>
+    <color name="dim">#5E6579</color>
+    <color name="green">#3DDC97</color>
+    <color name="red">#FF5A5A</color>
+    <color name="ink">#0B1410</color>
+    <color name="white">#FFFFFF</color>
+    <color name="badge_bg">#99000000</color>
+</resources>

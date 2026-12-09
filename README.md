@@ -1,0 +1,201 @@
+# 屏幕推流器 · ScreenPush
+
+一台闲置的 Android 手机，就是一个能**自己开机就干活**的 RTMP 摄像头 / 屏幕推流端。
+
+支持**摄像头**（后置 / 前置，随屏幕方向自动转正）与**屏幕采集**两种视频源，内置 HTTP 控制接口，可远程开播停播、改参数、查状态；配上开机自启与前台服务，断电重启后也能自己接着推。
+
+> 竖屏单栏 / 横屏两栏自适应；摄像头源默认**不出画面**，点一下才出图（省电、防误播）。
+
+![主界面 · 横屏 · 摄像头推流中](docs/images/main-landscape.jpg)
+
+---
+
+## 目录
+
+- [特性](#特性)
+- [截图](#截图)
+- [快速开始](#快速开始)
+- [内置 HTTP 接口](#内置-http-接口)
+- [权限与系统限制](#权限与系统限制)
+- [工作原理](#工作原理)
+- [已知限制](#已知限制)
+- [License](#license)
+
+---
+
+## 特性
+
+**视频源**
+- 摄像头：Camera2 直出 `YUV_420_888` → CPU 旋转 → NV12 → MediaCodec(H.264)，后置 / 前置都按传感器方向正确转正，横竖屏切换时流不断
+- 屏幕：MediaProjection 采集，配合悬浮窗权限可远程开播
+- 一键翻转前后摄像头
+
+**编码与推流**
+- H.264 硬编，分辨率 1080p / 720p，帧率 30 / 24 / 15，码率自定义
+- 音频三选一：内部声音 / 麦克风 / 关闭（AAC-LC 44.1kHz）
+- 推流通道基于 [RootEncoder](https://github.com/pedroSG94/RootEncoder) 的 `RtmpClient`，自带断线重连与码率统计
+
+**使用形态**
+- 多目标管理：保存多个 RTMP 地址与参数组合，随时切换
+- 画面方向：竖屏 / 横屏 / **跟随屏幕**（转屏后自动重建设备会话，不中断推流）
+- 预览开关：摄像头源默认不出画面，点「打开画面」才点亮预览；推流中也能随时开关预览而不影响推流
+- 开机自启：`BOOT_COMPLETED` → 前台服务（`foregroundServiceType="mediaProjection|camera"`）→ 自动起流
+- 首启引导：相机 / 通知 / 悬浮窗 / 自启动 / 电池白名单 五项一次性检查
+- 内置 HTTP API + 网页版接口文档（`/doc`）与 OpenAPI 描述（`/openapi.json`）
+
+---
+
+## 截图
+
+| 摄像头推流中（横屏两栏） | 摄像头预览中 |
+|---|---|
+| ![](docs/images/main-landscape.jpg) | ![](docs/images/preview-landscape.jpg) |
+
+| 摄像头待机（默认不出画面） | 屏幕采集推流中 |
+|---|---|
+| ![](docs/images/idle-landscape.jpg) | ![](docs/images/screen-source.jpg) |
+
+| 目标列表 | 开机引导 |
+|---|---|
+| ![](docs/images/targets.jpg) | ![](docs/images/onboarding.jpg) |
+
+| 编辑目标（上） | 编辑目标（下） |
+|---|---|
+| ![](docs/images/edit-1.jpg) | ![](docs/images/edit-2.jpg) |
+
+内置接口文档（App 内直接看，不用翻电脑）：
+
+![接口文档](docs/images/api-doc.jpg)
+
+竖屏单栏：
+
+<p align="center">
+  <img src="docs/images/portrait-camera.jpg" width="42%" />
+  <img src="docs/images/portrait-screen.jpg" width="42%" />
+</p>
+
+---
+
+## 快速开始
+
+**环境**：JDK 17、Android SDK 35（`compileSdk 35` / `minSdk 29` / `targetSdk 34`）、Gradle 8.x
+
+```bash
+# 记得先在 local.properties 里写 sdk.dir
+./gradlew assembleDebug
+# 产物：app/build/outputs/apk/debug/app-debug.apk
+```
+
+安装后第一次打开会弹「开工准备」清单，把相机、通知、悬浮窗（屏幕源远程开播需要）、自启动、电池白名单逐项打开，然后：
+
+1. 点右上「+ 新建」填 RTMP 地址（如 `rtmp://192.168.1.10:1935/live`）与参数
+2. 选视频源：屏幕 / 后置 / 前置
+3. 点「开始推流」；屏幕源第一次会弹系统录屏授权框，点「立即开始」
+
+---
+
+## 内置 HTTP 接口
+
+App 运行期间在 `0.0.0.0:8866` 监听，**无鉴权**（同一局域网直接调用），完整文档见 App 内「文档 ›」或 `GET /doc`。
+
+```bash
+# 查状态
+curl http://<手机IP>:8866/api/v1/status
+
+# 用当前目标开播 / 停播
+curl -X POST http://<手机IP>:8866/api/v1/start
+curl -X POST http://<手机IP>:8866/api/v1/stop
+
+# 临时改参数开播（不落盘）
+curl -X POST http://<手机IP>:8866/api/v1/start -H 'Content-Type: application/json' \
+  -d '{"res":1080,"fps":30,"bitrate":4500,"audio":"mic"}'
+
+# 读取 / 修改当前目标
+curl http://<手机IP>:8866/api/v1/config
+curl -X PUT http://<手机IP>:8866/api/v1/config -H 'Content-Type: application/json' \
+  -d '{"source":"front","autoStart":true}'
+
+# 目标增删改查
+curl http://<手机IP>:8866/api/v1/targets
+```
+
+| 接口 | 说明 |
+|---|---|
+| `GET /api/v1/status` | 状态：`state / running / url / size / bitrateKbps / uptimeSec / retry / lastError / audio / source` |
+| `POST /api/v1/start` | 开始推流（可带临时参数） |
+| `POST /api/v1/stop` | 停止推流 |
+| `GET`·`PUT /api/v1/config` | 读取 / 修改当前目标 |
+| `GET`·`POST /api/v1/targets`、`DELETE /api/v1/targets?id=` | 目标列表 / 新增更新 / 删除 |
+| `GET /api/v1/version` | 版本信息 |
+| `GET /doc`、`GET /openapi.json` | 网页文档、OpenAPI 3.0 |
+
+摄像头上限：**摄像头源只能前台起流**（预览与编码共用同一路相机），远程 `start` 对摄像头源返回 `409 / need_foreground`；屏幕源需人工点过一次录屏授权，否则返回 `409 / need_projection_consent`。
+
+---
+
+## 权限与系统限制
+
+| 权限 | 用途 |
+|---|---|
+| `CAMERA` | 摄像头采集（含后台采集，需 `foregroundServiceType="camera"`） |
+| `RECORD_AUDIO` | 麦克风音频 |
+| `FOREGROUND_SERVICE` + `FOREGROUND_SERVICE_MEDIA_PROJECTION` + `FOREGROUND_SERVICE_CAMERA` | 后台持续推流 |
+| `POST_NOTIFICATIONS` | 前台服务通知 |
+| `RECEIVE_BOOT_COMPLETED` | 开机自启 |
+| `SYSTEM_ALERT_WINDOW` | 后台起流时拉起界面的兜底 |
+| `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | 申请电池白名单 |
+
+国产 ROM（MIUI / hyperOS 等）额外注意：
+
+- 「自启动」与「后台弹出界面」必须手动放行，否则重启后服务起得来、界面起不来
+- 电池策略设为「无限制」，否则锁屏一段时间后被冻结
+- 录屏授权 token 只活在进程内，进程被杀后需重新人工授权一次；摄像头源不受此限制
+
+---
+
+## 工作原理
+
+```
+摄像头：Camera2 → ImageReader(YUV_420_888) → CPU 旋转(NV12) → MediaCodec(H.264) ┐
+屏幕　：MediaProjection → ImageReader → MediaCodec(H.264) ─────────────────────┤→ RtmpClient → RTMP
+音频　：AudioRecord(44.1k) → MediaCodec(AAC-LC) ──────────────────────────────┘
+```
+
+- 摄像头旋转放在 CPU 侧做（`CamPipeline.rotateY()`），代价是 1080p30 时约占一个中等核心，换来的是任何角度都不出「翻转/黑边」
+- 转屏不重启流：`switchGeometry()` 重建相机与编码器会话，并把 PTS 偏移接续上，观众端看到的是连续画面
+- 界面层竖屏/横屏两套 XML（`res/layout` 与 `res/layout-land`），无第三方 UI 框架
+
+主要文件：
+
+```
+app/src/main/java/com/dsh/screenpush/
+├── capture/
+│   ├── CamPipeline.java      # 摄像头采集 + 旋转 + 编码
+│   ├── P3Pipeline.java       # 屏幕采集 + 编码
+│   ├── H264Encoder.java      # MediaCodec 封装（Surface 模式）
+│   ├── AacEncoder.java       # AAC 编码
+│   └── RtmpPublisher.java    # RTMP 推流（封装 RootEncoder RtmpClient）
+├── CameraStreamer.java       # 摄像头会话单例（前台/后台共用）
+├── StreamService.java        # 前台服务，保活与后台起流
+├── BootReceiver.java         # 开机自启
+├── ApiServer.java            # 内置 HTTP 接口
+├── MainActivity.java         # 主界面
+├── TargetsActivity.java      # 目标列表
+├── EditActivity.java         # 目标编辑
+└── ApiDocActivity.java       # 接口文档
+```
+
+---
+
+## 已知限制
+
+- 摄像头源必须 App 在前台才能起流（Android 对相机后台访问的限制），开机自启只对**屏幕源**完全自动
+- 录屏授权每次冷启动都要人工点一次，无法绕过
+- CPU 侧旋转在高分辨率高帧率下会吃性能，长时间 1080p30 建议给手机散热
+- 只实现了 RTMP 推流（H.264 + AAC），没有 RTSP / SRT / 本地录制
+
+---
+
+## License
+
+[MIT](LICENSE)
