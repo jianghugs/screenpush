@@ -265,9 +265,12 @@ public class ApiServer {
         }
 
         if (Status.projData == null) {
+            // Android 14 起录屏授权结果是一次性的：每次推流会话都必须重新征得用户同意，
+            // 不能提前缓存复用，因此屏幕源无法完全远程启动（摄像头源不受此限制）。
             JSONObject e = err("need_projection_consent",
-                    "还没有录屏授权 token：先在手机上打开 App 点一次「开始推流」完成系统授权，之后远程 start 即可");
-            e.put("hint", "授权 token 只在进程内存活，App 进程被回收后需要重新授权一次");
+                    "屏幕源每次推流都要在手机上确认系统录屏授权：请打开 App 点一次「开始推流」");
+            e.put("hint", "Android 14+ 系统限制，录屏授权不可缓存；摄像头源不需要录屏授权，但需前台操作");
+            e.put("requiresUserConsent", true);
             return e;
         }
 

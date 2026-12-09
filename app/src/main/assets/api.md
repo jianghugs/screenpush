@@ -42,11 +42,10 @@ curl -X POST http://<手机IP>:8866/api/v1/start -H 'Content-Type: application/j
 
 ## 二、前置条件（重要）
 
-- **录屏授权必须人工点一次。** Android 的录屏授权框任何 App 都无法绕过，远程接口也一样。
-- 打开 App 点一次「开始推流」完成系统授权后，授权 token 会缓存在进程内，之后远程 `start` 直接可用，**不再弹框**。
-- 进程被系统回收 / 手动停止后，token 失效，需要重新人工授权一次。
-- token 未就绪时 `POST /api/v1/start` 返回 **HTTP 409**，错误码 `need_projection_consent`。
-- **摄像头源（source=back/front）只能前台操作**：预览与编码共用同一路相机，远程 start 返回 **HTTP 409**，错误码 `need_foreground`；屏幕源可完全远程。
+- **录屏授权必须人工点一次，且每次起流都要点。** Android 的录屏授权框任何 App 都无法绕过，远程接口也一样。
+- Android 14 起系统不允许复用授权结果（Android 15 更严）：**每次**开始推流都要在系统弹窗里点「立即开始」，授权 token 无法缓存。旧版本那种「授权一次之后远程 start 不再弹框」在 Android 14+ 上已不成立。
+- 因此屏幕源**无法完全远程启动**：`POST /api/v1/start` 返回 **HTTP 409**，错误码 `need_projection_consent`，请在手机上点一次「开始推流」完成授权。
+- **摄像头源（source=back/front）不需要录屏授权**，不弹这个框；但仍只能前台操作——预览与编码共用同一路相机，远程 start 返回 **HTTP 409**，错误码 `need_foreground`。
 
 ---
 
@@ -91,7 +90,7 @@ curl http://<手机IP>:8866/api/v1/status
   "source": "screen",
   "serial": "s8dakvqkz9t8voso",
   "model": "Redmi K40 Gaming",
-  "consentCached": true,
+  "consentCached": false,
   "serviceAlive": true,
   "version": "3.2",
   "versionCode": 8,
@@ -109,7 +108,7 @@ curl http://<手机IP>:8866/api/v1/status
 - `source` 视频源：`screen` / `back` / `front`
 - `serial` 设备序列号（与 adb devices 显示的一致，每台设备不同）
 - `model` 设备型号
-- `consentCached` 录屏授权 token 是否就绪（远程 start 的前提）
+- `consentCached` 当前进程是否持有可用录屏授权；Android 14+ 起恒为 `false`（授权用完即弃，字段保留兼容）
 - `serviceAlive` 推流服务是否存活
 
 ---
@@ -138,7 +137,7 @@ curl http://<手机IP>:8866/api/v1/status
 失败（未授权录屏）：
 
 ```json
-{"ok": false, "error": "need_projection_consent", "message": "还没有录屏授权 token：先在手机上打开 App 点一次「开始推流」完成系统授权"}
+{"ok": false, "error": "need_projection_consent", "message": "屏幕源每次推流都要在手机上确认系统录屏授权：请打开 App 点一次「开始推流」", "requiresUserConsent": true}
 ```
 
 ---
@@ -214,7 +213,7 @@ curl -X DELETE 'http://<手机IP>:8866/api/v1/targets?id=t2'
 
 ## 十、错误码
 
-- `need_projection_consent` (409) 录屏未授权，需要先在手机上人工授权一次
+- `need_projection_consent` (409) 屏幕源需要人工确认录屏授权（Android 14+ 每次起流都要确认），去手机点一次「开始推流」
 - `no_url` (400) 没有推流地址
 - `target_not_found` (400) 指定的 target id 不存在
 - `empty_body` (400) 需要请求体但为空

@@ -12,6 +12,8 @@ import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.WindowManager;
 
+import com.dsh.screenpush.Status;
+
 /**
  * P3 采集管线：自己持有 MediaProjection（全程不 stop），视频/音频编码器可单独重建。
  * 旋转时只重建视频编码器 + 复用同一个 projection/RTMP 会话，因此：
@@ -67,6 +69,12 @@ public class P3Pipeline {
         this.listener = l;
     }
 
+    /** 录屏授权 token 一次性：用掉或失效后立刻清空，避免下一次误用无效 token */
+    private static void clearToken() {
+        Status.projData = null;
+        Status.projRc = 0;
+    }
+
     public void start(int resultCode, Intent data, String url, int res, int bitrateKbps,
                       int fps, String audioModeStr, int orient) {
         this.url = url;
@@ -78,15 +86,29 @@ public class P3Pipeline {
                 : ("none".equals(audioModeStr) ? -1 : MODE_INTERNAL);
 
         MediaProjectionManager mpm = (MediaProjectionManager) ctx.getSystemService(Context.MEDIA_PROJECTION_SERVICE);
-        projection = mpm.getMediaProjection(resultCode, data);
+        try {
+            projection = mpm.getMediaProjection(resultCode, data);
+        } catch (SecurityException se) {
+            // 同一个授权结果被第二次使用：Android 14+ 直接抛 SecurityException
+            clearToken();
+            fail("录屏授权已失效，请重新点一次「开始推流」完成系统授权");
+            return;
+        } catch (IllegalStateException ise) {
+            clearToken();
+            fail("录屏授权状态异常，请重新点一次「开始推流」完成系统授权");
+            return;
+        }
         if (projection == null) {
-            fail("录屏授权无效（projection=null）");
+            clearToken();
+            fail("录屏授权无效（projection=null），请重新点一次「开始推流」");
             return;
         }
         // Android 14+ 要求先注册回调，否则 createVirtualDisplay 直接抛异常
         projection.registerCallback(new MediaProjection.Callback() {
             @Override public void onStop() {
-                fail("录屏授权被系统收回");
+                // Android 14+ 每次推流会话都必须重新授权，旧 token 会被系统收回
+                clearToken();
+                fail("录屏授权被系统收回（Android 14+ 每次推流都需重新授权）");
             }
         }, handler);
 

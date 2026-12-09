@@ -6,6 +6,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
+import android.media.projection.MediaProjectionConfig;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -742,7 +743,7 @@ public class MainActivity extends Activity {
                     btnL2.setTypeface(null, Typeface.NORMAL);
                     st(btnL2, "\u70b9\u4e00\u4e0b\u5373\u53ef");
                     st(btnL3, "");
-                    st(tvHint, "\u63a8\u6d41\u4e2d\u518d\u70b9\u4e00\u6b21\u5373\u505c\u6b62");
+                    st(tvHint, "\u63a8\u6d41\u4e2d\u518d\u70b9\u4e00\u6b21\u5373\u505c\u6b62\uff08\u5c4f\u5e55\u6e90\u6bcf\u6b21\u9700\u7cfb\u7edf\u786e\u8ba4\uff09");
                 }
                 String info = "";
                 if ("\u5df2\u505c\u6b62".equals(Status.state) || "\u5df2\u65ad\u5f00".equals(Status.state)
@@ -777,10 +778,11 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_AUDIO_PERM);
             return;
         }
-        if (Status.projData != null) {
-            startStream(Status.projRc, Status.projData);
-            return;
-        }
+        // 录屏授权 token 一次性：Android 14 起同一个授权结果再用一次会被系统直接拒绝，
+        // Android 15 更严——每次推流会话都要重新征得用户同意。
+        // 所以这里不能复用缓存 token，必须每次都走系统授权弹窗。
+        Status.projData = null;
+        Status.projRc = 0;
         askNotificationThenProjection();
     }
 
@@ -795,7 +797,15 @@ public class MainActivity extends Activity {
 
     private void requestProjection() {
         MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
-        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_PROJECTION);
+        Intent it;
+        if (Build.VERSION.SDK_INT >= 34) {
+            // Android 14+ 的系统确认框会让人选「单个应用 / 整个屏幕」，
+            // 选成单个应用就只录到那一个 App，这里强制整屏。
+            it = mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay());
+        } else {
+            it = mpm.createScreenCaptureIntent();
+        }
+        startActivityForResult(it, REQ_PROJECTION);
     }
 
     @Override public void onRequestPermissionsResult(int req, String[] perms, int[] res) {
@@ -850,6 +860,10 @@ public class MainActivity extends Activity {
         i.putExtra(StreamService.EXTRA_DATA, data);
         i.putExtra(StreamService.EXTRA_SOURCE, t.source);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
+
+        // 授权 token 一次性，已交给 Service 使用，这里立刻从进程里清掉，避免下次误用失效 token
+        Status.projData = null;
+        Status.projRc = 0;
 
         // 关键体验：点一下启动后立刻退到后台，让被推的内容露出来
         moveTaskToBack(true);
