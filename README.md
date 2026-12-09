@@ -6,7 +6,7 @@
 
 > 竖屏单栏 / 横屏两栏自适应；摄像头源默认**不出画面**，点一下才出图（省电、防误播）。
 
-![主界面 · 横屏 · 摄像头推流中](docs/images/main-landscape.jpg)
+![主界面 · 横屏两栏 · 摄像头待机（默认不出画面）](docs/images/idle-landscape.jpg)
 
 ---
 
@@ -47,32 +47,19 @@
 
 ## 截图
 
-| 摄像头推流中（横屏两栏） | 摄像头预览中 |
-|---|---|
-| ![](docs/images/main-landscape.jpg) | ![](docs/images/preview-landscape.jpg) |
+> 截图中的内网地址、设备号已隐去。
 
-| 摄像头待机（默认不出画面） | 屏幕采集推流中 |
+| 主界面 · 摄像头待机（默认不出画面） | 目标列表 |
 |---|---|
-| ![](docs/images/idle-landscape.jpg) | ![](docs/images/screen-source.jpg) |
+| ![](docs/images/idle-landscape.jpg) | ![](docs/images/targets.jpg) |
 
-| 目标列表 | 开机引导 |
-|---|---|
-| ![](docs/images/targets.jpg) | ![](docs/images/onboarding.jpg) |
-
-| 编辑目标（上） | 编辑目标（下） |
+| 编辑目标 · 上（名称 / 地址 / 视频源 / 方向） | 编辑目标 · 下（分辨率 / 帧率 / 码率） |
 |---|---|
 | ![](docs/images/edit-1.jpg) | ![](docs/images/edit-2.jpg) |
 
-内置接口文档（App 内直接看，不用翻电脑）：
-
-![接口文档](docs/images/api-doc.jpg)
-
-竖屏单栏：
-
-<p align="center">
-  <img src="docs/images/portrait-camera.jpg" width="42%" />
-  <img src="docs/images/portrait-screen.jpg" width="42%" />
-</p>
+| 首次启动 · 开工准备 | 内置接口文档（App 内可看） |
+|---|---|
+| ![](docs/images/onboarding.jpg) | ![](docs/images/api-doc.jpg) |
 
 ---
 

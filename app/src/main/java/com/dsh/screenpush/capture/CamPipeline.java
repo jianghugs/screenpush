@@ -539,8 +539,9 @@ public class CamPipeline {
                     long pts = info.presentationTimeUs - firstVideoPts + ptsOffset;
                     if (pts > lastSentPts) lastSentPts = pts;
                     publisher.sendVideo(frame, pts, key);
-                    if (++outCount % 60 == 1) {
-                        android.util.Log.i(TAG, "venc out #" + outCount + " size=" + info.size + " key=" + key);
+                    if (++outCount == 1) {
+                        android.util.Log.i(TAG, "first video packet " + outW + "x" + outH
+                                + " size=" + info.size + " key=" + key);
                     }
                 }
                 v.releaseOutputBuffer(idx, false);
@@ -593,8 +594,8 @@ public class CamPipeline {
             ib.clear();
             ib.put(frameBuf, 0, Math.min(need, frameBuf.length));
             venc.queueInputBuffer(idx, 0, need, pts, 0);
-            if (++feedCount % 30 == 1) {
-                android.util.Log.i(TAG, "feed #" + feedCount + " src=" + sensorW + "x" + sensorH
+            if (++feedCount == 1) {
+                android.util.Log.i(TAG, "first frame fed src=" + sensorW + "x" + sensorH
                         + " out=" + outW + "x" + outH + " rot=" + rotation);
             }
         } catch (Throwable t) {

@@ -57,7 +57,6 @@ public class MainActivity extends Activity {
         Status.serial = Dev.serial(this);
         buildUi();
         armService();
-        android.util.Log.i("DshAuto", "onCreate intent=" + getIntent());
         maybeAutoStart();
     }
 
@@ -268,7 +267,6 @@ public class MainActivity extends Activity {
     @Override
     public void onConfigurationChanged(android.content.res.Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        android.util.Log.i("DshAuto", "config changed orientation=" + newConfig.orientation);
         camPreviewAttached = false;
         guideLayer = null;
         buildUi();
@@ -485,7 +483,6 @@ public class MainActivity extends Activity {
                 if (camera == null) return;
                 if (!camera.streaming() || !Prefs.previewOn(MainActivity.this)) return;
                 if (camera.isPreviewEnabled()) return;   // 已经挂着有效预览面，不用重建会话
-                android.util.Log.i("DshCam", "rebind preview surface");
                 camera.enablePreview();
             }
         }, 400);

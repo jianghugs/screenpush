@@ -166,8 +166,8 @@ public class RtmpPublisher {
             bi.set(0, data.length, ptsUs, keyFrame ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
             client.sendVideo(ByteBuffer.wrap(data), bi);
             sentFrames++;
-            if (sentFrames % 60 == 1) {
-                android.util.Log.i("RtmpPush", "sent #" + sentFrames + " len=" + data.length
+            if (sentFrames == 1) {
+                android.util.Log.i("RtmpPush", "first video frame len=" + data.length
                         + " pts=" + ptsUs + " key=" + keyFrame);
             }
         } catch (Throwable t) {
@@ -182,8 +182,8 @@ public class RtmpPublisher {
             bi.set(0, data.length, ptsUs, MediaCodec.BUFFER_FLAG_KEY_FRAME);
             client.sendAudio(ByteBuffer.wrap(data), bi);
             sentAudio++;
-            if (sentAudio % 300 == 1) {
-                android.util.Log.i("RtmpPush", "sent audio #" + sentAudio + " len=" + data.length);
+            if (sentAudio == 1) {
+                android.util.Log.i("RtmpPush", "first audio frame len=" + data.length);
             }
         } catch (Throwable t) {
             if (audioErrors++ < 6) android.util.Log.e("RtmpPush", "sendAudio error #" + audioErrors, t);
