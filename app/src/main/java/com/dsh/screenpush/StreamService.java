@@ -196,6 +196,10 @@ public class StreamService extends Service {
                 if (stopping) return;
                 Status.state = state;
                 if (error != null && !error.isEmpty()) Status.lastError = error;
+                if ("已停止".equals(state) || "启动异常".equals(state)) {
+                    Status.running = false;
+                    Status.size = "";
+                }
                 updateNotification();
                 if ("连接失败".equals(state)) scheduleRetry();
             }

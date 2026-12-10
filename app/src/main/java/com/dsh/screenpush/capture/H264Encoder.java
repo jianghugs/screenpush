@@ -1,21 +1,21 @@
 package com.dsh.screenpush.capture;
 
-import android.hardware.display.DisplayManager;
-import android.hardware.display.VirtualDisplay;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
-import android.media.projection.MediaProjection;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.util.Log;
 import android.view.Surface;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 
 /**
- * 自研屏幕采集：MediaProjection -> VirtualDisplay -> MediaCodec(H.264)。
- * P3：自己管 projection，旋转时只重建 codec + virtual display，不碰授权 token。
+ * 纯 H.264 编码器：不持有 VirtualDisplay，也不接 MediaProjection。
+ *
+ * G1 架构下屏幕画面走 GlBridge 送到 {@link #getEncoderInputSurface()}，
+ * 旋转时只需 release 本类再重建（VirtualDisplay 全程不动）。
  */
 public class H264Encoder {
 
@@ -25,20 +25,21 @@ public class H264Encoder {
         void onVideoError(String msg);
     }
 
-    private final MediaProjection projection;
     private final int width, height, fps, bitrate, dpi;
     private final Callback cb;
 
     private MediaCodec codec;
     private Surface inputSurface;
-    private VirtualDisplay vd;
     private HandlerThread thread;
     private Handler handler;
     private volatile boolean running = false;
     private long firstPtsUs = -1;
+    /** 最近一次启动失败的完整原因（含异常类名与首行消息），供上层透传到界面 */
+    private volatile String lastError = "";
 
-    public H264Encoder(MediaProjection p, int w, int h, int fps, int bitrate, int dpi, Callback cb) {
-        this.projection = p;
+    public String getLastError() { return lastError; }
+
+    public H264Encoder(int w, int h, int fps, int bitrate, int dpi, Callback cb) {
         this.width = w;
         this.height = h;
         this.fps = fps;
@@ -47,6 +48,9 @@ public class H264Encoder {
         this.cb = cb;
     }
 
+    /** 编码器的输入面，交给 GlBridge 作为渲染目标 */
+    public Surface getEncoderInputSurface() { return inputSurface; }
+
     public boolean start() {
         try {
             MediaFormat fmt = MediaFormat.createVideoFormat("video/avc", width, height);
@@ -54,20 +58,16 @@ public class H264Encoder {
             fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
             fmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
             fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-            // 竖屏/高帧率场景下码率控制更稳
             fmt.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
             fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 0);
 
             codec = MediaCodec.createEncoderByType("video/avc");
+            Log.i("DshScreen", "[cap] codec created " + width + "x" + height + "@" + fps
+                    + " bitrate=" + bitrate + " dpi=" + dpi);
             codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             inputSurface = codec.createInputSurface();
             codec.start();
-
-            vd = projection.createVirtualDisplay(
-                    "dsh-cap", width, height, dpi,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR
-                            | DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC,
-                    inputSurface, null, null);
+            Log.i("DshScreen", "[cap] codec started, input surface ready " + width + "x" + height);
 
             running = true;
             thread = new HandlerThread("h264-drain");
@@ -76,7 +76,9 @@ public class H264Encoder {
             handler.post(drainRunnable);
             return true;
         } catch (Throwable t) {
-            cb.onVideoError("视频采集启动失败 " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            String detail = t.getClass().getSimpleName() + ": " + t.getMessage();
+            lastError = detail;
+            Log.e("DshScreen", "[cap] start FAILED " + width + "x" + height + " -> " + detail, t);
             release();
             return false;
         }
@@ -125,7 +127,8 @@ public class H264Encoder {
                 }
             }
         } catch (Throwable t) {
-            cb.onVideoError("视频编码异常 " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            // release() 期间 codec 正在被 stop，这里抛的 IllegalStateException 是正常竞态，不算故障
+            if (running) cb.onVideoError("视频编码异常 " + t.getClass().getSimpleName() + ": " + t.getMessage());
         }
     }
 
@@ -236,15 +239,20 @@ public class H264Encoder {
             }
         } catch (Throwable ignored) { }
     }
-
     public void release() {
         running = false;
-        try { if (handler != null) handler.removeCallbacksAndMessages(null); } catch (Throwable ignored) { }
-        try { if (thread != null) thread.quitSafely(); } catch (Throwable ignored) { }
-        thread = null;
+        Handler h = handler;
+        HandlerThread t = thread;
         handler = null;
-        try { if (vd != null) vd.release(); } catch (Throwable ignored) { }
-        vd = null;
+        thread = null;
+        try { if (h != null) h.removeCallbacksAndMessages(null); } catch (Throwable ignored) { }
+        if (t != null) {
+            try { t.quitSafely(); } catch (Throwable ignored) { }
+            // 等 drain 线程真正退出，否则它的 dequeueOutputBuffer 会撞上下面的 codec.stop()
+            if (t != Thread.currentThread()) {
+                try { t.join(500); } catch (InterruptedException ignored) { }
+            }
+        }
         try { if (codec != null) codec.stop(); } catch (Throwable ignored) { }
         try { if (codec != null) codec.release(); } catch (Throwable ignored) { }
         codec = null;

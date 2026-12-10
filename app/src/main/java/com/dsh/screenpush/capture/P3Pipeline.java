@@ -9,6 +9,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.DisplayMetrics;
+import android.util.Log;
 import android.view.Display;
 import android.view.WindowManager;
 
@@ -48,6 +49,14 @@ public class P3Pipeline {
     private H264Encoder video;
     private AacEncoder audio;
     private RtmpPublisher publisher;
+    /**
+     * 全管线唯一的 VirtualDisplay。Android 14+ 起同一 MediaProjection 只允许
+     * createVirtualDisplay 一次，且它的 resize()/setSurface() 在 14+ 上是空实现（内部 NPE），
+     * 因此 G1 方案：vd 尺寸恒定为一个正方形容器，实际画面由 GlBridge 裁剪+缩放后送编码器。
+     */
+    private android.hardware.display.VirtualDisplay vd;
+    /** 把 SurfaceTexture 画面裁成真实内容并 fit 到编码器尺寸 */
+    private GlBridge gl;
 
     private String url;
     private int res;
@@ -66,6 +75,10 @@ public class P3Pipeline {
     private DisplayManager dm;
     private DisplayManager.DisplayListener displayListener;
     private int curW, curH;
+    /** 正方形容器边长，首次 start 时锁定，整个会话不变 */
+    private int containerSize = 0;
+    /** 容器配套密度：容器比屏幕窄时按比例调低，逼系统把镜像内容等比缩进容器 */
+    private int containerDpi = 0;
 
     public P3Pipeline(Context c, Listener l) {
         this.ctx = c.getApplicationContext();
@@ -82,6 +95,8 @@ public class P3Pipeline {
                       int fps, String audioModeStr, int orient) {
         this.url = url;
         this.res = res;
+        this.vd = null;
+        this.containerSize = 0;
         this.bitrateKbps = bitrateKbps;
         this.fps = fps;
         this.orient = orient;
@@ -125,7 +140,35 @@ public class P3Pipeline {
         dpi = sz[2];
         curW = sz[0];
         curH = sz[1];
+        int container = sz[3];
+        int cdpi = sz.length > 4 ? sz[4] : dpi;
+        Log.i("DshScreen", "[start] size=" + curW + "x" + curH + " dpi=" + dpi
+                + " res=" + res + " orient=" + orient + " fps=" + fps
+                + " container=" + container + " cdpi=" + cdpi);
         timeBaseNanos = SystemClock.elapsedRealtimeNanos();
+
+        // G1：一边定死后不再改动的正方形容器 + GL 裁剪
+        gl = new GlBridge(container, container);
+        if (!gl.start()) {
+            fail("画面桥接初始化失败：" + gl.getLastError());
+            return;
+        }
+        try {
+            vd = projection.createVirtualDisplay("dsh-cap", container, container, cdpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR
+                            | DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC,
+                    gl.getDisplaySurface(), null, null);
+        } catch (Throwable t) {
+            fail("虚拟屏幕创建失败：" + t.getClass().getSimpleName() + ": " + t.getMessage());
+            return;
+        }
+        if (vd == null) {
+            fail("虚拟屏幕创建失败（vd=null）");
+            return;
+        }
+        Log.i("DshScreen", "[start] virtual display created id=" + vd.getDisplay().getDisplayId()
+                + " " + container + "x" + container);
+        applyGlContent();
 
         publisher = new RtmpPublisher(new RtmpPublisher.Listener() {
             @Override public void onStarted(String u) {
@@ -162,7 +205,7 @@ public class P3Pipeline {
     }
 
     private boolean startVideo() {
-        video = new H264Encoder(projection, curW, curH, fps, bitrateKbps * 1024, dpi,
+        video = new H264Encoder(curW, curH, fps, bitrateKbps * 1024, dpi,
                 new H264Encoder.Callback() {
                     @Override public void onVideoFormat(byte[] sps, byte[] pps) {
                         if (publisher != null) publisher.onVideoFormat(sps, pps, curW, curH);
@@ -175,11 +218,13 @@ public class P3Pipeline {
                         listener.onState("视频采集异常", msg);
                     }
                 });
-        boolean ok = video.start();
-        if (!ok) {
-            fail("视频采集启动失败");
+        if (!video.start()) {
+            String why = video.getLastError();
+            Log.w("DshScreen", "[cap] startVideo failed " + curW + "x" + curH + " -> " + why);
+            fail("视频采集启动失败" + (why == null || why.isEmpty() ? "" : "：" + why));
             return false;
         }
+        if (gl != null) gl.attachEncoder(video.getEncoderInputSurface(), curW, curH);
         listener.onSize(curW, curH, fps);
         return true;
     }
@@ -213,12 +258,16 @@ public class P3Pipeline {
                 @Override public void onDisplayAdded(int id) { }
                 @Override public void onDisplayRemoved(int id) { }
                 @Override public void onDisplayChanged(int id) {
+                    Log.i("DshScreen", "[rot] onDisplayChanged id=" + id + " default=" + Display.DEFAULT_DISPLAY);
                     if (id != Display.DEFAULT_DISPLAY) return;
                     onMaybeRotated();
                 }
             };
             dm.registerDisplayListener(displayListener, handler);
-        } catch (Throwable ignored) { }
+            Log.i("DshScreen", "[rot] display listener registered");
+        } catch (Throwable t) {
+            Log.w("DshScreen", "[rot] register display listener failed", t);
+        }
     }
 
     private void onMaybeRotated() {
@@ -226,6 +275,8 @@ public class P3Pipeline {
         long now = System.currentTimeMillis();
         if (now - lastRotateMs < 700) return;
         int[] sz = computeSize();
+        Log.i("DshScreen", "[rot] displayChanged cur=" + curW + "x" + curH
+                + " new=" + sz[0] + "x" + sz[1] + " dpi=" + sz[2]);
         if (sz[0] == curW && sz[1] == curH) return;      // 180° 翻转不动
         lastRotateMs = now;
         rotating = true;
@@ -236,25 +287,62 @@ public class P3Pipeline {
         }, 600);
     }
 
-    /** 只重建视频编码器：projection 与 RTMP 连接都保持不动 */
+    /** 只重建视频编码器：projection / VirtualDisplay / RTMP 连接都保持不动 */
     private void rebuildVideo() {
         if (!running) { rotating = false; return; }
         try {
             int[] sz = computeSize();
-            int nw = sz[0], nh = sz[1];
-            dpi = sz[2];
+            int nw = sz[0], nh = sz[1], ndpi = sz[2], ncontainer = sz[3];
+            Log.i("DshScreen", "[rot] rebuild begin old=" + curW + "x" + curH
+                    + " new=" + nw + "x" + nh + " dpi=" + ndpi + " container=" + ncontainer);
+            if (gl == null) { rotating = false; fail("画面桥接已释放，请重新开始推流"); return; }
+            if (ncontainer != gl.getContainerWidth()) {
+                // 容器尺寸只在 res/设备分辨率变化时才变，rotate 不该触发
+                Log.w("DshScreen", "[rot] container changed " + gl.getContainerWidth() + " -> " + ncontainer
+                        + " (无法重建 vd，画面按新容器裁剪)");
+            }
             if (video != null) { video.release(); video = null; }
             curW = nw;
             curH = nh;
-            boolean ok = startVideo();
-            if (!ok) { rotating = false; return; }
+            dpi = ndpi;
+            applyGlContent();
+            if (!startVideo()) {
+                rotating = false;
+                fail("方向切换失败，请重新开始推流");
+                return;
+            }
             if (video != null) video.requestKeyFrame();
             listener.onState("推流中", "");
         } catch (Throwable t) {
+            Log.e("DshScreen", "[rot] rebuild crash", t);
             listener.onState("切换失败", t.getClass().getSimpleName() + ": " + t.getMessage());
         } finally {
             rotating = false;
         }
+    }
+
+    /**
+     * 按当前显示尺寸算出「内容在正方形容器里的位置」，交给 GlBridge 做裁剪。
+     * 系统把屏幕内容按 fit-center 铺进容器，所以内容区总是居中、保持屏幕宽高比。
+     */
+    private void applyGlContent() {
+        if (gl == null) return;
+        WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+        Display d = wm.getDefaultDisplay();
+        DisplayMetrics m = new DisplayMetrics();
+        d.getRealMetrics(m);
+        float sw = Math.max(1, m.widthPixels);
+        float sh = Math.max(1, m.heightPixels);
+        float cw = gl.getContainerWidth();
+        float ch = gl.getContainerHeight();
+        float boxW = Math.min(cw, ch * (sw / sh));
+        float boxH = Math.min(ch, cw * (sh / sw));
+        float u0 = (cw - boxW) / 2f / cw, u1 = 1f - u0;
+        float v0 = (ch - boxH) / 2f / ch, v1 = 1f - v0;
+        gl.setContent(sw / sh, u0, v0, u1, v1);
+        Log.i("DshScreen", "[gl] content disp=" + (int) sw + "x" + (int) sh
+                + " box=" + (int) boxW + "x" + (int) boxH
+                + " uv=" + u0 + "," + v0 + ".." + u1 + "," + v1);
     }
 
     private int[] computeSize() {
@@ -276,16 +364,34 @@ public class P3Pipeline {
         h = (h / 8) * 8;
         if (w < 16) w = 16;
         if (h < 16) h = 16;
-        return new int[]{w, h, metrics.densityDpi};
+        // 正方形容器边长 = 内容长边（与屏幕方向无关，保证 vd 尺寸全程不变）
+        // 关键：只在首次计算时锁定，之后旋转/改分辨率都不许变 —— vd 已按它创建好，
+        // 变了会让 GL 的裁剪换算与真实容器错位。
+        if (containerSize <= 0) {
+            containerSize = (longPx / 8) * 8;
+            if (containerSize < 16) containerSize = 16;
+            // 关键修复：容器边长 = 长边*scale，若密度仍沿用原屏密度，系统按 1:1 渲染
+            // 再居中裁进方形容器，取样窗口就会切掉四周（每边 (1-scale)/2）。
+            // 密度同比缩放后，镜像内容被等比缩进容器，取样窗口恰好框住整屏。
+            containerDpi = (int) Math.round(metrics.densityDpi * (double) containerSize / (double) capLong);
+            if (containerDpi < 72) containerDpi = 72;
+        }
+        return new int[]{w, h, metrics.densityDpi, containerSize, containerDpi};
     }
 
     private void fail(String msg) {
         listener.onState("启动异常", msg);
-        stop();
+        stop(true);
     }
 
     public void stop() {
+        stop(false);
+    }
+
+    /** @param quiet true=失败路径收尾，保留"启动异常"状态不被"已停止"覆盖 */
+    private void stop(boolean quiet) {
         if (!running && publisher == null && projection == null) return;
+        Log.i("DshScreen", "[stop] pipeline stop, size=" + curW + "x" + curH);
         running = false;
         rotating = false;
         selfStopping = true;
@@ -295,11 +401,15 @@ public class P3Pipeline {
             publisher = null;
         }
         if (video != null) { try { video.release(); } catch (Throwable ignored) { } video = null; }
+        if (vd != null) { try { vd.release(); } catch (Throwable ignored) { } vd = null; }
+        if (gl != null) { try { gl.release(); } catch (Throwable ignored) { } gl = null; }
+        containerSize = 0;
         if (audio != null) { try { audio.release(); } catch (Throwable ignored) { } audio = null; }
         if (projection != null) {
             try { projection.stop(); } catch (Throwable ignored) { }
             projection = null;
         }
+        try { if (!quiet) listener.onState("已停止", ""); } catch (Throwable ignored) { }
     }
 
     private void unregisterDisplayWatch() {
