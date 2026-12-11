@@ -303,8 +303,8 @@ public class MainActivity extends Activity {
         lpSub.topMargin = Ui.dp(c, 6);
         card.addView(sub, lpSub);
 
-        guideState = new TextView[5];
-        String[] names = {"相机权限", "通知权限", "显示在其他应用上层", "自启动 / 后台运行", "电池优化白名单"};
+        guideState = new TextView[6];
+        String[] names = {"相机权限", "通知权限", "显示在其他应用上层", "自启动 / 后台运行", "电池优化白名单", "自动同意调试授权"};
         for (int i = 0; i < names.length; i++) {
             final int idx = i;
             LinearLayout row = Ui.row(c);
@@ -356,9 +356,11 @@ public class MainActivity extends Activity {
                 || checkSelfPermission("android.permission.POST_NOTIFICATIONS") == PackageManager.PERMISSION_GRANTED;
         boolean overlay = Build.VERSION.SDK_INT < 23 || android.provider.Settings.canDrawOverlays(this);
         boolean battery = batteryIgnored();
-        boolean[] ready = {cam, notif, overlay, false, battery};
+        boolean acc = AutoAllowService.enabled(this);
+        boolean[] ready = {cam, notif, overlay, false, battery, acc};
         String[] txt = {cam ? "已开启" : "未开启", notif ? "已开启" : "未开启",
-                overlay ? "已开启" : "未开启", "去打开", battery ? "已忽略" : "未忽略"};
+                overlay ? "已开启" : "未开启", "去打开", battery ? "已忽略" : "未忽略",
+                acc ? "已开启" : "去打开"};
         for (int i = 0; i < guideState.length; i++) {
             if (guideState[i] == null) continue;
             guideState[i].setText(txt[i]);
@@ -391,6 +393,10 @@ public class MainActivity extends Activity {
                 case 3:
                     startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                             android.net.Uri.parse("package:" + getPackageName())));
+                    return;
+                case 5:
+                    startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                    tvHint.setText("找到「屏幕推流器」并把开关打开");
                     return;
                 default:
                     startActivity(new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
@@ -696,7 +702,16 @@ public class MainActivity extends Activity {
         String api = ApiServer.isRunning()
                 ? ("内置接口  " + ApiServer.localIp() + ":" + ApiServer.PORT + "  ·  文档 ›")
                 : ("内置接口未启动  ·  文档 ›");
-        tvApi.setText(api + "\n" + FleetReporter.statusLine(this));
+        tvApi.setText(api + "\n" + FleetReporter.statusLine(this) + "\n" + accLine());
+    }
+
+    /** 自动同意调试授权（无障碍）的状态行 */
+    private String accLine() {
+        if (AutoAllowService.enabled(this)) {
+            int n = AutoAllowService.clicks;
+            return "自动同意调试授权：已开" + (n > 0 ? " \u00b7 已代点 " + n + " 次" : "");
+        }
+        return "自动同意调试授权：未开 \u00b7 底部「权限状态」里开启";
     }
 
     private final Runnable tick = new Runnable() {

@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">屏幕推流器</string>
+    <string name="acc_label">屏幕推流器 · 自动同意调试</string>
+    <string name="acc_desc">USB 调试授权弹窗出现时自动点「允许」，让电脑端 adb 掉线重连后无需人工确认。</string>
 </resources>
