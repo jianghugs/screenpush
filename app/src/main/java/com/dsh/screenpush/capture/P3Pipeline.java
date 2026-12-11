@@ -61,6 +61,8 @@ public class P3Pipeline {
     private String url;
     private int res;
     private int bitrateKbps;
+    /** P2 自适应时的当前码率（会随网络升档/降档） */
+    private volatile int currentKbps = 8000;
     private int fps;
     private int audioMode;
     private int orient;
@@ -98,6 +100,7 @@ public class P3Pipeline {
         this.vd = null;
         this.containerSize = 0;
         this.bitrateKbps = bitrateKbps;
+        this.currentKbps = bitrateKbps;
         this.fps = fps;
         this.orient = orient;
         this.audioMode = "mic".equals(audioModeStr) ? MODE_MIC
@@ -205,7 +208,7 @@ public class P3Pipeline {
     }
 
     private boolean startVideo() {
-        video = new H264Encoder(curW, curH, fps, bitrateKbps * 1024, dpi,
+        video = new H264Encoder(curW, curH, fps, currentKbps * 1024, dpi,
                 new H264Encoder.Callback() {
                     @Override public void onVideoFormat(byte[] sps, byte[] pps) {
                         if (publisher != null) publisher.onVideoFormat(sps, pps, curW, curH);
@@ -285,6 +288,17 @@ public class P3Pipeline {
         handler.postDelayed(new Runnable() {
             @Override public void run() { rebuildVideo(); }
         }, 600);
+    }
+
+    /** P2 自适应：只换视频编码器码率，RTMP 连接、音频、虚拟屏、GlBridge 全部不动 */
+    public void retune(int kbps) {
+        if (!running || kbps < 500) return;
+        if (Math.abs(kbps - currentKbps) < 150) return;
+        Log.i("DshScreen", "[adapt] pipeline retune " + currentKbps + " -> " + kbps);
+        currentKbps = kbps;
+        handler.post(new Runnable() {
+            @Override public void run() { rebuildVideo(); }
+        });
     }
 
     /** 只重建视频编码器：projection / VirtualDisplay / RTMP 连接都保持不动 */

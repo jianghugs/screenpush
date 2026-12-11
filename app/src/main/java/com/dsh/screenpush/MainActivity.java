@@ -112,13 +112,14 @@ public class MainActivity extends Activity {
         refreshTarget();
         applySourceUi();
         refreshGuide();
+        uiRunState = -1;   // 回前台强制重刷按钮外观
         h.post(tick);
     }
 
     @Override protected void onPause() {
         super.onPause();
         if (camera != null) camera.setForeground(false);
-        h.removeCallbacksAndMessages(null);
+        h.removeCallbacks(tick);
     }
 
     @Override protected void onDestroy() {
@@ -692,9 +693,10 @@ public class MainActivity extends Activity {
 
     private void updateApiLine() {
         if (tvApi == null) return;
-        tvApi.setText(ApiServer.isRunning()
+        String api = ApiServer.isRunning()
                 ? ("内置接口  " + ApiServer.localIp() + ":" + ApiServer.PORT + "  ·  文档 ›")
-                : ("内置接口未启动  ·  文档 ›"));
+                : ("内置接口未启动  ·  文档 ›");
+        tvApi.setText(api + "\n" + FleetReporter.statusLine(this));
     }
 
     private final Runnable tick = new Runnable() {
@@ -723,22 +725,22 @@ public class MainActivity extends Activity {
                 String dur = String.format("%02d:%02d:%02d", sec / 3600, (sec % 3600) / 60, sec % 60);
                 if (uiRunState != 1) {
                     uiRunState = 1;
-                    btn.setBackground(Ui.circle(Ui.RED));
-                    st(btnL1, "\u63a8\u6d41\u4e2d");
                     btnL2.setTextSize(30f);
                     btnL2.setTypeface(null, Typeface.BOLD);
                     st(tvHint, "\u70b9\u4e00\u4e0b\u505c\u6b62");
                 }
+                // 颜色与文案每帧都设：回前台时跳变分支不一定会跑
+                btn.setBackground(Ui.circle(Ui.RED));
+                st(btnL1, "\u63a8\u6d41\u4e2d");
                 st(btnL2, dur);
-                st(btnL3, Status.bitrateKbps + " kbps \u00b7 " + Status.size.replaceAll(".*@", "") + "fps");
+                st(btnL3, (Status.adaptive ? ("自适应 " + ((Status.adaptKbps + 500) / 1000) + "M \u00b7 ") : "")
+                        + Status.bitrateKbps + " kbps \u00b7 " + Status.size.replaceAll(".*@", "") + "fps");
                 st(tvInfo, "\u753b\u9762 " + Status.size + "  \u00b7  \u97f3\u9891 " + Status.audioText
                         + "\n\u91cd\u8fde " + Status.retry + " \u6b21" + (Status.lastError == null
                         || Status.lastError.isEmpty() ? "" : "  \u00b7  " + Status.lastError));
             } else {
                 if (uiRunState != 0) {
                     uiRunState = 0;
-                    btn.setBackground(Ui.circle(Ui.GREEN));
-                    st(btnL1, "\u5f00\u59cb\u63a8\u6d41");
                     btnL2.setTextSize(13f);
                     btnL2.setTypeface(null, Typeface.NORMAL);
                     st(btnL2, "\u70b9\u4e00\u4e0b\u5373\u53ef");
@@ -747,6 +749,8 @@ public class MainActivity extends Activity {
                             ? "推流中再点一次即停止（屏幕源授权可复用）"
                             : "推流中再点一次即停止（屏幕源每次需系统确认）");
                 }
+                btn.setBackground(Ui.circle(Ui.GREEN));
+                st(btnL1, "\u5f00\u59cb\u63a8\u6d41");
                 String info = "";
                 if ("\u5df2\u505c\u6b62".equals(Status.state) || "\u5df2\u65ad\u5f00".equals(Status.state)
                         || "\u8fde\u63a5\u5931\u8d25".equals(Status.state) || "\u5df2\u653e\u5f03\u91cd\u8fde".equals(Status.state)

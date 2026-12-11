@@ -73,6 +73,7 @@ public class Ui {
         private final TextView[] items;
         private int index;
         private OnPick pick;
+        private boolean[] dis;
 
         public Seg(Context c, String[] labels, int selected, OnPick p) {
             super(c);
@@ -104,8 +105,19 @@ public class Ui {
 
         public int getIndex() { return index; }
 
+        public void setDisabled(boolean[] d) {
+            dis = d;
+            paint();
+        }
+
+        public boolean isDisabled(int i) {
+            return dis != null && i >= 0 && i < dis.length && dis[i];
+        }
+
         public void setIndex(int i, boolean notify) {
-            index = Math.max(0, Math.min(i, items.length - 1));
+            int j = Math.max(0, Math.min(i, items.length - 1));
+            if (isDisabled(j) && j != index) return;   // 置灰档点不动
+            index = j;
             paint();
             if (notify && pick != null) pick.onPick(index);
         }
@@ -113,6 +125,12 @@ public class Ui {
         private void paint() {
             Context c = getContext();
             for (int i = 0; i < items.length; i++) {
+                if (isDisabled(i)) {
+                    items[i].setTextColor(0xFF3B4147);
+                    items[i].setTypeface(null, android.graphics.Typeface.NORMAL);
+                    items[i].setBackground(null);
+                    continue;
+                }
                 boolean on = i == index;
                 items[i].setTextColor(on ? 0xFF0B1410 : SUB);
                 items[i].setTypeface(null, on ? android.graphics.Typeface.BOLD

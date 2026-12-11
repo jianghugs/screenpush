@@ -10,6 +10,9 @@ public class Status {
     public static volatile String lastError = "";
     public static volatile String target = "";
     public static volatile String size = "";
+    /** P2 自适应码率：是否启用、当前目标 kbps */
+    public static volatile boolean adaptive = false;
+    public static volatile int adaptKbps = 0;
     public static volatile String audioText = "-";
     /** 视频源：0 屏幕 / 1 后置 / 2 前置 */
     public static volatile int source = 0;
@@ -23,5 +26,6 @@ public class Status {
     public static void reset() {
         state = "空闲"; bitrateKbps = 0; startMs = 0; retry = 0;
         running = false; lastError = ""; target = ""; size = ""; audioText = "-";
+        adaptive = false; adaptKbps = 0;
     }
 }

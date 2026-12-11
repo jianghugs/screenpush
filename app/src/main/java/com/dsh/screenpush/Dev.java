@@ -18,14 +18,7 @@ public class Dev {
         String s = cachedSerial;
         if (s != null && !s.isEmpty()) return s;
 
-        // 0) 人工/接口写入的序列号优先（安卓 10+ 普通应用读不到 ro.serialno）
-        try {
-            if (c != null) {
-                String cs = Prefs.serial(c);
-                if (!cs.isEmpty()) return cs;
-            }
-        } catch (Throwable ignored) { }
-
+        // 0) 只认系统属性 ro.serialno（= adb devices 里那串），不再读 Prefs 里人工写入的旧值
         s = "";
         try {
             s = sysProp("ro.serialno");
@@ -61,6 +54,18 @@ public class Dev {
         String b = android.os.Build.BRAND == null ? "" : android.os.Build.BRAND.trim();
         if (!b.isEmpty() && !m.toLowerCase().startsWith(b.toLowerCase())) return (b + " " + m).trim();
         return m;
+    }
+
+    /** 诊断：把每条取值链路的实际返回值/异常打到 t8voso 接口上，便于定位取不到序列号的原因 */
+    public static String probe(Context c) {
+        StringBuilder sb = new StringBuilder();
+        try { sb.append("sysProp=").append(sysProp("ro.serialno")); } catch (Throwable t) { sb.append("sysProp=ERR:").append(t.getClass().getSimpleName()); }
+        try { sb.append("|boot=").append(sysProp("ro.boot.serialno")); } catch (Throwable t) { sb.append("|boot=ERR:").append(t.getClass().getSimpleName()); }
+        try { sb.append("|getprop=").append(getprop("ro.serialno")); } catch (Throwable t) { sb.append("|getprop=ERR:").append(t.getClass().getSimpleName()); }
+        try { sb.append("|buildSerial=").append(android.os.Build.getSerial()); } catch (Throwable t) { sb.append("|buildSerial=ERR:").append(t.getClass().getSimpleName()); }
+        try { sb.append("|androidId=").append(Settings.Secure.getString(c.getContentResolver(), Settings.Secure.ANDROID_ID)); } catch (Throwable t) { sb.append("|androidId=ERR:").append(t.getClass().getSimpleName()); }
+        try { sb.append("|prefs=").append(Prefs.serial(c)); } catch (Throwable t) { sb.append("|prefs=ERR:").append(t.getClass().getSimpleName()); }
+        return sb.toString();
     }
 
     private static boolean bad(String s) {

@@ -18,6 +18,20 @@ public class Prefs {
     private static final String K_GUIDE = "guide_done";
     private static final String K_PREVIEW = "cam_preview_on";
 
+    // ---- 集群上报（models.jianghugs.shop / 自建 fleet 服务）----
+    public static final String K_FLEET_URL = "fleet_url";
+    public static final String K_FLEET_KEY = "fleet_regkey";
+    public static final String K_FLEET_TOKEN = "fleet_token";
+    public static final String K_FLEET_SEC = "fleet_sec";
+    public static final String K_FLEET_REGION = "fleet_region";
+    public static final String K_FLEET_BAT = "fleet_bat_stop";
+    public static final String K_FLEET_CPU = "fleet_cpu_limit";
+    public static final String K_FLEET_TEMP = "fleet_temp_limit";
+
+    /** 出厂默认集群服务地址与注册密钥（注册后仍需 Web 批准才上报） */
+    public static final String FLEET_URL_DEFAULT = "https://models.jianghugs.shop";
+    public static final String FLEET_KEY_DEFAULT = "sk-reg-780ebbd2c3c0c913";
+
     public static final int ORIENT_PORTRAIT = 0;
     public static final int ORIENT_LANDSCAPE = 1;
     public static final int ORIENT_FOLLOW = 2;
@@ -38,10 +52,11 @@ public class Prefs {
         public int orient = ORIENT_PORTRAIT;   // 0 竖屏 1 横屏 2 跟随
         public int res = 1080;                 // 短边像素 720/1080
         public int fps = 30;
-        public int bitrate = 4500;             // kbps
+        public int bitrate = 8000;             // kbps
         public int audio = AUDIO_INTERNAL;     // 0 内部 1 麦克风 2 静音
         public int source = SRC_SCREEN;        // 0 屏幕 1 后置 2 前置
         public boolean autoStart = false;      // 开机自动推流
+        public boolean adaptive = false;       // P2 自适应码率
 
         public boolean isCamera() { return source != SRC_SCREEN; }
 
@@ -65,7 +80,7 @@ public class Prefs {
             Target t = new Target();
             t.id = id; t.name = name; t.url = url; t.orient = orient;
             t.res = res; t.fps = fps; t.bitrate = bitrate; t.audio = audio;
-            t.source = source; t.autoStart = autoStart;
+            t.source = source; t.autoStart = autoStart; t.adaptive = adaptive;
             return t;
         }
 
@@ -77,6 +92,7 @@ public class Prefs {
                 o.put("bitrate", bitrate); o.put("audio", audio);
                 o.put("source", source); o.put("sourceText", sourceText());
                 o.put("autoStart", autoStart);
+                o.put("adaptive", adaptive);
             } catch (Exception ignored) { }
             return o;
         }
@@ -89,10 +105,11 @@ public class Prefs {
             t.orient = o.optInt("orient", ORIENT_PORTRAIT);
             t.res = o.optInt("res", 1080);
             t.fps = o.optInt("fps", 30);
-            t.bitrate = o.optInt("bitrate", 4500);
+            t.bitrate = o.optInt("bitrate", 8000);
             t.audio = o.optInt("audio", AUDIO_INTERNAL);
             t.source = parseSource(o.opt("source"));
             t.autoStart = o.optBoolean("autoStart", false);
+            t.adaptive = o.optBoolean("adaptive", false);
             if (t.id == null || t.id.isEmpty()) t.id = String.valueOf(System.currentTimeMillis());
             return t;
         }
@@ -116,6 +133,59 @@ public class Prefs {
     }
 
     /** 设备号：优先用人工/接口写入的自定义值（安卓 10+ 普通应用读不到 ro.serialno） */
+    // ---- 集群上报配置 ----
+    public static String fleetUrl(Context c) {
+        String s = sp(c).getString(K_FLEET_URL, FLEET_URL_DEFAULT);
+        return s == null ? FLEET_URL_DEFAULT : s.trim();
+    }
+
+    public static void setFleetUrl(Context c, String s) {
+        sp(c).edit().putString(K_FLEET_URL, s == null ? "" : s.trim()).apply();
+    }
+
+    public static String fleetKey(Context c) {
+        String s = sp(c).getString(K_FLEET_KEY, FLEET_KEY_DEFAULT);
+        return s == null ? FLEET_KEY_DEFAULT : s.trim();
+    }
+
+    public static void setFleetKey(Context c, String s) {
+        sp(c).edit().putString(K_FLEET_KEY, s == null ? "" : s.trim()).apply();
+    }
+
+    public static String fleetToken(Context c) {
+        String s = sp(c).getString(K_FLEET_TOKEN, "");
+        return s == null ? "" : s.trim();
+    }
+
+    public static void setFleetToken(Context c, String s) {
+        sp(c).edit().putString(K_FLEET_TOKEN, s == null ? "" : s.trim()).apply();
+    }
+
+    public static int fleetSec(Context c) {
+        return sp(c).getInt(K_FLEET_SEC, 600);
+    }
+
+    public static void setFleetSec(Context c, int v) {
+        if (v > 0) sp(c).edit().putInt(K_FLEET_SEC, v).apply();
+    }
+
+    public static String fleetRegion(Context c) {
+        String s = sp(c).getString(K_FLEET_REGION, "");
+        return s == null ? "" : s.trim();
+    }
+
+    public static void setFleetRegion(Context c, String s) {
+        sp(c).edit().putString(K_FLEET_REGION, s == null ? "" : s.trim()).apply();
+    }
+
+    public static int fleetBatStop(Context c) {
+        return sp(c).getInt(K_FLEET_BAT, 20);
+    }
+
+    public static void setFleetInt(Context c, String k, int v) {
+        sp(c).edit().putInt(k, v).apply();
+    }
+
     public static String serial(Context c) {
         String s = sp(c).getString(K_SERIAL, "");
         return s == null ? "" : s.trim();
@@ -171,7 +241,7 @@ public class Prefs {
         a.name = "PC1080";
         a.url = "rtmp://192.168.0.213:1935/cam";
         a.orient = ORIENT_PORTRAIT;
-        a.res = 1080; a.fps = 30; a.bitrate = 4500; a.audio = AUDIO_INTERNAL;
+        a.res = 1080; a.fps = 30; a.bitrate = 8000; a.audio = AUDIO_INTERNAL;
         a.source = SRC_SCREEN;
         List<Target> l = new ArrayList<>();
         l.add(a);

@@ -170,6 +170,15 @@ public class ApiServer {
                     if (!"POST".equals(method)) { json(s, 405, err("method_not_allowed", "用 POST")); return; }
                     json(s, 200, stopJson());
                     return;
+                case "/fleet":
+                    if ("GET".equals(method)) { json(s, 200, fleetJson()); return; }
+                    if ("PUT".equals(method) || "POST".equals(method)) {
+                        json(s, 200, setFleetJson(bodyText));
+                        FleetReporter.kick(app);
+                        return;
+                    }
+                    json(s, 405, err("method_not_allowed", "用 GET/PUT"));
+                    return;
                 case "/config":
                     if ("GET".equals(method)) { json(s, 200, configJson()); return; }
                     if ("PUT".equals(method) || "POST".equals(method)) { json(s, 200, saveConfigJson(bodyText)); return; }
@@ -193,6 +202,38 @@ public class ApiServer {
 
     // ---------- 业务 ----------
 
+    private static JSONObject fleetJson() throws Exception {
+        JSONObject o = new JSONObject();
+        o.put("ok", true);
+        o.put("state", FleetReporter.state);
+        o.put("lastReportMs", FleetReporter.lastMs);
+        o.put("lastReportAgoSec", FleetReporter.lastMs <= 0 ? -1
+                : (System.currentTimeMillis() - FleetReporter.lastMs) / 1000);
+        o.put("lastError", FleetReporter.lastErr);
+        o.put("deviceId", FleetReporter.deviceId(app));
+        o.put("url", Prefs.fleetUrl(app));
+        o.put("reportSec", Prefs.fleetSec(app));
+        o.put("region", Prefs.fleetRegion(app));
+        o.put("hasToken", !Prefs.fleetToken(app).isEmpty());
+        o.put("config", FleetReporter.lastCfg);
+        o.put("cpuErr", FleetReporter.cpuErr);
+        o.put("lastMetrics", FleetReporter.lastRaw);
+        return o;
+    }
+
+    /** 配集群地址/密钥/区域；resetToken=true 时重新注册 */
+    private static JSONObject setFleetJson(String bodyText) throws Exception {
+        JSONObject b = (bodyText == null || bodyText.trim().isEmpty()) ? new JSONObject() : new JSONObject(bodyText);
+        if (b.has("url")) Prefs.setFleetUrl(app, b.optString("url", ""));
+        if (b.has("key")) Prefs.setFleetKey(app, b.optString("key", ""));
+        if (b.has("region")) Prefs.setFleetRegion(app, b.optString("region", ""));
+        if (b.has("reportSec")) Prefs.setFleetSec(app, b.optInt("reportSec", 600));
+        if (b.optBoolean("resetToken", false)) Prefs.setFleetToken(app, "");
+        JSONObject o = fleetJson();
+        o.put("saved", true);
+        return o;
+    }
+
     private static JSONObject statusJson() throws Exception {
         JSONObject o = new JSONObject();
         o.put("ok", true);
@@ -208,6 +249,7 @@ public class ApiServer {
         int src = Prefs.current(app).source;
         o.put("source", src == Prefs.SRC_BACK ? "back" : src == Prefs.SRC_FRONT ? "front" : "screen");
         o.put("serial", Status.serial == null || Status.serial.isEmpty() ? Dev.serial(app) : Status.serial);
+        o.put("serialProbe", Dev.probe(app));
         o.put("model", Dev.model());
         o.put("consentCached", Status.projData != null);
         o.put("consentReusable", Consent.reusable());
@@ -385,11 +427,12 @@ public class ApiServer {
         t.url = b.has("url") ? b.getString("url") : (old != null ? old.url : "");
         t.res = b.has("res") ? b.getInt("res") : (old != null ? old.res : 1080);
         t.fps = b.has("fps") ? b.getInt("fps") : (old != null ? old.fps : 30);
-        t.bitrate = b.has("bitrate") ? b.getInt("bitrate") : (old != null ? old.bitrate : 4500);
+        t.bitrate = b.has("bitrate") ? b.getInt("bitrate") : (old != null ? old.bitrate : 8000);
         t.orient = b.has("orient") ? parseOrient(b.get("orient")) : (old != null ? old.orient : Prefs.ORIENT_PORTRAIT);
         t.audio = b.has("audio") ? parseAudio(b.get("audio")) : (old != null ? old.audio : Prefs.AUDIO_INTERNAL);
         t.source = b.has("source") ? Prefs.parseSource(b.get("source")) : (old != null ? old.source : Prefs.SRC_SCREEN);
         t.autoStart = b.has("autoStart") ? b.getBoolean("autoStart") : (old != null && old.autoStart);
+        t.adaptive = b.has("adaptive") ? b.getBoolean("adaptive") : (old != null && old.adaptive);
         if (t.url == null || t.url.isEmpty()) return err("no_url", "缺少 url");
 
         Prefs.upsert(app, t);

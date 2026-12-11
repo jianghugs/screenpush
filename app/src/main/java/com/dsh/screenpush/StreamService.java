@@ -46,6 +46,7 @@ public class StreamService extends Service {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private P3Pipeline pipeline;
+    private AdaptiveController adaptiveCtl;
     private volatile boolean wantRun = false;
     private volatile boolean stopping = false;
     private int retries = 0;
@@ -55,6 +56,7 @@ public class StreamService extends Service {
         super.onCreate();
         INSTANCE = this;
         ApiServer.start(this);
+        FleetReporter.start(this);
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }
@@ -92,7 +94,7 @@ public class StreamService extends Service {
         if (ACTION_START.equals(action)) {
             url = intent.getStringExtra(EXTRA_URL);
             int res = intent.getIntExtra(EXTRA_RES, 720);
-            int bitrate = intent.getIntExtra(EXTRA_BITRATE, 4000);
+            int bitrate = intent.getIntExtra(EXTRA_BITRATE, 8000);
             int fps = intent.getIntExtra(EXTRA_FPS, 30);
             String audio = intent.getStringExtra(EXTRA_AUDIO);
             int orient = intent.getIntExtra(EXTRA_ORIENT, Prefs.ORIENT_PORTRAIT);
@@ -201,7 +203,10 @@ public class StreamService extends Service {
                     Status.size = "";
                 }
                 updateNotification();
-                if ("连接失败".equals(state)) scheduleRetry();
+                if ("连接失败".equals(state)) {
+                    if (adaptiveCtl != null) adaptiveCtl.onReconnect();
+                    scheduleRetry();
+                }
             }
             @Override public void onSize(int w, int h, int f) {
                 Status.size = w + "x" + h + "@" + f;
@@ -225,8 +230,15 @@ public class StreamService extends Service {
             }
         });
 
+        // P2：自适应模式下起播就用慢启动值（设定的 60%），让控制器和编码器从同一个数出发
+        Prefs.Target ct0 = Prefs.current(this);
+        boolean adaptOn = ct0 != null && ct0.adaptive;
+        int bootKbps = adaptOn
+                ? Math.max(AdaptiveController.MIN_KBPS, bitrate * 60 / 100) : bitrate;
+
         try {
-            pipeline.start(rc, data, url, res, bitrate, fps, audio, orient);
+            pipeline.start(rc, data, url, res, bootKbps, fps, audio, orient);
+            startAdaptive(bitrate);
             handler.removeCallbacks(watchdog);
             handler.postDelayed(watchdog, 5000);
         } catch (Throwable t) {
@@ -241,6 +253,7 @@ public class StreamService extends Service {
         @Override public void run() {
             if (!wantRun) return;
             if (pipeline == null || !pipeline.isRunning()) return;
+            if (adaptiveCtl != null) adaptiveCtl.onTick((int) Status.bitrateKbps, Status.retry);
             handler.postDelayed(this, 5000);
         }
     };
@@ -259,7 +272,28 @@ public class StreamService extends Service {
     }
 
     /** 停流但保留常驻服务（接口随时可再次 start） */
+    /** P2：按目标配置决定是否启用自适应（起跑 60%，上限 16000） */
+    private void startAdaptive(int baseKbps) {
+        adaptiveCtl = null;
+        Status.adaptive = false;
+        Status.adaptKbps = 0;
+        Prefs.Target ct = Prefs.current(this);
+        if (ct == null || !ct.adaptive) return;
+        adaptiveCtl = new AdaptiveController(baseKbps, AdaptiveController.MAX_KBPS,
+                new AdaptiveController.Sink() {
+                    @Override public void retune(int kbps) {
+                        Status.adaptKbps = kbps;
+                        if (pipeline != null) pipeline.retune(kbps);
+                    }
+                });
+        Status.adaptive = true;
+        Status.adaptKbps = adaptiveCtl.current();
+    }
+
     private void stopStreamInternal() {
+        adaptiveCtl = null;
+        Status.adaptive = false;
+        Status.adaptKbps = 0;
         try { CameraStreamer.shared(this).stop(); } catch (Throwable ignored) { }
         wantRun = false;
         stopping = true;

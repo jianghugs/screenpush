@@ -13,12 +13,12 @@ import android.widget.TextView;
 
 /** 目标编辑页 */
 public class EditActivity extends Activity {
-    private static final int[] RES_VALUES = {720, 1080};
-    private static final int[] FPS_VALUES = {30, 24, 15};
+    private static final int[] RES_VALUES = {720, 1080, 1440};
+    private static final int[] FPS_VALUES = {60, 30, 25, 24, 15};
 
     private Prefs.Target t;
     private EditText etName, etUrl, etBitrate;
-    private Ui.Seg segOrient, segRes, segFps, segAudio, segSource, segAuto;
+    private Ui.Seg segOrient, segRes, segFps, segAudio, segSource, segAuto, segAdapt;
     private boolean isNew;
 
     @Override protected void onCreate(Bundle b) {
@@ -33,7 +33,7 @@ public class EditActivity extends Activity {
             t.id = String.valueOf(System.currentTimeMillis());
             t.name = "新目标";
             t.url = "rtmp://192.168.0.213:1935/cam";
-            t.res = 1080; t.fps = 30; t.bitrate = 4500;
+            t.res = 1080; t.fps = 30; t.bitrate = 8000;
             t.audio = Prefs.AUDIO_INTERNAL; t.orient = Prefs.ORIENT_PORTRAIT;
         }
 
@@ -94,6 +94,18 @@ public class EditActivity extends Activity {
         lpH0.topMargin = Ui.dp(c, 5);
         body.addView(hintSrc, lpH0);
 
+        // 码率控制
+        body.addView(label(c, "码率控制"));
+        segAdapt = new Ui.Seg(c, new String[]{"手动", "自适应"}, t.adaptive ? 1 : 0, null);
+        body.addView(segAdapt, blockLp(c));
+        TextView hintAdapt = Ui.tv(c,
+                "自适应从下面设定值的 60% 起跑，跑顺了每 20 秒往上加 15%，一断线就砍回来并记住这个坎；范围 2–16M",
+                10.5f, Ui.DIM);
+        LinearLayout.LayoutParams lpHAdapt = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lpHAdapt.topMargin = Ui.dp(c, 5);
+        body.addView(hintAdapt, lpHAdapt);
+
         // 方向
         body.addView(label(c, "画面方向"));
         segOrient = new Ui.Seg(c, new String[]{"竖屏 9:16", "横屏 16:9", "跟随屏幕"}, t.orient, null);
@@ -107,38 +119,55 @@ public class EditActivity extends Activity {
         // 分辨率
         body.addView(label(c, "分辨率（短边）"));
         int resIdx = indexOf(RES_VALUES, t.res);
-        segRes = new Ui.Seg(c, new String[]{"720p", "1080p"}, resIdx, null);
+        segRes = new Ui.Seg(c, new String[]{"720p", "1080p", "1440p"}, resIdx,
+                new Ui.Seg.OnPick() {
+                    @Override public void onPick(int index) { applyFpsCaps(); }
+                });
         body.addView(segRes, blockLp(c));
 
         // 帧率
         body.addView(label(c, "帧率"));
-        segFps = new Ui.Seg(c, new String[]{"30", "24", "15"}, indexOf(FPS_VALUES, t.fps), null);
+        segFps = new Ui.Seg(c, new String[]{"60", "30", "25", "24", "15"},
+                indexOf(FPS_VALUES, t.fps), null);
         body.addView(segFps, blockLp(c));
+
+        applyResCaps();
+        applyFpsCaps();
+
+        TextView hintCaps = Ui.tv(c,
+                "灰色档位是这台手机的屏幕或 H.264 编码器吃不下。码率参考：720p 4–8M，1080p 8–16M",
+                10.5f, Ui.DIM);
+        LinearLayout.LayoutParams lpCaps = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lpCaps.topMargin = Ui.dp(c, 6);
+        body.addView(hintCaps, lpCaps);
 
         // 码率
         body.addView(label(c, "码率（kbps）"));
         etBitrate = input(c, String.valueOf(t.bitrate), true);
         body.addView(etBitrate);
-        LinearLayout chips = Ui.row(c);
-        LinearLayout.LayoutParams lpChips = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lpChips.topMargin = Ui.dp(c, 8);
-        chips.setLayoutParams(lpChips);
-        int[] quick = {2500, 4500, 8000};
-        for (int q : quick) {
-            final int val = q;
-            TextView chip = Ui.tv(c, String.valueOf(q), 12f, Ui.SUB);
-            chip.setBackground(Ui.round(Ui.FIELD, Ui.dp(c, 9)));
-            chip.setPadding(Ui.dp(c, 12), Ui.dp(c, 6), Ui.dp(c, 12), Ui.dp(c, 6));
-            chip.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) { etBitrate.setText(String.valueOf(val)); }
-            });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            lp.rightMargin = Ui.dp(c, 8);
-            chips.addView(chip, lp);
+        int[][] quick = {{4000, 6000, 8000}, {12000, 16000, 20000}};
+        for (int[] line : quick) {
+            LinearLayout rowq = Ui.row(c);
+            LinearLayout.LayoutParams lpRow = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            lpRow.topMargin = Ui.dp(c, 5);
+            rowq.setLayoutParams(lpRow);
+            for (int q : line) {
+                final int val = q;
+                TextView chip = Ui.tv(c, String.valueOf(q), 12f, Ui.SUB);
+                chip.setBackground(Ui.round(Ui.FIELD, Ui.dp(c, 9)));
+                chip.setPadding(Ui.dp(c, 12), Ui.dp(c, 6), Ui.dp(c, 12), Ui.dp(c, 6));
+                chip.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) { etBitrate.setText(String.valueOf(val)); }
+                });
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                lp.rightMargin = Ui.dp(c, 8);
+                rowq.addView(chip, lp);
+            }
+            body.addView(rowq);
         }
-        body.addView(chips);
 
         // 音频
         body.addView(label(c, "音频"));
@@ -173,6 +202,62 @@ public class EditActivity extends Activity {
         }
 
         setContentView(root);
+    }
+
+    /** 屏幕短边决定实际编码尺寸（res 是短边像素） */
+    /** 屏幕真实像素（不含状态栏/导航栏），横屏时窗口 metrics 会小一截，不能用 */
+    private int[] realSize() {
+        android.util.DisplayMetrics m = new android.util.DisplayMetrics();
+        ((android.view.WindowManager) getSystemService(android.content.Context.WINDOW_SERVICE))
+                .getDefaultDisplay().getRealMetrics(m);
+        return new int[]{m.widthPixels, m.heightPixels};
+    }
+
+    private int[] frameSize(int res) {
+        int[] rs = realSize();
+        int shortSide = Math.max(1, Math.min(rs[0], rs[1]));
+        int longSide = Math.max(rs[0], rs[1]);
+        int w = res;
+        int h = (int) Math.round((double) res * longSide / shortSide);
+        return new int[]{w - (w % 2), h - (h % 2)};
+    }
+
+    /** 屏幕短边 + 编码器能力决定哪些分辨率可选 */
+    private void applyResCaps() {
+        if (segRes == null) return;
+        int[] rs = realSize();
+        int shortSide = Math.min(rs[0], rs[1]);
+        boolean[] dis = new boolean[RES_VALUES.length];
+        for (int i = 0; i < RES_VALUES.length; i++) {
+            int[] wh = frameSize(RES_VALUES[i]);
+            boolean sup = Capabilities.supportsSize(wh[0], wh[1]);
+            android.util.Log.i("DshScreen", "[caps] res=" + RES_VALUES[i] + " wh=" + wh[0] + "x" + wh[1]
+                    + " shortSide=" + shortSide + " sup=" + sup);
+            dis[i] = RES_VALUES[i] > shortSide || !sup;
+        }
+        if (dis[segRes.getIndex()]) {
+            for (int i = RES_VALUES.length - 1; i >= 0; i--) {
+                if (!dis[i]) { segRes.setIndex(i, false); break; }
+            }
+        }
+        segRes.setDisabled(dis);
+    }
+
+    /** 帧率可选性跟着分辨率跑 */
+    private void applyFpsCaps() {
+        if (segFps == null || segRes == null) return;
+        int[] wh = frameSize(RES_VALUES[segRes.getIndex()]);
+        int top = Capabilities.maxFps(wh[0], wh[1]);
+        boolean[] dis = new boolean[FPS_VALUES.length];
+        for (int i = 0; i < FPS_VALUES.length; i++) {
+            dis[i] = FPS_VALUES[i] > top;
+        }
+        if (dis[segFps.getIndex()]) {
+            for (int i = 0; i < FPS_VALUES.length; i++) {
+                if (!dis[i]) { segFps.setIndex(i, false); break; }
+            }
+        }
+        segFps.setDisabled(dis);
     }
 
     private LinearLayout.LayoutParams blockLp(Context c) {
@@ -219,7 +304,7 @@ public class EditActivity extends Activity {
             etUrl.setError("推流地址不能为空");
             return;
         }
-        int br = 4500;
+        int br = 8000;
         try { br = Integer.parseInt(etBitrate.getText().toString().trim()); } catch (Exception ignored) { }
         if (br < 300) br = 300;
         if (br > 40000) br = 40000;
@@ -233,6 +318,7 @@ public class EditActivity extends Activity {
         t.audio = segAudio.getIndex();
         if (segSource != null) t.source = segSource.getIndex();
         if (segAuto != null) t.autoStart = segAuto.getIndex() == 1;
+        if (segAdapt != null) t.adaptive = segAdapt.getIndex() == 1;
         // 全局只保留一个「开机自启」，避免开机时抢同一条流
         if (t.autoStart) {
             for (Prefs.Target x : Prefs.targets(this)) {
