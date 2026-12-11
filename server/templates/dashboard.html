@@ -1,0 +1,32 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>负载总览 · 手机集群</title><link rel="stylesheet" href="/static/app.css"></head><body>
+<header><h1>手机集群 · 负载监控</h1>{{BANNER}}
+<div class="chips"><span class="chip">总计<b>{{C_TOTAL}}</b></span><span class="chip ok">在线<b>{{C_ON}}</b></span><span class="chip warn">高负载<b>{{C_HOT}}</b></span><span class="chip bad">过热<b>{{C_TEMP}}</b></span><span class="chip">低电量<b>{{C_LOW}}</b></span><span class="chip">待认证<b>{{C_PEND}}</b></span><span class="chip">心跳<b>10m</b></span></div>
+{{USERMENU}}</header>
+<div class="tabs">{{NAV}}</div>
+<main>
+<div class="kpis">
+<div class="kpi"><div class="k">平均 CPU</div><div class="v">{{K_CPU}}<small>%</small></div></div>
+<div class="kpi"><div class="k">平均内存</div><div class="v">{{K_MEM}}<small>%</small></div></div>
+<div class="kpi"><div class="k">平均温度</div><div class="v">{{K_TEMP}}<small>°C</small></div></div>
+<div class="kpi"><div class="k">高负载设备</div><div class="v" style="color:#d29922">{{C_HOT}}</div></div>
+<div class="kpi"><div class="k">低电量 &lt;25%</div><div class="v" style="color:#f85149">{{C_LOW}}</div></div>
+</div>
+<div class="card" style="margin-bottom:12px"><h2>分组<span class="r">手动指定 · 每组可设默认模板</span></h2>
+<div class="flt">{{G_CHIPS}}</div></div>
+<div class="split">
+<div class="card"><h2>设备负载<span class="r">在线 {{C_ON}} / 总 {{C_TOTAL}} · 来自设备心跳</span></h2>
+<table><thead><tr><th>设备</th><th>分组</th><th>机型</th><th class="num">CPU</th><th class="num">内存</th><th class="num">存储</th><th class="num">温度</th><th class="num">电量</th><th>状态</th><th class="num">上次上报</th></tr></thead>
+<tbody>{{DEVROWS}}</tbody></table></div>
+<div class="card"><h2>分组默认模板<span class="r">作用于该分组全部设备</span></h2><div class="pad">
+<form method="post" action="/groups/apply"><input type="hidden" name="csrf" value="{{CSRF}}">
+<div class="field"><label>分组</label><select name="group_id">{{G_OPTS}}</select></div>
+<div class="field"><label>默认模板（0 = 沿用全局默认）</label><select name="template_id">{{T_OPTS}}</select></div>
+<button class="primary" style="width:100%">应用到该分组</button></form>
+<div class="hint" style="margin-top:12px">当前生效范围：<b style="color:#e6edf3">{{G_NAME}}</b><br>
+推流 {{V_RTMP}}<br>{{V_SIZE}}<br>{{V_LIMITS}}<br>{{V_BATREP}}</div>
+<a class="tab" href="/dispatch" style="display:block;text-align:center;background:#1b4b7d;color:#e6edf3;border:1px solid #2a6db3;border-radius:7px;padding:9px;margin-top:12px;text-decoration:none">去下发页改全局默认</a>
+<div class="hint" style="margin-top:10px">分组在「设备」页手动指定；每次下发都记入操作日志。</div>
+</div></div>
+</div></main></body></html>

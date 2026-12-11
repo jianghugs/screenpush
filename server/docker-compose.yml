@@ -1,0 +1,17 @@
+services:
+  fleet:
+    build: .
+    image: fleet-web:1.0
+    container_name: fleet-web
+    restart: unless-stopped
+    ports:
+      - "8093:8093"
+    volumes:
+      - /opt/fleet/data:/data
+    environment:
+      TZ: Asia/Shanghai
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8093/healthz',timeout=3)"]
+      interval: 30s
+      timeout: 4s
+      retries: 3

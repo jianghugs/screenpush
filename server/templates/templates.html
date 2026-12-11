@@ -1,0 +1,38 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>模板 · 手机集群</title><link rel="stylesheet" href="/static/app.css"></head><body>
+<header><h1>配置模板库</h1>
+<div class="chips"><span class="chip">模板数<b>{{TCOUNT}}</b></span><span class="chip">分组可各自绑定</span></div>
+{{USERMENU}}</header>
+<div class="tabs">{{NAV}}</div>
+<main>
+<div class="split">
+<div class="card"><h2>模板列表<span class="r">宽 高 帧率 码率 上报 CPU 温度 低电量</span></h2>
+<table><thead><tr><th>模板（可直接改后保存）</th><th>配置摘要</th><th>操作</th></tr></thead>
+<tbody>{{ROWS}}</tbody></table></div>
+<div>
+<div class="card" style="margin-bottom:12px"><h2>新建模板</h2><div class="pad">
+<form method="post" action="/templates/save"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="id" value="0">
+<div class="field"><label>模板名</label><input type="text" name="name" placeholder="例如：户外机 720p 1.5M"></div>
+<div class="field"><label>推流地址</label><input type="text" name="rtmp" value="{{D_RTMP}}"></div>
+<div class="row">
+<div class="field" style="flex:1 1 70px"><label>宽</label><input type="text" name="width" value="{{D_W}}"></div>
+<div class="field" style="flex:1 1 70px"><label>高</label><input type="text" name="height" value="{{D_H}}"></div>
+<div class="field" style="flex:1 1 60px"><label>帧率</label><input type="text" name="fps" value="{{D_FPS}}"></div>
+<div class="field" style="flex:1 1 90px"><label>码率</label><input type="text" name="bitrate_kbps" value="{{D_BR}}"></div>
+</div>
+<div class="row" style="margin-top:11px">
+<div class="field" style="flex:1 1 90px"><label>上报 s</label><input type="text" name="report_sec" value="{{D_REPORT}}"></div>
+<div class="field" style="flex:1 1 60px"><label>CPU%</label><input type="text" name="cpu_limit" value="{{D_CPU}}"></div>
+<div class="field" style="flex:1 1 60px"><label>温度</label><input type="text" name="temp_limit" value="{{D_TEMP}}"></div>
+<div class="field" style="flex:1 1 60px"><label>低电</label><input type="text" name="battery_stop" value="{{D_BAT}}"></div>
+</div>
+<button class="primary" style="width:100%;margin-top:14px">创建模板</button></form>
+</div></div>
+<div class="card"><h2>规则</h2><div class="pad hint">
+· 模板是一套推流 + 负载参数，绑定到分组后对组内所有设备生效。<br>
+· 未填的项沿用全局默认（下发页维护）。<br>
+· 改模板后绑定它的分组下设备下次心跳即生效。
+</div></div>
+</div>
+</div></main></body></html>

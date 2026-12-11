@@ -1,0 +1,63 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>下发配置 · 手机集群</title><link rel="stylesheet" href="/static/app.css"></head><body>
+<header><h1>下发 · 模板与全局默认</h1>
+<div class="chips"><span class="chip">生效对象<b>未设分组模板的设备</b></span><span class="chip">心跳<b>10m</b></span></div>
+{{USERMENU}}</header>
+<div class="tabs">{{NAV}}</div>
+<main>
+{{BANNER}}
+<div class="split">
+<div>
+<div class="card" style="margin-bottom:12px"><h2>按模板一键下发<span class="r">选模板 + 选分组</span></h2>
+<form method="post" action="/dispatch/apply"><input type="hidden" name="csrf" value="{{CSRF}}">
+<div class="pad">
+<div class="row">
+<div class="field" style="flex:1 1 180px"><label>模板</label><select name="template_id">{{TPLOPTS}}</select></div>
+<div class="field" style="flex:1 1 200px"><label>下发到</label><select name="group_id">{{GOPTS}}</select></div>
+</div>
+<button class="primary" style="width:100%;margin-top:12px">一键下发</button>
+<div class="hint" style="margin-top:10px">选具体分组 = 把该模板设为这一组的默认模板（并清掉组内设备的单设备覆盖）；选「全部已批准设备」= 逐台覆盖写入，不动全局默认。</div>
+</div></form></div>
+<div class="card"><h2>推流与负载策略<span class="r">保存后写入全局默认</span></h2>
+<form method="post" action="/dispatch"><input type="hidden" name="csrf" value="{{CSRF}}">
+<div class="sec"><h3>推流</h3>
+<div class="field"><label>推流地址（可用 {device_id} 占位）</label><input type="text" name="rtmp" value="{{V_RTMP}}"></div>
+<div class="row">
+<div class="field" style="flex:1 1 80px"><label>宽</label><input type="text" name="width" value="{{V_W}}"></div>
+<div class="field" style="flex:1 1 80px"><label>高</label><input type="text" name="height" value="{{V_H}}"></div>
+<div class="field" style="flex:1 1 80px"><label>帧率</label><input type="text" name="fps" value="{{V_FPS}}"></div>
+<div class="field" style="flex:1 1 100px"><label>码率 kbps</label><input type="text" name="bitrate_kbps" value="{{V_BR}}"></div>
+</div>
+<div class="row" style="margin-top:11px">
+<div class="field" style="flex:1 1 100px"><label>编码</label><select name="codec"><option value="h264">H.264</option><option value="h265">H.265</option></select></div>
+<div class="field" style="flex:1 1 100px"><label>关键帧间隔</label><input type="text" name="gop" value="{{V_GOP}}"></div>
+<div class="field" style="flex:1 1 120px"><label>上报间隔 秒</label><input type="text" name="report_sec" value="{{V_REPORT}}"></div>
+</div>
+</div>
+<div class="sec"><h3>负载策略</h3>
+<div class="row">
+<div class="field" style="flex:1 1 100px"><label>CPU 上限 %</label><input type="text" name="cpu_limit" value="{{V_CPU}}"></div>
+<div class="field" style="flex:1 1 100px"><label>温度上限 °C</label><input type="text" name="temp_limit" value="{{V_TEMP}}"></div>
+<div class="field" style="flex:1 1 110px"><label>低电量停推 %</label><input type="text" name="battery_stop" value="{{V_BAT}}"></div>
+</div>
+<div class="chk" style="display:flex;gap:16px;margin-top:12px;font-size:12px;color:#7d8896">
+<label><input type="checkbox" name="auto_start" {{V_AUTO}}> 开播自动起流</label>
+<label><input type="checkbox" name="reconnect" {{V_RECONN}}> 断流自动重连</label>
+<label><input type="checkbox" name="screen_off" {{V_SCROFF}}> 息屏继续推流</label>
+</div>
+</div>
+<div class="sec"><h3>另存为模板（可选）</h3>
+<div class="field"><label>模板名，留空则只改全局默认</label><input type="text" name="tplname" placeholder="例如：货架机 1080p 3M"></div>
+</div>
+<div class="sec"><button class="primary" style="width:100%">保存并下发</button>
+<div class="hint" style="margin-top:10px">只影响未设分组模板的设备；要给某个分组用不同配置，去「分组」页设该分组的默认模板。</div></div>
+</form></div>
+</div>
+<div class="card"><h2>说明</h2><div class="pad hint">
+· 全局默认 → 分组默认模板 → 单设备覆盖，优先级从左到右升高。<br>
+· 设备下次心跳（默认 600 秒）即取到新配置，无需重装 APK。<br>
+· 注册密钥：<span class="mono" style="color:#e6edf3">{{REGKEY}}</span><br>
+· 每次保存都会记入操作日志（含操作人、内容、结果）。
+</div></div>
+</div></main></body></html>

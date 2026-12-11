@@ -1,0 +1,7 @@
+__pycache__/
+data/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+bootstrap-admin.txt

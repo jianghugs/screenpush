@@ -1,0 +1,38 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>设备 · 手机集群</title><link rel="stylesheet" href="/static/app.css"></head><body>
+<header><h1>设备与认证</h1>
+<div class="chips"><span class="chip">设备总数<b>{{STAT_TOTAL}}</b></span><span class="chip warn">待认证<b>{{STAT_PEND}}</b></span></div>
+{{USERMENU}}</header>
+<div class="tabs">{{NAV}}</div>
+<main>
+<div class="split">
+<div>
+<div class="card" style="margin-bottom:12px"><h2>待认证（{{STAT_PEND}}）<span class="r">批准时可填名称（序列号）并选分组</span></h2>
+<div class="flt">
+<form method="post" action="/devices/batch-approve" class="row">
+<input type="hidden" name="csrf" value="{{CSRF}}">
+<select name="group_id" style="min-width:150px">{{GROUPOPTS}}</select>
+<button class="mini primary">批准全部待认证并归入该分组</button>
+</form></div>
+<table><thead><tr><th>设备</th><th>名称 / 分组 / 批准</th><th>机型</th><th>系统</th><th>来源 IP</th><th class="num">首次请求</th><th>操作</th></tr></thead>
+<tbody>{{PENDING}}</tbody></table></div>
+<div class="card"><h2>已认证设备<span class="r">名称与分组都手动指定，改完点保存</span></h2>
+<table><thead><tr><th>设备</th><th>名称 / 分组</th><th>机型</th><th class="num">CPU</th><th class="num">内存</th><th class="num">存储</th><th class="num">温度</th><th class="num">电量</th><th>状态</th><th class="num">上次上报</th><th>操作</th></tr></thead>
+<tbody>{{ACTIVE}}</tbody></table></div>
+</div>
+<div class="card" style="margin-top:12px"><h2>安装包下载 <span class="r">push.apk</span></h2><div class="pad">
+<div class="field"><label>下载地址（手机浏览器打开即下载）</label><input type="text" value="{{DLURL}}" readonly></div>
+<div class="field"><label>下载码</label><input type="text" value="{{DLKEY}}" readonly></div>
+<div class="hint">· 链接已带下载码，可以发到任意一台设备去装。<br>· 装完打开 App 会自动注册，到「待认证」里批准并选好分组即开始上报。</div>
+</div></div>
+<div class="card" style="margin-top:12px"><h2>接入鉴权</h2><div class="pad">
+<div class="field"><label>注册密钥（APK 注册时用 X-Register-Key）</label><input type="text" value="{{REGKEY}}" readonly></div>
+<form method="post" action="/register-key"><input type="hidden" name="csrf" value="{{CSRF}}">
+<button class="mini bad" style="width:100%">更换注册密钥</button></form>
+<div class="hint" style="margin-top:12px">
+· 换密钥后旧密钥立即失效，已认证设备不受影响。<br>
+· 新设备注册后停在「待认证」，批准并指定分组后才开始上报数据。<br>
+· 上报表头 Authorization: Bearer &lt;设备令牌&gt;，上报间隔默认 600 秒。</div>
+</div></div>
+</div></main></body></html>

@@ -1,0 +1,27 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>分组 · 手机集群</title><link rel="stylesheet" href="/static/app.css"></head><body>
+<header><h1>分组与默认模板</h1>
+<div class="chips"><span class="chip">分组数<b>{{GCOUNT}}</b></span><span class="chip">分组手动指定</span></div>
+{{USERMENU}}</header>
+<div class="tabs">{{NAV}}</div>
+<main>
+<div class="split">
+<div class="card"><h2>分组列表<span class="r">改名 / 设默认模板 / 删除</span></h2>
+<table><thead><tr><th>分组（可改名、备注）</th><th class="num">设备数</th><th>默认模板</th><th>操作</th></tr></thead>
+<tbody>{{ROWS}}</tbody></table></div>
+<div>
+<div class="card" style="margin-bottom:12px"><h2>新建分组</h2><div class="pad">
+<form method="post" action="/groups/save"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="id" value="0">
+<div class="field"><label>分组名</label><input type="text" name="name" placeholder="例如：华东仓 / 货架区 / 门口"></div>
+<div class="field"><label>备注</label><input type="text" name="note" placeholder="可选"></div>
+<button class="primary" style="width:100%">创建分组</button></form>
+</div></div>
+<div class="card"><h2>规则</h2><div class="pad hint">
+· 分组<b style="color:#e6edf3">手动指定</b>：在「设备」页给每台设备选分组，待认证设备批准时可直接选。<br>
+· 每个分组可设一套<b style="color:#e6edf3">默认模板</b>，组内设备心跳时按模板下发；未设则沿用全局默认。<br>
+· 模板在「模板」页维护；删除分组时组内设备变为未分组，不会删设备。<br>
+· 所有改动都写操作日志。
+</div></div>
+</div>
+</div></main></body></html>
