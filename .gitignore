@@ -1,5 +1,6 @@
 # Gradle / Android
 .gradle/
+.gradle-user/
 build/
 app/build/
 local.properties
