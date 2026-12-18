@@ -1071,6 +1071,21 @@ MCP_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05",
 MCP_PROTOCOL_LATEST = MCP_PROTOCOL_VERSIONS[0]  # 客户端版本不在白名单时回服务端最高支持版本
 MCP_RPC_BATCH_MAX = 20                         # JSON-RPC batch 数组上限
 
+MCP_FILL_ACTIONS = ("already", "fill", "conflict", "not_approved", "not_found", "invalid")
+
+
+def _mcp_empty_counts():
+    return {k: 0 for k in MCP_FILL_ACTIONS}
+
+
+def _mcp_count_actions(items):
+    counts = _mcp_empty_counts()
+    for x in items or []:
+        k = x.get("action") or ""
+        if k:
+            counts[k] = counts.get(k, 0) + 1
+    return counts
+
 
 def _mcp_protocol_pick(v):
     """只接受白名单内的协议版本字符串；非字符串/未知版本一律回服务端最高支持版本。"""
@@ -1079,7 +1094,7 @@ def _mcp_protocol_pick(v):
     return MCP_PROTOCOL_LATEST
 
 
-# 只暴露 2 个业务工具：看 fleet 设备列表、改备注。
+# 只暴露 3 个业务工具：看 fleet 设备列表、按调用方给的映射填设备名、改备注。
 MCP_RPC_TOOLS = [
     {
         "name": "list_fleet_devices",
@@ -1094,6 +1109,59 @@ MCP_RPC_TOOLS = [
                 "query": {"type": "string", "description": "optional case-insensitive substring filter"},
                 "only_approved": {"type": "boolean", "description": "only approved devices"},
             },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fill_adb_serials",
+        "description": ("Fill fleet-web device name (the device page's ADB 序列号 field, max 32 chars) from an "
+                        "explicit device_id -> adb_serial mapping supplied by the caller: items (array of "
+                        "{device_id, adb_serial}) and/or mapping (object {\"<device_id>\": \"<adb_serial>\"}), "
+                        "at least one required. Both may be given and are merged; duplicate device_id with the "
+                        "same adb_serial is deduplicated, while one device_id mapped to two different "
+                        "adb_serial values rejects the whole call (ok:false, no writes). The server has NO ADB "
+                        "cache and never runs adb; adb_serial is never inferred from the APK serial / Android "
+                        "ID. Only approved devices are written (unapproved -> not_approved, unknown "
+                        "device_id -> not_found). adb_serial must be a non-empty string of at most 32 chars "
+                        "without control characters; longer/invalid values fail per item (action invalid, "
+                        "reason) and are never truncated. Action per item: already (name == adb_serial) / "
+                        "fill (name empty, whitespace-only, or == device_id) / conflict (any other non-empty "
+                        "different name; written only with overwrite=true) / not_approved / not_found / "
+                        "invalid. dry_run=true returns the plan only (no writes). Writes use an atomic guard "
+                        "(UPDATE devices SET name=?, cfg_version=cfg_version+1 WHERE device_id=? AND "
+                        "COALESCE(name,'')=? AND approved=1), write an audit row, then re-read the fleet list "
+                        "and report the actual name in after_name (mismatch -> result failed, reason "
+                        "verify_failed). Items are sorted by device_id and deduplicated. Returns ok, dry_run, "
+                        "overwrite, changed, applied, failed, counts (already/fill/conflict/not_approved/"
+                        "not_found/invalid), items (device_id, adb_serial, before_name, after_name, action, "
+                        "reason, result)."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "description": "explicit device_id -> adb_serial pairs",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "device_id": {"type": "string", "description": "fleet device_id (APK Android ID)"},
+                            "adb_serial": {"type": "string", "description": "ADB serial to write into name (<=32 chars)"},
+                        },
+                        "required": ["device_id", "adb_serial"],
+                        "additionalProperties": False,
+                    },
+                },
+                "mapping": {
+                    "type": "object",
+                    "description": "explicit object mapping {\"<device_id>\": \"<adb_serial>\"}",
+                    "additionalProperties": {"type": "string"},
+                },
+                "dry_run": {"type": "boolean", "default": False,
+                            "description": "return the plan without writing"},
+                "overwrite": {"type": "boolean", "default": False,
+                              "description": "also replace an existing different non-empty name (conflict items)"},
+            },
+            "anyOf": [{"required": ["items"]}, {"required": ["mapping"]}],
             "additionalProperties": False,
         },
     },
@@ -4461,6 +4529,218 @@ class H(BaseHTTPRequestHandler):
             devs = [x for x in devs if x.get("approved")]
         return {"ok": True, "count": len(devs), "devices": devs}
 
+    def mcp_tool_fill_adb_serials(self, args):
+        """按调用方显式提供的 device_id -> adb_serial 映射填写 devices.name。
+
+        服务端没有 ADB 缓存、不运行 adb、不读 APK serial/androidId 推断；
+        adb_serial 只来自本次调用的 items / mapping。
+        同一 device_id 相同 serial 去重；不同 serial 直接拒绝整次调用（ok:false）。
+        """
+        args = args if isinstance(args, dict) else {}
+        dry_run = _arg_bool(args.get("dry_run"))
+        overwrite = _arg_bool(args.get("overwrite"))
+
+        def _err(msg):
+            return {"ok": False, "error": msg, "dry_run": dry_run, "overwrite": overwrite,
+                    "changed": 0, "applied": 0, "failed": 0,
+                    "counts": _mcp_empty_counts(), "items": []}
+
+        extra = sorted(k for k in args if k not in ("items", "mapping", "dry_run", "overwrite"))
+        if extra:
+            return _err("unknown argument(s): %s (allowed: items, mapping, dry_run, overwrite)"
+                        % ", ".join(extra))
+        raw_items = args.get("items")
+        raw_mapping = args.get("mapping")
+        if raw_items is None and raw_mapping is None:
+            return _err("items or mapping is required")
+        if raw_items is not None and not isinstance(raw_items, list):
+            return _err("invalid items: must be an array of {device_id, adb_serial} objects")
+        if raw_mapping is not None and not isinstance(raw_mapping, dict):
+            return _err("invalid mapping: must be an object {device_id: adb_serial}")
+
+        raw_pairs = []
+        for it in (raw_items or []):
+            if not isinstance(it, dict):
+                return _err("invalid items: every item must be an object {device_id, adb_serial}")
+            raw_pairs.append((it.get("device_id"), it.get("adb_serial")))
+        for k, v in (raw_mapping or {}).items():
+            raw_pairs.append((k, v))
+
+        # 合并 / 去重：相同 device_id 相同 adb_serial 只保留一条；不同则整次拒绝。
+        merged = {}
+        bad_items = []
+        for did_raw, ser_raw in raw_pairs:
+            if not isinstance(did_raw, str) or not did_raw.strip():
+                bad_items.append({
+                    "device_id": (did_raw if isinstance(did_raw, str) else str(did_raw or "")),
+                    "adb_serial": (ser_raw if isinstance(ser_raw, str) else ""),
+                    "before_name": "", "after_name": "", "action": "invalid",
+                    "reason": "invalid device_id", "result": "invalid",
+                })
+                continue
+            did = did_raw.strip()
+            if did in merged:
+                a = merged[did]
+                same = ((a.strip() == ser_raw.strip()) if isinstance(a, str) and isinstance(ser_raw, str)
+                        else (a == ser_raw))
+                if not same:
+                    return _err("conflicting adb_serial for device_id %s: the same device_id cannot map "
+                                "to two different adb_serial values (dedupe requires identical values)" % did)
+                continue
+            merged[did] = ser_raw
+
+        results = []
+        writable = []
+        for did in sorted(merged):
+            ser_raw = merged[did]
+            it = {
+                "device_id": did,
+                "adb_serial": ser_raw if isinstance(ser_raw, str) else "",
+                "before_name": "", "after_name": "",
+                "action": "invalid", "reason": "", "result": "invalid",
+            }
+            results.append(it)
+            if not re.fullmatch(r"[A-Za-z0-9._:-]{4,64}", did):
+                it["reason"] = "invalid device_id"
+                continue
+            if not isinstance(ser_raw, str):
+                it["reason"] = "invalid adb_serial: must be a string"
+                continue
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in ser_raw):
+                it["reason"] = "invalid adb_serial: control characters not allowed"
+                continue
+            nm = ser_raw.strip()
+            it["adb_serial"] = nm
+            if not nm:
+                it["reason"] = "invalid adb_serial: empty"
+                continue
+            if len(nm) > NAME_MAX:
+                it["reason"] = "invalid adb_serial: too long (%d chars, max %d); not truncated" % (len(nm), NAME_MAX)
+                continue
+            row = q("SELECT name, approved FROM devices WHERE device_id=?", (did,), one=True)
+            if not row:
+                it["action"] = "not_found"
+                it["reason"] = "device not found"
+                it["result"] = "not_found"
+                continue
+            cur = row["name"] or ""
+            it["before_name"] = cur
+            it["after_name"] = cur
+            if not row["approved"]:
+                it["action"] = "not_approved"
+                it["reason"] = "device not approved"
+                it["result"] = "not_approved"
+                continue
+            if cur == nm:
+                it["action"] = "already"
+                it["reason"] = "name already equals adb_serial"
+                it["result"] = "unchanged"
+                continue
+            if cur.strip() == "" or cur.strip() == did:
+                it["action"] = "fill"
+                it["reason"] = "name is empty" if cur.strip() == "" else "name equals device_id"
+                it["after_name"] = nm
+                if dry_run:
+                    it["result"] = "would_fill"
+                else:
+                    it["result"] = "pending"
+                    writable.append(it)
+                continue
+            it["action"] = "conflict"
+            it["overwritable"] = True
+            it["reason"] = "name differs from adb_serial (pass overwrite=true to replace)"
+            if overwrite:
+                it["after_name"] = nm
+                if dry_run:
+                    it["result"] = "would_overwrite"
+                else:
+                    it["result"] = "pending"
+                    it["overwritten"] = False
+                    writable.append(it)
+            else:
+                it["result"] = "conflict"
+
+        results.extend(bad_items)
+        results.sort(key=lambda z: z.get("device_id") or "")
+
+        applied = 0
+        failed = 0
+        ip = client_ip(self)
+        if writable:
+            # 写节流：只对真写（非 dry_run 且至少有一项可写）计数；dry_run / 纯冲突不占额度。
+            wblocked, wretry = _mcp_write_hit(ip)
+            if wblocked:
+                return {"ok": False, "error": "write_rate_limited", "retry_after": wretry,
+                        "dry_run": dry_run, "overwrite": overwrite, "changed": 0, "applied": 0,
+                        "failed": 0, "counts": _mcp_count_actions(results), "items": []}
+            pending_verify = []
+            for it in writable:
+                did = it["device_id"]
+                nm = it["adb_serial"]
+                old = it["before_name"]
+                nr = qx("UPDATE devices SET name=?, cfg_version=cfg_version+1 "
+                        "WHERE device_id=? AND COALESCE(name,'')=? AND approved=1", (nm, did, old))
+                if nr:
+                    audit("mcp", "MCP 填写 ADB 序列号", target=did,
+                          detail="%s → %s" % (old or "(空)", nm), ip=ip)
+                    pending_verify.append(it)
+                else:
+                    row = q("SELECT name, approved FROM devices WHERE device_id=?", (did,), one=True)
+                    it["result"] = "failed"
+                    if not row:
+                        it["after_name"] = ""
+                        it["reason"] = "device not found since plan"
+                    elif not row["approved"]:
+                        it["after_name"] = row["name"] or ""
+                        it["reason"] = "device not approved since plan"
+                    else:
+                        it["current_name"] = row["name"] or ""
+                        it["after_name"] = it["current_name"]
+                        it["reason"] = ("name changed since plan: expected %r, now %r"
+                                        % (old, it["current_name"]))
+                    it["error"] = it["reason"]
+                    failed += 1
+            if pending_verify:
+                # 写入完成后重新读取 fleet 列表：after_name 以实际值为准，对不上记 failed。
+                fresh = {str(x.get("device_id") or ""): x for x in self._fleet_device_rows()}
+                for it in pending_verify:
+                    did = it["device_id"]
+                    actual = str((fresh.get(did) or {}).get("name") or "")
+                    it["after_name"] = actual
+                    if actual == it["adb_serial"]:
+                        it["result"] = "updated"
+                        if it["action"] == "conflict":
+                            it["overwritten"] = True
+                        applied += 1
+                    else:
+                        it["result"] = "failed"
+                        it["error"] = ("verify_failed: name after write is %r, expected %r"
+                                       % (actual, it["adb_serial"]))
+                        it["reason"] = it["error"]
+                        failed += 1
+
+        counts = _mcp_count_actions(results)
+        changed = applied
+        out = {"ok": True, "dry_run": dry_run, "overwrite": overwrite,
+               "changed": changed, "applied": applied, "failed": failed,
+               "counts": counts, "items": results}
+        if failed:
+            out["ok"] = False
+            out["error"] = "partial_failure" if applied else "all_failed"
+            out["message"] = "写入失败 %d 台（成功 %d 台）" % (failed, applied)
+        elif (not dry_run) and applied == 0 and counts.get("conflict"):
+            out["ok"] = False
+            out["error"] = "conflict"
+            out["message"] = ("没有写入任何设备：%d 台因设备名已是不同值而冲突"
+                              "（overwrite=true 可覆盖已有不同值）。" % counts.get("conflict"))
+        elif (not dry_run) and applied == 0 and counts.get("invalid"):
+            out["ok"] = False
+            out["error"] = "invalid_items"
+            out["message"] = "没有写入任何设备：%d 项输入非法（见 items[].reason）。" % counts.get("invalid")
+        elif dry_run:
+            out["message"] = "dry_run：只返回计划，未写入数据库。"
+        return out
+
     def mcp_tool_set_device_note(self, args):
         args = args if isinstance(args, dict) else {}
         did_raw = args.get("device_id")
@@ -4527,7 +4807,7 @@ class H(BaseHTTPRequestHandler):
         return {"ok": True, "changed": True, "device_id": did, "note": note,
                 "before_note": cur, "after_note": note}
 
-    # ---- 内部只读辅助（get_device / get_audit / list_alerts）：已不再作为 /mcp-rpc 工具暴露（按新规格只暴露 2 个业务工具），保留函数供内部/兼容调用 ----
+    # ---- 内部只读辅助（get_device / get_audit / list_alerts）：已不再作为 /mcp-rpc 工具暴露（按新规格只暴露 3 个业务工具），保留函数供内部/兼容调用 ----
     def _device_audit_rows(self, device_id, limit=15):
         """最近 N 条与该设备相关的审计，与设备详情页同口径：
         1) target 为该设备或 actor=device:<id>（走 idx_audit_target / idx_audit_actor）；
@@ -4799,10 +5079,13 @@ class H(BaseHTTPRequestHandler):
                 "protocolVersion": _mcp_protocol_pick(params.get("protocolVersion")),
                 "capabilities": {"tools": {"listChanged": False}, "resources": {}, "prompts": {}},
                 "serverInfo": {"name": "fleet-adb", "version": "1.0.0"},
-                "instructions": ("fleet-adb MCP（公网 Streamable HTTP）：只有 2 个工具：list_fleet_devices 看 fleet 设备"
+                "instructions": ("fleet-adb MCP（公网 Streamable HTTP）：只有 3 个工具：list_fleet_devices 看 fleet 设备"
                                  "（device_id 是 APK Android ID；name 是 Web 设备页手填的设备名，最长 32 字符；note 是备注，"
-                                 "最长 120 字符），set_device_note 改备注（≤120 字符，空串清空，expected_note 旧值守卫）。"
-                                 "设备名请在 Web 设备页手填；ADB 缓存/桥接/自动填名功能已移除。"),
+                                 "最长 120 字符）；fill_adb_serials 按调用方显式提供的 device_id → adb_serial 映射"
+                                 "（items 和/或 mapping，至少给一个）填写设备 name（只写 approved 设备；dry_run 只预览；"
+                                 "overwrite=true 才覆盖已有不同名；映射由调用方提供，服务端没有 ADB 缓存、不运行 adb，"
+                                 "绝不从 APK serial/Android ID 推断）；set_device_note 改备注（≤120 字符，空串清空，"
+                                 "expected_note 旧值守卫）。"),
             })
         if method.startswith("notifications/"):
             return None
@@ -4817,6 +5100,7 @@ class H(BaseHTTPRequestHandler):
                 args = {}
             fn = {
                 "list_fleet_devices": self.mcp_tool_list_fleet_devices,
+                "fill_adb_serials": self.mcp_tool_fill_adb_serials,
                 "set_device_note": self.mcp_tool_set_device_note,
             }.get(name)
             if fn is None:

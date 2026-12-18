@@ -1,6 +1,6 @@
-# fleet-adb MCP（MCP：list_fleet_devices / set_device_note）
+# fleet-adb MCP（MCP：list_fleet_devices / fill_adb_serials / set_device_note）
 
-其他 AI / DSH 在公网环境中通过 `https://models.jianghugs.shop/mcp-rpc` 读写 fleet-web 设备数据；**不需要本地 Python、adb 或本地配置**。设备名称（`name`）在 Web「设备」页手填；ADB 缓存 / 桥接 / 自动匹配填名功能已移除。
+其他 AI / DSH 在公网环境中通过 `https://models.jianghugs.shop/mcp-rpc` 读写 fleet-web 设备数据；**不需要本地 Python、adb 或本地配置**。设备名称（`name`）可在 Web「设备」页手填，也可由调用方通过 `fill_adb_serials` 传入显式的 `device_id → adb_serial` 映射来填写。服务端没有 ADB 缓存、不运行 adb。
 
 ## 给其他 DSH 的配置（整段复制到 `cordis.patch.yml` 顶层数组）
 
@@ -23,31 +23,43 @@
 
 ## 工具
 
-只暴露 2 个业务工具（`list_fleet_devices`、`set_device_note`）。统一语义：`fleet.device_id` 是 APK Android ID（`apk_device_id`）；`fleet.name` 是设备页手填的设备名（≤32 字符）；`note` 是备注（≤120 字符）；只操作 `approved=true` 的 fleet 设备；超长/非法逐项返回原因，不截断。
+只暴露 3 个业务工具（`list_fleet_devices`、`fill_adb_serials`、`set_device_note`）。统一语义：`fleet.device_id` 是 APK Android ID（`apk_device_id`）；`fleet.name` 是设备页的设备名（≤32 字符）；`note` 是备注（≤120 字符）；只操作 `approved=true` 的 fleet 设备；超长/非法逐项返回原因，不截断。
 
 | 工具 | 说明 |
 |---|---|
 | `list_fleet_devices` | 列 fleet 设备（`device_id` / `name` / `note` / `approved` 至少保证；可 `query` / `only_approved`）。`name` 是设备页手填的设备名（≤32），`note` 是备注（≤120）。只读 |
+| `fill_adb_serials` | 按调用方显式传入的 `items`（`[{device_id, adb_serial}]`）和/或 `mapping`（`{"<device_id>": "<adb_serial>"}`）填写设备 `name`（设备页的「ADB 序列号」字段，≤32 字符）。至少给 `items` / `mapping` 之一；`dry_run` 默认 false（只预览不写）；`overwrite` 默认 false（默认不覆盖已有不同名）；`additionalProperties: false`。不读 ADB 缓存、不运行 adb，绝不从 APK serial / Android ID 推断；只写 approved 设备；写后重读 fleet 列表验证 `after_name` |
 | `set_device_note` | 只修改设备备注 `note`（≤120 字符、拒绝控制字符、不截断；空字符串清空）；`device_id` / `note` / `expected_note` 必须为字符串（类型检查）；`expected_note` 是原子旧值守卫（`UPDATE ... WHERE COALESCE(note,'')=?`），不一致返回结构化冲突（`ok:false`、`error:"note changed"`、`before_note`/`after_note`/`current_note` = 当前值），不写库。只操作 approved 设备；返回 `before_note`、`after_note`（并保留 `note`/`changed`/`device_id`）；bump cfg_version + 审计 |
+
+### `fill_adb_serials` 参数与返回
+
+- 输入 schema：`items`（可选数组，每项 `{device_id: string, adb_serial: string}`）、`mapping`（可选对象 `{"<device_id>": "<adb_serial>"}`）、`dry_run`（bool，默认 false）、`overwrite`（bool，默认 false）；`additionalProperties: false`；`items` 与 `mapping` **至少提供一个**（`anyOf` 声明 + 服务端校验）。
+- 合并去重：`items` 与 `mapping` 同时给出时合并处理（等价，无优先级）。同一 `device_id` 相同 `adb_serial` 重复出现 → 去重为一条；同一 `device_id` 对应两个不同 `adb_serial`（`items` 内部、`mapping` 内部或两者之间）→ **整次调用拒绝**（`ok:false`，`error:"conflicting adb_serial for device_id ..."`，不写任何设备）。
+- `adb_serial` 来源：只取调用方本次显式传入的值；服务端没有 ADB 缓存、不运行 adb，也绝不从 APK serial / Android ID 推断。
+- 校验与分类（逐项，按 `device_id` 升序输出）：`device_id` 不合法或 `adb_serial` 非字符串 / 空 / 纯空白 / 超长（>32）/ 含控制字符 → `action:"invalid"` + `reason`，**不截断**；`device_id` 不存在 → `not_found`；未认证 → `not_approved`；`name` 已等于 serial → `already`；`name` 为空、纯空白或等于 `device_id` → `fill`；其他非空不同名 → `conflict`（`overwritable:true`，仅 `overwrite=true` 才写）。
+- `dry_run:true`：只返回计划（`result:"would_fill"` / `"would_overwrite"`），不写库、不占写节流额度。
+- 实际写入：原子条件 `UPDATE devices SET name=?, cfg_version=cfg_version+1 WHERE device_id=? AND COALESCE(name,'')=? AND approved=1`（计划时的旧名作为守卫），bump `cfg_version`、写审计；写完后重新读取 fleet 列表，以实际 `name` 填每个 item 的 `after_name`，与 `adb_serial` 不一致记 `result:"failed"`、`reason:"verify_failed: ..."`。
+- 返回至少：`ok`、`dry_run`、`overwrite`、`changed`、`applied`、`failed`、`counts`（`already` / `fill` / `conflict` / `not_approved` / `not_found` / `invalid` 键始终齐全）、`items`（每项至少 `device_id`、`adb_serial`、`before_name`、`after_name`、`action`、`reason`，另有 `result`、`error`、`overwritable` 等）。旧版返回字段（`ok` / `dry_run` / `overwrite` / `changed` / `applied` / `failed` / `counts` / `items`）保持兼容；不再有 `allow_stale` / 缓存字段。
+- `ok`：有写入失败 → `ok:false`（`partial_failure` / `all_failed`）；非 dry_run 且没有写入但存在冲突 → `ok:false, error:"conflict"`；非 dry_run 且没有写入但存在非法项 → `ok:false, error:"invalid_items"`；dry_run 始终返回计划（输入类错误除外）。
 
 ## ADB 缓存 / 桥接（已移除）
 
-以下功能已整体移除，不再存在：
+服务端不再有 ADB 缓存或桥接，以下功能已整体移除，不再存在：
 
-- `list_adb_devices`、`match_adb_serials`、`fill_adb_serials` 三个工具；
+- `list_adb_devices`、`match_adb_serials` 两个工具（调用返回 unknown tool）；
 - `POST /api/v1/mcp/adb-sync` 桥接上传接口（现在返回 404）；
 - `settings.adb_cache` / `settings.adb_cache_hosts` 缓存（代码不再读取或写入；已有数据库里的旧键不会自动清理，可手动 `DELETE FROM settings WHERE k IN ('adb_cache','adb_cache_hosts')`）；
 - `fleet_adb_mcp.py --sync` / `--watch` 的 ADB 发现与缓存同步模式（`--sync` / `--watch` 参数已移除，传入会报 unknown argument）。
 
-设备名称请在 Web「设备」页手填。
+`fill_adb_serials` 恢复保留（工具名沿用），但不再读取任何 ADB 缓存：`device_id → adb_serial` 映射完全由调用方提供（例如本地知道 `apk_device_id` 与 `adb devices` 序列号对应关系的 AI 把对应关系通过 `items` 或 `mapping` 传入）。设备名称仍可在 Web「设备」页手填。
 
-`mcp/fleet_adb_mcp.py` 现在只保留 stdio MCP（工具集与公网版相同，共 2 个工具；只读 `GET /api/v1/mcp/devices`、写 `POST /api/v1/mcp/devices/note`；不再调用 adb）。仅用于本地调试，DSH 接入请使用上面的 `POST /mcp-rpc` 配置。
+`mcp/fleet_adb_mcp.py` 现在只保留 stdio MCP（工具集与公网版相同，共 3 个工具；只读 `GET /api/v1/mcp/devices`、写 `POST /api/v1/mcp/devices/name` 与 `POST /api/v1/mcp/devices/note`；不调用 adb）。`fill_adb_serials` 先把 `items` / `mapping` 校验并按 `GET /api/v1/mcp/devices` 分类，`dry_run` 到此为止；非 dry_run 时逐项 `POST /api/v1/mcp/devices/name`（带 `expected_name` 旧值守卫），写后重新拉 `_fleet_devices()` 验证 `after_name`。仅用于本地调试，DSH 接入请使用上面的 `POST /mcp-rpc` 配置。
 
 ## fleet-web 接口（Bearer `DATA/mcp-token`）
 
 - `POST /mcp-rpc` — Streamable HTTP MCP（JSON-RPC 2.0；无 Bearer 401；GET 405）
-- 2 个工具：`list_fleet_devices`、`set_device_note`
+- 3 个工具：`list_fleet_devices`、`fill_adb_serials`、`set_device_note`
 - 鉴权失败 per-IP 限速（15 分钟 20 次后 429 + `Retry-After`）并写审计；401 带 `WWW-Authenticate: Bearer`；JSON-RPC batch 最多 20 条；写工具另有 per-IP 节流
 - `GET /api/v1/mcp/ping`、`GET /api/v1/mcp/devices`
 - `POST /api/v1/mcp/devices/note` — `{device_id,note,expected_note?}`，不匹配 409；空字符串清空备注；返回带 `before_note`/`after_note`（成功 / unchanged / 409 均带）
-- `POST /api/v1/mcp/devices/name` — 普通 REST 兼容保留（`{device_id,name,expected_name}`，手动改设备名，不依赖任何缓存）；不匹配 409；返回带 `before_name`/`after_name`（兼容旧字段）。不再用于 ADB 自动填名
+- `POST /api/v1/mcp/devices/name` — `{device_id,name,expected_name?}`，写设备名（≤32 字符，不依赖任何缓存）；不匹配 409；返回带 `before_name`/`after_name`（兼容旧字段）。`fill_adb_serials` 的逐项写入走这个接口

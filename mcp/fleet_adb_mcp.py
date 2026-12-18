@@ -2,10 +2,13 @@
 # -*- coding: utf-8 -*-
 """fleet-adb MCP server (stdio, stdlib only).
 
-Local stdio MCP server exposing the fleet-web device data (two tools:
-list_fleet_devices, set_device_note) to any MCP client. It only talks to the
-fleet-web REST API (GET /api/v1/mcp/devices, POST /api/v1/mcp/devices/note);
-it never runs adb and has no ADB discovery / cache / bridge mode.
+Local stdio MCP server exposing the fleet-web device data (three tools:
+list_fleet_devices, fill_adb_serials, set_device_note) to any MCP client. It
+only talks to the fleet-web REST API (GET /api/v1/mcp/devices, POST
+/api/v1/mcp/devices/name, POST /api/v1/mcp/devices/note); it never runs adb and
+has no ADB discovery / cache / bridge mode. fill_adb_serials only uses the
+explicit device_id -> adb_serial mapping passed by the caller (items and/or
+mapping); nothing is inferred from the APK serial / Android ID.
 
 Usage:
   (no args)       stdio MCP server — JSON-RPC on stdin, JSON only on stdout
@@ -13,6 +16,7 @@ Usage:
 """
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -21,6 +25,8 @@ SERVER_NAME = "fleet-adb"
 SERVER_VERSION = "1.0.0"
 MCP_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07")
 MCP_PROTOCOL_LATEST = MCP_PROTOCOL_VERSIONS[0]
+NAME_MAX = 32
+PLAN_ACTIONS = ("already", "fill", "conflict", "not_approved", "not_found", "invalid")
 CONFIG_PATH = os.environ.get("FLEET_ADB_MCP_CONFIG") or os.path.join(
     os.path.expanduser("~"), ".dsh", "fleet-adb-mcp.json"
 )
@@ -142,6 +148,255 @@ def _tool_list_fleet_devices(args):
     return {"ok": True, "count": len(devs), "devices": devs}
 
 
+def _empty_counts():
+    return {k: 0 for k in PLAN_ACTIONS}
+
+
+def _count_actions(items):
+    counts = _empty_counts()
+    for x in items or []:
+        k = x.get("action") or ""
+        if k:
+            counts[k] = counts.get(k, 0) + 1
+    return counts
+
+
+def _fill_input_error(msg, dry_run, overwrite):
+    return {"ok": False, "error": msg, "dry_run": dry_run, "overwrite": overwrite,
+            "changed": 0, "applied": 0, "failed": 0,
+            "counts": _empty_counts(), "items": []}
+
+
+def _tool_fill_adb_serials(args):
+    """按调用方显式给的 device_id -> adb_serial 映射填写设备 name。
+
+    不读 ADB 缓存、不调用 adb、不从 APK serial / Android ID 推断。
+    先本地按 fleet 列表做只读分类（dry_run 到此为止），非 dry_run 时逐项
+    POST /api/v1/mcp/devices/name（带 expected_name 旧值守卫），写后重新
+    拉取 _fleet_devices() 验证 after_name。
+    """
+    args = args if isinstance(args, dict) else {}
+    dry_run = _arg_bool(args.get("dry_run"))
+    overwrite = _arg_bool(args.get("overwrite"))
+
+    def _err(msg):
+        return _fill_input_error(msg, dry_run, overwrite)
+
+    extra = sorted(k for k in args if k not in ("items", "mapping", "dry_run", "overwrite"))
+    if extra:
+        return _err("unknown argument(s): %s (allowed: items, mapping, dry_run, overwrite)"
+                    % ", ".join(extra))
+    raw_items = args.get("items")
+    raw_mapping = args.get("mapping")
+    if raw_items is None and raw_mapping is None:
+        return _err("items or mapping is required")
+    if raw_items is not None and not isinstance(raw_items, list):
+        return _err("invalid items: must be an array of {device_id, adb_serial} objects")
+    if raw_mapping is not None and not isinstance(raw_mapping, dict):
+        return _err("invalid mapping: must be an object {device_id: adb_serial}")
+
+    raw_pairs = []
+    for it in (raw_items or []):
+        if not isinstance(it, dict):
+            return _err("invalid items: every item must be an object {device_id, adb_serial}")
+        raw_pairs.append((it.get("device_id"), it.get("adb_serial")))
+    for k, v in (raw_mapping or {}).items():
+        raw_pairs.append((k, v))
+
+    # 合并 / 去重：相同 device_id 相同 adb_serial 只留一条；不同则整次拒绝。
+    merged = {}
+    bad_items = []
+    for did_raw, ser_raw in raw_pairs:
+        if not isinstance(did_raw, str) or not did_raw.strip():
+            bad_items.append({
+                "device_id": (did_raw if isinstance(did_raw, str) else str(did_raw or "")),
+                "adb_serial": (ser_raw if isinstance(ser_raw, str) else ""),
+                "before_name": "", "after_name": "", "action": "invalid",
+                "reason": "invalid device_id", "result": "invalid",
+            })
+            continue
+        did = did_raw.strip()
+        if did in merged:
+            a = merged[did]
+            same = ((a.strip() == ser_raw.strip()) if isinstance(a, str) and isinstance(ser_raw, str)
+                    else (a == ser_raw))
+            if not same:
+                return _err("conflicting adb_serial for device_id %s: the same device_id cannot map "
+                            "to two different adb_serial values (dedupe requires identical values)" % did)
+            continue
+        merged[did] = ser_raw
+
+    try:
+        fleet = _fleet_devices()
+    except Exception as e:
+        return _err("cannot read fleet devices: %s" % str(e)[:300])
+    by_id = {d.get("device_id"): d for d in fleet}
+
+    results = []
+    writable = []
+    for did in sorted(merged):
+        ser_raw = merged[did]
+        it = {
+            "device_id": did,
+            "adb_serial": ser_raw if isinstance(ser_raw, str) else "",
+            "before_name": "", "after_name": "",
+            "action": "invalid", "reason": "", "result": "invalid",
+        }
+        results.append(it)
+        if not re.fullmatch(r"[A-Za-z0-9._:-]{4,64}", did):
+            it["reason"] = "invalid device_id"
+            continue
+        if not isinstance(ser_raw, str):
+            it["reason"] = "invalid adb_serial: must be a string"
+            continue
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in ser_raw):
+            it["reason"] = "invalid adb_serial: control characters not allowed"
+            continue
+        nm = ser_raw.strip()
+        it["adb_serial"] = nm
+        if not nm:
+            it["reason"] = "invalid adb_serial: empty"
+            continue
+        if len(nm) > NAME_MAX:
+            it["reason"] = "invalid adb_serial: too long (%d chars, max %d); not truncated" % (len(nm), NAME_MAX)
+            continue
+        d = by_id.get(did)
+        if not d:
+            it["action"] = "not_found"
+            it["reason"] = "device not found"
+            it["result"] = "not_found"
+            continue
+        cur = str(d.get("name") or "")
+        it["before_name"] = cur
+        it["after_name"] = cur
+        if not d.get("approved"):
+            it["action"] = "not_approved"
+            it["reason"] = "device not approved"
+            it["result"] = "not_approved"
+            continue
+        if cur == nm:
+            it["action"] = "already"
+            it["reason"] = "name already equals adb_serial"
+            it["result"] = "unchanged"
+            continue
+        if cur.strip() == "" or cur.strip() == did:
+            it["action"] = "fill"
+            it["reason"] = "name is empty" if cur.strip() == "" else "name equals device_id"
+            it["after_name"] = nm
+            if dry_run:
+                it["result"] = "would_fill"
+            else:
+                it["result"] = "pending"
+                writable.append(it)
+            continue
+        it["action"] = "conflict"
+        it["overwritable"] = True
+        it["reason"] = "name differs from adb_serial (pass overwrite=true to replace)"
+        if overwrite:
+            it["after_name"] = nm
+            if dry_run:
+                it["result"] = "would_overwrite"
+            else:
+                it["result"] = "pending"
+                it["overwritten"] = False
+                writable.append(it)
+        else:
+            it["result"] = "conflict"
+
+    results.extend(bad_items)
+    results.sort(key=lambda z: z.get("device_id") or "")
+
+    applied = 0
+    failed = 0
+    pending_verify = []
+    for it in writable:
+        did = it["device_id"]
+        nm = it["adb_serial"]
+        old = it["before_name"]
+        try:
+            st, obj = _fleet_request("POST", "/api/v1/mcp/devices/name", {
+                "device_id": did, "name": nm, "expected_name": old,
+            }, allow_error=True)
+        except Exception as e:
+            it["result"] = "failed"
+            it["reason"] = it["error"] = str(e)[:500]
+            failed += 1
+            continue
+        obj = obj if isinstance(obj, dict) else {}
+        if st == 200 and obj.get("code") == 0:
+            if obj.get("changed"):
+                it["after_name"] = str(obj.get("after_name") if obj.get("after_name") is not None else nm)
+                it["result"] = "pending"
+                pending_verify.append(it)
+            else:
+                it["result"] = "unchanged"
+                it["after_name"] = str(obj.get("after_name") if obj.get("after_name") is not None else old)
+        elif st == 409 and obj.get("msg") == "name changed":
+            it["result"] = "conflict"
+            it["current_name"] = str(obj.get("current_name") or "")
+            it["after_name"] = str(obj.get("after_name") if obj.get("after_name") is not None
+                                    else it["current_name"])
+            it["reason"] = ("name changed since plan: expected %r, now %r" % (old, it["current_name"]))
+            it["error"] = "name changed since plan"
+        else:
+            it["result"] = "failed"
+            msg = obj.get("msg") or obj.get("error") or ("fleet API HTTP %d" % st)
+            if st == 429:
+                msg = "write_rate_limited"
+            it["reason"] = it["error"] = str(msg)[:300]
+            it["after_name"] = old
+            failed += 1
+
+    if pending_verify:
+        try:
+            fresh = {d.get("device_id"): d for d in _fleet_devices()}
+        except Exception as e:
+            fresh = None
+            for it in pending_verify:
+                it["result"] = "failed"
+                it["reason"] = it["error"] = ("verify_failed: cannot re-read fleet devices: %s"
+                                               % str(e)[:200])
+                failed += 1
+            pending_verify = []
+        if fresh is not None:
+            for it in pending_verify:
+                did = it["device_id"]
+                actual = str((fresh.get(did) or {}).get("name") or "")
+                it["after_name"] = actual
+                if actual == it["adb_serial"]:
+                    it["result"] = "updated"
+                    if it["action"] == "conflict":
+                        it["overwritten"] = True
+                    applied += 1
+                else:
+                    it["result"] = "failed"
+                    it["error"] = ("verify_failed: name after write is %r, expected %r"
+                                   % (actual, it["adb_serial"]))
+                    it["reason"] = it["error"]
+                    failed += 1
+
+    counts = _count_actions(results)
+    out = {"ok": True, "dry_run": dry_run, "overwrite": overwrite,
+           "changed": applied, "applied": applied, "failed": failed,
+           "counts": counts, "items": results}
+    if failed:
+        out["ok"] = False
+        out["error"] = "partial_failure" if applied else "all_failed"
+        out["message"] = "写入失败 %d 台（成功 %d 台）" % (failed, applied)
+    elif (not dry_run) and applied == 0 and counts.get("conflict"):
+        out["ok"] = False
+        out["error"] = "conflict"
+        out["message"] = ("没有写入任何设备：%d 台因设备名已是不同值而冲突"
+                          "（overwrite=true 可覆盖已有不同值）。" % counts.get("conflict"))
+    elif (not dry_run) and applied == 0 and counts.get("invalid"):
+        out["ok"] = False
+        out["error"] = "invalid_items"
+        out["message"] = "没有写入任何设备：%d 项输入非法（见 items[].reason）。" % counts.get("invalid")
+    elif dry_run:
+        out["message"] = "dry_run：只返回计划，未写入。"
+    return out
+
+
 def _tool_set_device_note(args):
     args = args if isinstance(args, dict) else {}
     did = args.get("device_id")
@@ -203,6 +458,52 @@ TOOLS = [
         },
     },
     {
+        "name": "fill_adb_serials",
+        "description": ("Fill fleet-web device name (the device page's ADB 序列号 field, max 32 chars) from an "
+                        "explicit device_id -> adb_serial mapping supplied by the caller: items (array of "
+                        "{device_id, adb_serial}) and/or mapping (object {\"<device_id>\": \"<adb_serial>\"}), "
+                        "at least one required. Both may be given and are merged; duplicate device_id with the "
+                        "same adb_serial is deduplicated, while one device_id mapped to two different "
+                        "adb_serial values rejects the whole call (ok:false, no writes). No ADB cache / adb "
+                        "call is used; adb_serial is never inferred from the APK serial / Android ID. Only "
+                        "approved devices are written. adb_serial must be a non-empty string of at most 32 "
+                        "chars without control characters (invalid values fail per item, never truncated). "
+                        "Action per item: already / fill (name empty, whitespace-only or == device_id) / "
+                        "conflict (other non-empty name; written only with overwrite=true) / not_approved / "
+                        "not_found / invalid. dry_run=true returns the plan only; otherwise each writable item "
+                        "is POSTed to /api/v1/mcp/devices/name with expected_name and the fleet list is "
+                        "re-read to verify after_name. Returns ok, dry_run, overwrite, changed, applied, "
+                        "failed, counts, items (device_id, adb_serial, before_name, after_name, action, "
+                        "reason, result)."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "description": "explicit device_id -> adb_serial pairs",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "device_id": {"type": "string"},
+                            "adb_serial": {"type": "string"},
+                        },
+                        "required": ["device_id", "adb_serial"],
+                        "additionalProperties": False,
+                    },
+                },
+                "mapping": {
+                    "type": "object",
+                    "description": "explicit object mapping {\"<device_id>\": \"<adb_serial>\"}",
+                    "additionalProperties": {"type": "string"},
+                },
+                "dry_run": {"type": "boolean", "default": False},
+                "overwrite": {"type": "boolean", "default": False},
+            },
+            "anyOf": [{"required": ["items"]}, {"required": ["mapping"]}],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "set_device_note",
         "description": ("Set a fleet device's 备注 (note) field only. Max 120 chars (not truncated), control "
                         "characters rejected; empty string clears it. device_id / note / expected_note must be "
@@ -224,6 +525,7 @@ TOOLS = [
 
 TOOL_FUNCS = {
     "list_fleet_devices": _tool_list_fleet_devices,
+    "fill_adb_serials": _tool_fill_adb_serials,
     "set_device_note": _tool_set_device_note,
 }
 
@@ -256,9 +558,13 @@ def _handle(msg):
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             "instructions": ("Local stdio MCP server (DSH normally connects to the public POST /mcp-rpc). "
-                             "2 tools: list_fleet_devices (device_id = APK Android ID; name = device name entered "
-                             "manually on the Web device page, max 32 chars; note max 120 chars) and "
-                             "set_device_note (<=120 chars, expected_note old-value guard)."),
+                             "3 tools: list_fleet_devices (device_id = APK Android ID; name = device name entered "
+                             "manually on the Web device page, max 32 chars; note max 120 chars); "
+                             "fill_adb_serials (writes device name from an explicit device_id -> adb_serial "
+                             "mapping you supply via items and/or mapping; approved devices only; dry_run "
+                             "previews; overwrite=true replaces a different existing name; no ADB cache on the "
+                             "server, adb_serial is never inferred); set_device_note (<=120 chars, "
+                             "expected_note old-value guard)."),
         })
         return
     if method in ("notifications/initialized", "notifications/cancelled"):
@@ -299,7 +605,8 @@ def _handle(msg):
 def _usage():
     return ("usage: fleet_adb_mcp.py              # stdio MCP server (JSON-RPC on stdin/stdout)\n"
             "       fleet_adb_mcp.py --help       # show this help\n"
-            "Only 2 tools: list_fleet_devices, set_device_note (fleet-web REST API).\n"
+            "Only 3 tools: list_fleet_devices, fill_adb_serials, set_device_note (fleet-web REST API).\n"
+            "fill_adb_serials needs the caller to pass items and/or mapping (device_id -> adb_serial).\n"
             "The old ADB discovery / cache bridge modes (--sync / --watch) were removed.\n")
 
 

@@ -48,7 +48,7 @@ main.mcpmain{max-width:940px;margin:0 auto;padding:22px 22px 64px}
     <p class="hint">管理员（拥有「注册密钥 / 吊销令牌」权限）登录且令牌存在时，下面整段已包含当前 MCP 令牌；令牌为空时会显示红色告警；其他角色只看到占位符 <code>&lt;MCP_TOKEN&gt;</code>。复制到目标 DSH 的 <code>cordis.patch.yml</code> 顶层数组，重启 DSH 即可使用；不需要其他机器安装 Python、adb 或本地文件。</p>
     <textarea class="mcp-code" readonly rows="14" spellcheck="false" aria-label="MCP 接入配置">{{YAML_HTTP}}</textarea>
     {{ROTATE_FORM}}
-    <p class="hint" style="margin-top:10px">工具（2 个）：<code>list_fleet_devices</code> · <code>set_device_note</code>。统一语义：<code>device_id</code> 是 APK Android ID（<code>apk_device_id</code>）；设备页手填的设备名 <code>name</code> ≤32 字符，「备注」字段 <code>note</code> ≤120 字符；只操作已认证（<code>approved</code>）设备。ADB 缓存 / 桥接 / 自动匹配填名功能已移除，设备名称请在 Web 设备页手填。</p>
+    <p class="hint" style="margin-top:10px">工具（3 个）：<code>list_fleet_devices</code> · <code>fill_adb_serials</code> · <code>set_device_note</code>。统一语义：<code>device_id</code> 是 APK Android ID（<code>apk_device_id</code>）；设备页手填的设备名 <code>name</code> ≤32 字符，「备注」字段 <code>note</code> ≤120 字符；只操作已认证（<code>approved</code>）设备。服务端不保存 ADB 缓存、不运行 adb；<code>fill_adb_serials</code> 的 device_id → adb_serial 映射必须由调用方通过 <code>items</code> 或 <code>mapping</code> 显式传入，绝不从 APK serial / Android ID 推断。</p>
   </div>
 </section>
 
@@ -56,13 +56,14 @@ main.mcpmain{max-width:940px;margin:0 auto;padding:22px 22px 64px}
   <div class="pad">
     <h3>能做什么</h3>
     <p class="hint">让其他 AI / DSH 通过公网接口读写 fleet-web 设备数据。入口：<code>{{MCP_URL}}</code>（Streamable HTTP，Bearer token；JSON-RPC 批量请求最多 20 条）。</p>
-    <p class="hint">ADB 缓存 / 桥接 / 自动匹配填名已移除：本 MCP 不读取任何 ADB 缓存，也不再提供 list_adb / match / fill 工具；设备名称请在 Web「设备」页手填。</p>
+    <p class="hint">本 MCP 不读取任何 ADB 缓存、不运行 adb，也没有 list_adb_devices / match_adb_serials 工具或 ADB 桥接上传接口；<code>fill_adb_serials</code> 只按调用方显式给出的 device_id → adb_serial 写设备名。设备名称仍可在登录 Web 后的「设备」页手填。</p>
     <div class="wrapx" role="region" tabindex="0" aria-label="MCP 工具列表，可横向滚动">
     <table class="mcp-tbl">
       <caption class="sr">MCP 工具列表</caption>
       <thead><tr><th scope="col">工具</th><th scope="col">能做什么</th></tr></thead>
       <tbody>
         <tr><td><code>list_fleet_devices</code></td><td>看 fleet-web 设备列表：<code>device_id</code>（APK Android ID）、<code>name</code>（设备名，Web 设备页手填，≤32）、<code>note</code>（备注，≤120）、<code>approved</code> 至少保证，另有 <code>model</code>、在线状态、APK 版本；支持 <code>query</code> / <code>only_approved</code>。只读。</td></tr>
+        <tr><td><code>fill_adb_serials</code></td><td>按调用方显式提供的 <code>items</code>（<code>[{device_id, adb_serial}]</code>）和/或 <code>mapping</code>（<code>{"&lt;device_id&gt;":"&lt;adb_serial&gt;"}</code>）填设备名 <code>name</code>（至少给一个；两者合并去重，同一 device_id 不同 serial 整次 <code>ok:false</code> 拒绝）。服务端没有 ADB 缓存、不运行 adb，绝不从 APK serial / Android ID 推断。只写已认证设备；<code>adb_serial</code> 非空、≤32 字符、拒绝控制字符（超长/非法逐项 <code>invalid</code> 原因，不截断）；每项 <code>action</code>：<code>already</code>（已等于）/ <code>fill</code>（空名、纯空白或 == device_id）/ <code>conflict</code>（已有不同名，仅 <code>overwrite=true</code> 覆盖）/ <code>not_approved</code> / <code>not_found</code> / <code>invalid</code>；<code>dry_run</code> 只返回计划不写；写入用原子条件 <code>WHERE device_id=? AND COALESCE(name,'')=? AND approved=1</code>，bump <code>cfg_version</code> 并写审计，写后重读 fleet 列表填 <code>after_name</code>（对不上记 <code>failed</code>）。返回 <code>ok</code> / <code>dry_run</code> / <code>overwrite</code> / <code>counts</code> / <code>applied</code> / <code>failed</code> / <code>items</code>（含 <code>device_id</code>、<code>adb_serial</code>、<code>before_name</code>、<code>after_name</code>、<code>action</code>、<code>reason</code>）。</td></tr>
         <tr><td><code>set_device_note</code></td><td>只改设备「备注」字段（≤120 字、拒绝控制字符、不截断，空字符串清空）；<code>device_id</code> / <code>note</code> / <code>expected_note</code> 必须是字符串（类型不对直接报错）；只操作已认证设备；支持 <code>expected_note</code> 原子旧值守卫（<code>UPDATE ... WHERE COALESCE(note,'')=?</code>），不一致返回结构化冲突（<code>ok:false</code>、<code>error:"note changed"</code>、<code>before_note</code>/<code>after_note</code>/<code>current_note</code> = 当前值），不写库；返回 <code>before_note</code>/<code>after_note</code>（并保留 <code>note</code>/<code>changed</code>/<code>device_id</code>）；成功后 <code>cfg_version+1</code> 并写审计。</td></tr>
       </tbody>
     </table>
@@ -71,16 +72,17 @@ main.mcpmain{max-width:940px;margin:0 auto;padding:22px 22px 64px}
     <h3 style="margin-top:16px">典型用法</h3>
     <ol class="mcp-list">
       <li><code>list_fleet_devices</code> 看 fleet 设备（可用 <code>query</code> 过滤，或 <code>only_approved=true</code> 只看已认证设备）。</li>
+      <li>需要填设备名时调用 <code>fill_adb_serials</code>：调用方自己知道 <code>apk_device_id → adb devices</code> 序列号的对应关系，把它作为 <code>items</code> 或 <code>mapping</code> 传入；建议先 <code>dry_run=true</code> 看计划，<code>overwrite=true</code> 才会覆盖已有不同名称。</li>
       <li>需要整理备注时调用 <code>set_device_note</code>（空字符串清空；可用 <code>expected_note</code> 做旧值守卫）。</li>
     </ol>
-    <p class="hint" style="margin-top:8px">设备名称（<code>name</code>）请在登录 Web 后的「设备」页手填；ADB 缓存 / 桥接 / 自动填名已移除，MCP 不再提供相关工具。</p>
+    <p class="hint" style="margin-top:8px">设备名称（<code>name</code>）也可在登录 Web 后的「设备」页手填；本 MCP 不保存 ADB 缓存、不自动发现设备，<code>adb_serial</code> 只来自调用方传入的映射。</p>
   </div>
 </section>
 
 <section class="card mcp-card" style="margin-top:12px">
   <div class="pad">
     <h3>权限边界</h3>
-    <p class="hint">MCP 令牌只能修改设备「备注」（<code>devices.note</code>）；<code>list_fleet_devices</code> 为只读。设备名称（<code>devices.name</code>）仅可在登录 Web 后的「设备」页手填，MCP 不提供改名称的工具。不能新增/删除/批准/吊销设备，不能改分组、机型、在线状态、模板、下发配置、全局配置、用户、密码、会话，也不能改 MCP 令牌本身（令牌轮换只能在登录后的 /mcp 页由管理员操作）。</p>
+    <p class="hint">MCP 令牌可以修改设备「备注」（<code>devices.note</code>）以及按显式映射填写设备名称（<code>devices.name</code>，仅 <code>fill_adb_serials</code>，且只写已认证设备）；<code>list_fleet_devices</code> 为只读。不能新增/删除/批准/吊销设备，不能改分组、机型、在线状态、模板、下发配置、全局配置、用户、密码、会话，也不能改 MCP 令牌本身（令牌轮换只能在登录后的 /mcp 页由管理员操作）。</p>
   </div>
 </section>
 </main>

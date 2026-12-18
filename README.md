@@ -186,9 +186,9 @@ cat /opt/fleet/data/bootstrap-admin.txt     # 初始管理员密码（0600）
 
 ### MCP（公网 `/mcp-rpc`）
 
-管理员登录后 `/mcp` 页可复制 DSH 接入配置（`https://<域名>/mcp-rpc`，`Authorization: Bearer <MCP_TOKEN>`）。设备名称在 Web「设备」页手填；ADB 缓存 / 桥接 / 自动匹配填名功能已移除（`mcp/fleet_adb_mcp.py --sync` / `--watch` 已删除，不再有 `/api/v1/mcp/adb-sync` 与 `settings.adb_cache*`）。
+管理员登录后 `/mcp` 页可复制 DSH 接入配置（`https://<域名>/mcp-rpc`，`Authorization: Bearer <MCP_TOKEN>`）。设备名称可在 Web「设备」页手填，也可由调用方通过 `fill_adb_serials` 传入显式的 `device_id → adb_serial` 映射填写；服务端没有 ADB 缓存、不运行 adb，ADB 缓存 / 桥接 / 自动匹配填名已移除（`mcp/fleet_adb_mcp.py --sync` / `--watch` 已删除，不再有 `/api/v1/mcp/adb-sync` 与 `settings.adb_cache*`）。
 
-只暴露 2 个工具：`list_fleet_devices`、`set_device_note`。语义：`device_id` 是 APK Android ID（`apk_device_id`），设备页手填的设备名 `name`（≤32 字符），`note` 是备注（≤120 字符）；只操作 approved 设备，超长/非法逐项返回原因、不截断；`set_device_note` 支持 `expected_note` 旧值守卫。完整说明见 [`mcp/README.md`](mcp/README.md)。
+只暴露 3 个工具：`list_fleet_devices`、`fill_adb_serials`、`set_device_note`。语义：`device_id` 是 APK Android ID（`apk_device_id`），设备名 `name`（≤32 字符），`note` 是备注（≤120 字符）；只操作 approved 设备，超长/非法逐项返回原因、不截断；`fill_adb_serials` 需调用方传入 `items`（`[{device_id, adb_serial}]`）或 `mapping`（`{"<device_id>": "<adb_serial>"}`），支持 `dry_run` / `overwrite`，写后重读验证 `after_name`；`set_device_note` 支持 `expected_note` 旧值守卫。完整说明见 [`mcp/README.md`](mcp/README.md)。
 
 ---
 
