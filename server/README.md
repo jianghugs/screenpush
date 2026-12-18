@@ -84,7 +84,7 @@ cat /opt/fleet/data/bootstrap-admin.txt
 | GET | `/audit.csv` | 按当前筛选（含 `q` 关键词）导出操作日志 CSV（UTF-8 BOM，最多 5000 行） |
 | GET | `/theme?t=<主题>&next=<路径>` | 切换界面配色（`THEMES` 共 10 套：墨金 obsidian / 深海蓝 navy / 松石绿 forest / 暮光紫 plum / 玫瑰 rose / 极光 aurora / 石墨 graphite / 霞光 sunset / 晨雾 paper / 海盐 mist；默认 `mist`，Cookie 记住一年） |
 | GET | `/push.apk?k=<下载码>` | 客户端 APK 下载（下载码在设备页显示；登录会话或 `k` 二选一）。返回 `settings.dl_apk_current` 指向的当前版本；支持 Range / ETag / 304；下载成功写审计（动作「下载 APK」，记版本/大小/方式/来源 IP/UA，不记下载码明文） |
-| GET | `/mcp` | MCP 接入页（登录后可见）：`/mcp-rpc` 配置片段、工具说明（5 个工具）、典型用法、权限边界；token 权限管理员另有「轮换 MCP 令牌」按钮 |
+| GET | `/mcp` | MCP 接入页（登录后可见）：`/mcp-rpc` 配置片段、工具说明（2 个工具：`list_fleet_devices` / `set_device_note`）、典型用法、权限边界；token 权限管理员另有「轮换 MCP 令牌」按钮 |
 | GET | `/api/v1/config` | 设备拉取当前生效配置（`Authorization: Bearer <设备令牌>`） |
 | GET | `/api/v1/mcp/ping` `/api/v1/mcp/devices` | MCP 辅助只读接口（`Authorization: Bearer <mcp-token>`） |
 | POST | `/login` `/logout` | 登录 / 退出 |
@@ -106,7 +106,7 @@ cat /opt/fleet/data/bootstrap-admin.txt
 | POST | `/alerts/ack` | 需关注告警确认 / 静默（已登录 view 即可）：`device_id` + `kinds` + `mode=ack|1h|24h`，写 `alert_ack.until` 并审计；到期自动恢复 |
 | POST | `/register-key` | 轮换设备注册密钥 |
 | POST | `/api/v1/register` `/api/v1/report` | 设备注册（`X-Register-Key`）/ 心跳上报（`Authorization: Bearer <设备令牌>`），见「设备 API」 |
-| POST | `/api/v1/mcp/devices/name` `/api/v1/mcp/devices/note` `/api/v1/mcp/adb-sync` | MCP / ADB 缓存写接口（`Authorization: Bearer <mcp-token>`），见「MCP / ADB 序列号接口」 |
+| POST | `/api/v1/mcp/devices/name` `/api/v1/mcp/devices/note` | MCP 写接口（`Authorization: Bearer <mcp-token>`），见「MCP / ADB 序列号接口」 |
 | POST | `/mcp-rpc` | Streamable HTTP MCP（JSON-RPC 2.0，无状态；`Authorization: Bearer <mcp-token>`；GET 返回 405）。鉴权不走 CSRF（非浏览器表单接口） |
 
 > 破坏性写操作（删除设备、拒绝、吊销、清理已吊销、轮换下载码/注册密钥、清除单设备覆盖、分组/模板/下发应用、用户角色/状态/重置密码等）统一走服务端确认页 `confirm.html`：POST 未带 `confirm=1` 时只渲染影响说明，带 `confirm=1` 才写库；CSP 禁止 JS，无前端 `confirm()`。
@@ -226,13 +226,11 @@ settings.device_base（全局默认，/templates 页底部「全局默认」保�
 
 - 启动时自动生成 `DATA/mcp-token`（0600）；`/api/v1/mcp/*` 与 `/mcp-rpc` 要求 `Authorization: Bearer <token>`，令牌文件缺失/不可读时返回 `503`。鉴权失败按 IP 限速（15 分钟 20 次后 `429` + `Retry-After`）并写审计；401 响应带 `WWW-Authenticate: Bearer`。
 - `GET /mcp`：登录后的 MCP 接入页（配置片段 + 工具说明 / 典型用法 / 权限边界）。
-- `POST /mcp-rpc`：Streamable HTTP MCP（JSON-RPC 2.0，无状态；GET 返回 405；JSON-RPC 数组 batch 最多 20 条）。只暴露 5 个工具：`list_adb_devices`、`list_fleet_devices`、`match_adb_serials`、`fill_adb_serials`、`set_device_note`；`initialize` 的 `protocolVersion` 只回白名单版本（`2025-11-25` / `2025-06-18` / `2025-03-26` / `2024-11-05` / `2024-10-07`），否则回服务端最高支持版本。
-- 统一语义：`fleet.device_id` 是 APK Android ID（`apk_device_id`）；`fleet.name`（设备页「ADB 序列号」）只能写 `adb devices` 的 `adb_serial`（≤32 字符），不把 APK serial / androidId 写进名称；只操作 `approved=true` 设备；`note` ≤120 字符；超长/非法逐项返回原因，不截断。
+- `POST /mcp-rpc`：Streamable HTTP MCP（JSON-RPC 2.0，无状态；GET 返回 405；JSON-RPC 数组 batch 最多 20 条）。只暴露 2 个工具：`list_fleet_devices`、`set_device_note`（`list_adb_devices` / `match_adb_serials` / `fill_adb_serials` 已移除，调用返回 unknown tool）；`initialize` 的 `protocolVersion` 只回白名单版本（`2025-11-25` / `2025-06-18` / `2025-03-26` / `2024-11-05` / `2024-10-07`），否则回服务端最高支持版本。
+- 统一语义：`fleet.device_id` 是 APK Android ID（`apk_device_id`）；`fleet.name` 是设备页手填的设备名（≤32 字符）；只操作 `approved=true` 设备；`note` ≤120 字符；超长/非法逐项返回原因，不截断。
 - `GET /api/v1/mcp/ping`
 - `GET /api/v1/mcp/devices`：返回设备列表（至少保证 device_id / name / note / approved，另有 model / online / app_ver 等）。
-- `POST /api/v1/mcp/devices/name`：`{"device_id":"...","name":"...","expected_name":"..."}`；写设备 `name`（设备页「ADB 序列号」，≤32 字符）。`expected_name` 是原子旧值守卫（`UPDATE ... WHERE COALESCE(name,'')=?`），不匹配返回 409；`device_id`/`name`/`expected_name` 必须为字符串；成功更新会 bump `cfg_version` 并写审计。响应带 `before_name` / `after_name`（成功、unchanged、409 均有，兼容旧字段）。
+- `POST /api/v1/mcp/devices/name`：`{"device_id":"...","name":"...","expected_name":"..."}`；写设备 `name`（设备页手填设备名，≤32 字符）。普通 REST 兼容保留，不依赖任何缓存，不再用于 ADB 自动填名。`expected_name` 是原子旧值守卫（`UPDATE ... WHERE COALESCE(name,'')=?`），不匹配返回 409；`device_id`/`name`/`expected_name` 必须为字符串；成功更新会 bump `cfg_version` 并写审计。响应带 `before_name` / `after_name`（成功、unchanged、409 均有，兼容旧字段）。
 - `POST /api/v1/mcp/devices/note`：`{"device_id":"...","note":"...","expected_note":"..."}`；写设备备注（≤120 字符、拒绝控制字符，空字符串清空），同样支持 `expected_note` 原子旧值守卫（不匹配 409，返回 `current_note`）；字段必须是字符串；响应带 `before_note` / `after_note`（成功、unchanged、409 均有）。
-- `POST /api/v1/mcp/adb-sync`：Windows 桥接上传 `{"host":"...","devices":[...]}`（最多 200 台）；按 `host` 分槽写入 `settings.adb_cache_hosts`（兼容旧 `settings.adb_cache` 单主机格式），多台 Windows 桥接互不覆盖；每主机独立 `ts` / `stale`（TTL 300 秒），读端聚合所有主机并在 `hosts` 里返回每台主机的 `age`/`stale`/`count`。
-- 匹配计划是 fleet 视角（按 `device_id` 排序）：`not_approved`（未批准，匹配到 ADB 也带 `adb_serial`）/ `not_in_adb`（已批准但 ADB 缓存里没有匹配 `apk_device_id`）/ `already`（`name == adb_serial`）/ `fill`（`name` 为空/纯空白 或 `name == device_id`）/ `conflict`（其他非空不同值，带 `overwritable:true`；`overwrite=true` 只影响 `after_name` 预测，action 仍是 conflict）。每项含 `device_id`、`adb_serial`、`before_name`、`after_name`、`action`、`reason`；`match_adb_serials` 永不写库。
-- 写入只针对已认证（`approved`）设备：`not_approved` / `not_in_adb` / `already` 不写；`conflict` 只有 `overwrite=true` 才写；`fill_adb_serials` 支持可选 `device_ids`（字符串数组，类型非法 `ok:false` + 明确 error）；`adb_serial` 超过 32 字符直接失败、不截断；写后重新读取 fleet 设备列表验证，name 不等于 `adb_serial` 记失败（`verify_failed`，`applied` 不增、`failed` 加）。缓存为空或 `stale` 时默认拒绝写入（`ok:false`），需显式 `allow_stale=true` 才放行；`fill_adb_serials` 返回 `ok`/`dry_run`/`counts`（五种 action）/`applied`/`failed`/`items`。
-- `../mcp/fleet_adb_mcp.py`：`--sync` / `--watch 15` 是接手机的 Windows 上运行的 ADB 缓存桥接（经 `adb forward` 读取 APK `/api/v1/status` 的 `serial` 作为 device_id，把 ADB 序列号写入设备 `name`，超长 >32 字符拒绝写入）。无参数时是仅本地调试用的 stdio MCP（工具集与公网版不同，已不用于 DSH 接入，DSH 接入请用 `POST /mcp-rpc`）。用法见 `../mcp/README.md`。
+- ADB 缓存 / 桥接 / 自动匹配填名已移除：`POST /api/v1/mcp/adb-sync` 不再存在（返回 404）；`list_adb_devices` / `match_adb_serials` / `fill_adb_serials` 三个工具已移除；代码不再读写 `settings.adb_cache` / `settings.adb_cache_hosts`（已有数据库里的旧键不会自动清理，可手动 `DELETE FROM settings WHERE k IN ('adb_cache','adb_cache_hosts')`）。设备名称请在 Web「设备」页手填。
+- `../mcp/fleet_adb_mcp.py`：仅保留本地调试用的 stdio MCP（2 个工具：`list_fleet_devices`、`set_device_note`；只走 `/api/v1/mcp/devices` 与 `/api/v1/mcp/devices/note`，不调用 adb）；原 `--sync` / `--watch` 桥接模式已移除。DSH 接入请用 `POST /mcp-rpc`。用法见 `../mcp/README.md`。

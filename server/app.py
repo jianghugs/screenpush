@@ -1051,112 +1051,6 @@ def current_mcp_token():
     except Exception:
         return ""
 
-# ---------- ADB 桥接缓存（Windows 桥接上传，公网 MCP 读缓存；settings.adb_cache） ----------
-ADB_CACHE_TTL = 300          # 秒：读端判断缓存是否过期
-ADB_CACHE_MAX_DEVICES = 200  # 单次同步 / 缓存里最多保留的设备数
-ADB_CACHE_MAX_HOSTS = 16     # 按 host 分槽，最多保留多少台 Windows 桥接
-ADB_CACHE_SLOT_TTL = 86400   # 秒：超过 24h 未再上传的主机槽自动淘汰
-
-
-def _adb_clean_text(v, maxlen):
-    """ADB 缓存字段来自本机桥接，仍按不可信输入处理：去控制字符、strip、截断。"""
-    if v is None:
-        return ""
-    s = "".join((" " if (ord(ch) < 32 or ord(ch) == 127) else ch) for ch in str(v))
-    return s.strip()[:maxlen]
-
-
-def _adb_clean_bool(v):
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, (int, float)):
-        return bool(v)
-    return str(v or "").strip().lower() in ("1", "true", "yes", "on")
-
-
-def _adb_clean_device(it):
-    """校验/裁剪一台桥接设备；没有 adb_serial 的条目丢弃（返回 None）。"""
-    if not isinstance(it, dict):
-        return None
-    # 缓存保留 64（ADB serial 本身可较长）；写入 devices.name 前由 fill_adb_serials 按 NAME_MAX=32 校验，超长拒绝不截断
-    serial = _adb_clean_text(it.get("adb_serial"), 64)
-    if not serial:
-        return None
-    return {
-        "adb_serial": serial,
-        "apk_device_id": _adb_clean_text(it.get("apk_device_id"), 64),
-        "state": _adb_clean_text(it.get("state"), 24),
-        "apk_state": _adb_clean_text(it.get("apk_state"), 32),
-        "apk_version": _adb_clean_text(it.get("apk_version"), 32),
-        "apk_running": _adb_clean_bool(it.get("apk_running")),
-        "adb_model": _adb_clean_text(it.get("adb_model"), 64),
-        "apk_model": _adb_clean_text(it.get("apk_model"), 64),
-        "status_ok": _adb_clean_bool(it.get("status_ok")),
-        "status_error": _adb_clean_text(it.get("status_error"), 300),
-    }
-
-
-def _adb_cache_parse(raw):
-    """settings.adb_cache JSON → {ts, host, devices}；坏数据按空缓存处理。"""
-    obj = {}
-    try:
-        if raw:
-            v = json.loads(raw)
-            if isinstance(v, dict):
-                obj = v
-    except Exception:
-        obj = {}
-    try:
-        ts = int(obj.get("ts") or 0)
-    except Exception:
-        ts = 0
-    devs_raw = obj.get("devices")
-    devs = []
-    if isinstance(devs_raw, list):
-        for it in devs_raw[:ADB_CACHE_MAX_DEVICES]:
-            c = _adb_clean_device(it)
-            if c:
-                devs.append(c)
-    return {"ts": ts, "host": _adb_clean_text(obj.get("host"), 255), "devices": devs}
-
-
-def _adb_cache_slots(raw_hosts, raw_legacy=""):
-    """settings.adb_cache_hosts（按 host 分槽）→ {host: {ts, host, devices}}。
-    为空/坏数据时回退旧 settings.adb_cache 单主机格式（迁移兼容，多主机互不覆盖）。"""
-    out = {}
-    try:
-        v = json.loads(raw_hosts) if raw_hosts else None
-    except Exception:
-        v = None
-    if isinstance(v, dict):
-        slots = v.get("hosts") if isinstance(v.get("hosts"), dict) else v
-        if isinstance(slots, dict):
-            for k, sv in slots.items():
-                if len(out) >= ADB_CACHE_MAX_HOSTS:
-                    break
-                if not isinstance(sv, dict):
-                    continue
-                try:
-                    ts = int(sv.get("ts") or 0)
-                except Exception:
-                    ts = 0
-                name = _adb_clean_text(sv.get("host"), 255) or _adb_clean_text(k, 255) or "unknown"
-                devs = []
-                raw_devs = sv.get("devices")
-                if isinstance(raw_devs, list):
-                    for it in raw_devs[:ADB_CACHE_MAX_DEVICES]:
-                        c = _adb_clean_device(it)
-                        if c:
-                            devs.append(c)
-                out[name] = {"ts": ts, "host": name, "devices": devs}
-    if not out and raw_legacy:
-        c = _adb_cache_parse(raw_legacy)
-        if c["ts"] or c["devices"]:
-            out[c["host"] or "unknown"] = {"ts": c["ts"], "host": c["host"] or "unknown",
-                                           "devices": c["devices"]}
-    return out
-
-
 def _arg_bool(v, default=False):
     if v is None:
         return default
@@ -1172,7 +1066,7 @@ def _arg_bool(v, default=False):
     return default
 
 
-# 公网 Streamable HTTP MCP（/mcp-rpc）的工具定义：与 stdio 版同名同参，但数据源是 ADB 缓存 + fleet DB。
+# 公网 Streamable HTTP MCP（/mcp-rpc）的工具定义：与 stdio 版同名同参，数据源是 fleet DB。
 MCP_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07")
 MCP_PROTOCOL_LATEST = MCP_PROTOCOL_VERSIONS[0]  # 客户端版本不在白名单时回服务端最高支持版本
 MCP_RPC_BATCH_MAX = 20                         # JSON-RPC batch 数组上限
@@ -1185,113 +1079,20 @@ def _mcp_protocol_pick(v):
     return MCP_PROTOCOL_LATEST
 
 
-MCP_PLAN_ACTIONS = ("already", "fill", "conflict", "not_approved", "not_in_adb")
-
-
-def _mcp_empty_counts():
-    return {k: 0 for k in MCP_PLAN_ACTIONS}
-
-
-def _mcp_count_actions(items):
-    counts = _mcp_empty_counts()
-    for x in items or []:
-        k = x.get("action") or ""
-        if k:
-            counts[k] = counts.get(k, 0) + 1
-    return counts
-
-
-def _mcp_parse_device_ids(args):
-    """可选 device_ids：None（未指定）/ list[str]；类型非法抛 ValueError（调用方返回 ok:false）。"""
-    if "device_ids" not in args or args.get("device_ids") is None:
-        return None
-    v = args.get("device_ids")
-    if not isinstance(v, list):
-        raise ValueError("invalid device_ids: must be an array of device_id strings")
-    out = []
-    for x in v:
-        if not isinstance(x, str) or not x.strip():
-            raise ValueError("invalid device_ids: every item must be a non-empty string")
-        out.append(x.strip())
-    return out
-
-
-# 只暴露 5 个业务工具：取 ADB/fleet 列表、只读匹配计划、填 ADB 序列号、改备注。
+# 只暴露 2 个业务工具：看 fleet 设备列表、改备注。
 MCP_RPC_TOOLS = [
-    {
-        "name": "list_adb_devices",
-        "description": ("List ADB-connected Android devices from the ADB bridge cache uploaded by "
-                        "Windows bridges (fleet_adb_mcp.py --sync / --watch). Cache is stored per host; "
-                        "results aggregate all hosts. Read-only; the server never runs adb. Each device "
-                        "always includes adb_serial, apk_device_id (fleet device_id = APK Android ID), "
-                        "state, status_ok and status_error (empty strings when missing), plus apk_state, "
-                        "apk_version, adb_model, apk_model, host, host_stale. Returns source:\"cache\", "
-                        "updated_at, age_seconds, stale, host and hosts (per-host ts/age/stale/count). "
-                        "Top-level stale is true only when every host is stale (or the cache is empty); "
-                        "partial staleness is listed in stale_hosts and on hosts[].stale / each device's "
-                        "host_stale."),
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    },
     {
         "name": "list_fleet_devices",
         "description": ("List fleet-web devices. Each device has at least device_id, name, note and approved "
                         "(plus model, online, app version). device_id is the APK Android ID (apk_device_id); "
-                        "`name` is the device page's ADB 序列号 field and must hold the `adb devices` serial "
-                        "(max 32 chars), never an APK serial / Android ID. `note` max 120 chars. Supports "
-                        "query (case-insensitive substring over device_id/name/note/model) and only_approved."),
+                        "`name` is the device name entered manually on the Web device page (max 32 chars); "
+                        "`note` max 120 chars. Supports query (case-insensitive substring over "
+                        "device_id/name/note/model) and only_approved."),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "optional case-insensitive substring filter"},
                 "only_approved": {"type": "boolean", "description": "only approved devices"},
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "match_adb_serials",
-        "description": ("Build a read-only match plan from the fleet side (sorted by device_id): matches each "
-                        "fleet device_id against the apk_device_id reported by cached ADB devices. Actions: "
-                        "not_approved (fleet device not approved; never filled, adb_serial included when "
-                        "matched) / not_in_adb (approved but no ADB device reports this apk_device_id) / "
-                        "already (name == adb_serial) / fill (name empty, whitespace-only, or name == "
-                        "device_id) / conflict (any other non-empty different name; has overwritable:true; "
-                        "overwrite=true only changes after_name prediction, action stays conflict). Each item "
-                        "has device_id, adb_serial, before_name, after_name (plan prediction, not a write), "
-                        "action, reason, plus apk_device_id/current_name/model/fleet_note/fleet_model/"
-                        "approved/status_ok/host/host_stale. Does not write. Reports stale (top-level true only "
-                        "when every host is stale), stale_hosts, per-host hosts[]."),
-        "inputSchema": {
-            "type": "object",
-            "properties": {"overwrite": {"type": "boolean", "default": False,
-                                         "description": "plan overwrite of conflict items (predicts after_name; match never writes)"}},
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "fill_adb_serials",
-        "description": ("Apply the match plan: fill fleet-web device name (the ADB 序列号 column, max 32 chars) "
-                        "with the matched ADB serial. Only approved fleet devices are filled; actions "
-                        "not_approved / not_in_adb / already are never written. By default only fills `fill` "
-                        "items (empty, whitespace-only, or name == device_id); conflict items are written only "
-                        "with overwrite=true. adb_serial longer than 32 chars fails per item without truncation. "
-                        "Empty or stale cache is refused by default (ok:false): items whose source host is stale "
-                        "(host_stale, see stale_hosts) are blocked unless allow_stale=true. Optional device_ids "
-                        "(array of strings) limits processing to those fleet device ids. dry_run=true returns the "
-                        "plan without writing or verifying. After writing, the fleet device list is re-read and "
-                        "verified; an item whose stored name != adb_serial is a failure (reason verify_failed, "
-                        "applied not incremented). Returns ok, dry_run, counts (already/fill/conflict/"
-                        "not_approved/not_in_adb), applied, failed, items (device_id, adb_serial, before_name, "
-                        "after_name, action, reason). Writes bump cfg_version and audit."),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "dry_run": {"type": "boolean", "default": False},
-                "overwrite": {"type": "boolean", "default": False},
-                "device_ids": {"type": "array", "items": {"type": "string"},
-                               "description": "optional: only process these fleet device_id values"},
-                "allow_stale": {"type": "boolean", "default": False,
-                                "description": "explicitly allow writing when the ADB cache is stale"},
             },
             "additionalProperties": False,
         },
@@ -1317,6 +1118,7 @@ MCP_RPC_TOOLS = [
         },
     },
 ]
+
 
 def fint(form, key, default=0):
     try:
@@ -4646,106 +4448,7 @@ class H(BaseHTTPRequestHandler):
         return self.send_json(200, {"code": 0, "devices": self._fleet_device_rows()},
                               extra=[("Cache-Control", "no-store")])
 
-    # ---- 公网 Streamable HTTP MCP（/mcp-rpc）：工具在服务端实现，ADB 数据读桥接缓存 ----
-
-    def adb_cache_snapshot(self):
-        """读 ADB 缓存（按 host 分槽，兼容旧 settings.adb_cache 单主机）+ 逐主机过期判断。
-        读端判断过期，写端不删旧缓存；返回聚合设备（带 host/host_stale）与 hosts 列表。"""
-        raw_hosts = ""
-        raw_legacy = ""
-        try:
-            raw_hosts = self.setting("adb_cache_hosts") or ""
-            raw_legacy = self.setting("adb_cache") or ""
-        except Exception:
-            raw_hosts, raw_legacy = "", ""
-        slots = _adb_cache_slots(raw_hosts, raw_legacy)
-        t = now()
-        hosts = []
-        devices = []
-        max_ts = 0
-        stale_hosts = []
-        ages = []
-        for name in sorted(slots, key=lambda k: -(slots[k].get("ts") or 0)):
-            h = slots[name]
-            ts = h["ts"]
-            # 超过 24h 未上传的槽自动淘汰，避免旧 host 永久占位/永久 stale
-            if (not ts) or (t - ts) > ADB_CACHE_SLOT_TTL:
-                continue
-            age = max(0, t - ts) if ts else None
-            stale = (not ts) or (age is not None and age > ADB_CACHE_TTL)
-            max_ts = max(max_ts, ts)
-            if stale:
-                stale_hosts.append(name)
-            if age is not None:
-                ages.append(age)
-            hosts.append({
-                "host": name, "ts": ts, "age": age, "stale": stale,
-                "count": len(h["devices"]),
-                "updated_at_text": (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else ""),
-            })
-            for d in h["devices"]:
-                dd = dict(d)
-                dd["host"] = name
-                dd["host_stale"] = stale
-                devices.append(dd)
-        if not hosts:
-            return {"ts": 0, "host": "", "devices": [], "hosts": [],
-                    "age": None, "oldest_age_seconds": None,
-                    "stale": True, "stale_hosts": []}
-        age_top = max(0, t - max_ts) if max_ts else None
-        return {
-            "ts": max_ts,
-            "host": ", ".join(h["host"] for h in hosts),
-            "hosts": hosts,
-            "devices": devices[:ADB_CACHE_MAX_DEVICES * max(1, len(hosts))],
-            "age": age_top,
-            "oldest_age_seconds": max(ages) if ages else None,
-            # 只有全部主机都过期才把整体标成 stale；部分过期用 stale_hosts 明示。
-            "stale": (not max_ts) or len(stale_hosts) == len(hosts),
-            "stale_hosts": stale_hosts,
-        }
-
-    def mcp_tool_list_adb_devices(self, args):
-        c = self.adb_cache_snapshot()
-        # 每个设备至少保证这 5 个字段存在（缺失补空字符串 / False）
-        devs = []
-        for d in c["devices"]:
-            dd = dict(d)
-            dd["adb_serial"] = str(dd.get("adb_serial") or "")
-            dd["apk_device_id"] = str(dd.get("apk_device_id") or "")
-            dd["state"] = str(dd.get("state") or "")
-            dd["status_ok"] = bool(dd.get("status_ok"))
-            dd["status_error"] = str(dd.get("status_error") or "")
-            devs.append(dd)
-        out = {
-            "ok": True,
-            "source": "cache",
-            "updated_at": c["ts"],
-            "updated_at_text": (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(c["ts"]))
-                                if c["ts"] else ""),
-            "age_seconds": c["age"],
-            "oldest_age_seconds": c["oldest_age_seconds"],
-            "stale": c["stale"],
-            "stale_hosts": c["stale_hosts"],
-            "host": c["host"],
-            "hosts": c["hosts"],
-            "host_count": len(c["hosts"]),
-            "count": len(devs),
-            "devices": devs,
-        }
-        stale_hosts = [h["host"] for h in c["hosts"] if h["stale"]]
-        if not c["hosts"]:
-            out["message"] = ("ADB 缓存为空：还没有 Windows 桥接上传。请在接手机的 Windows 上运行 "
-                              "python E:\\dsh_works\\screenpush\\mcp\\fleet_adb_mcp.py --sync"
-                              "（或 --watch 15 持续同步）；公网 MCP 只读这份缓存，不直接访问 adb。")
-        elif not c["devices"]:
-            out["message"] = ("ADB 缓存为空：桥接最近一次同步没有发现任何 ADB 设备。请确认手机已连接、"
-                              "adb devices 能看到设备、USB 调试已授权，再运行桥接 --sync。")
-        elif stale_hosts:
-            out["message"] = ("ADB 缓存已过期：主机 %s 超过 %d 秒未更新（逐主机 stale 见 hosts）："
-                              "请确认对应 Windows 桥接仍在运行（--watch 15）。"
-                              % ("、".join(stale_hosts), ADB_CACHE_TTL))
-        return out
+    # ---- 公网 Streamable HTTP MCP（/mcp-rpc）：工具在服务端实现 ----
 
     def mcp_tool_list_fleet_devices(self, args):
         args = args if isinstance(args, dict) else {}
@@ -4757,308 +4460,6 @@ class H(BaseHTTPRequestHandler):
         if _arg_bool(args.get("only_approved")):
             devs = [x for x in devs if x.get("approved")]
         return {"ok": True, "count": len(devs), "devices": devs}
-
-    def mcp_match_plan(self, overwrite=False):
-        """fleet 视角只读计划（按 fleet device_id 排序；不写库）。字段/语义与 stdio 版 _match_plan 一致：
-        not_approved（未批准；匹配到 ADB 也带 adb_serial）/ not_in_adb（已批准但没有匹配的 ADB）/
-        already（name==adb_serial）/ fill（空/纯空白/name==device_id）/ conflict（其他非空不同值，带 overwritable）。"""
-        c = self.adb_cache_snapshot()
-        fleet = self._fleet_device_rows()
-        by_apk = {}
-        for d in c["devices"]:
-            if not d.get("status_ok"):
-                continue
-            did = str(d.get("apk_device_id") or "").strip()
-            if not did:
-                continue
-            old = by_apk.get(did)
-            # 同一 apk_device_id 多主机都有上报时：优先新鲜主机
-            if old is None or (old.get("host_stale") and not d.get("host_stale")):
-                by_apk[did] = d
-        items = []
-        for f in sorted(fleet, key=lambda x: str(x.get("device_id") or "")):
-            did = str(f.get("device_id") or "")
-            cur = str(f.get("name") or "")
-            approved = bool(f.get("approved"))
-            m = by_apk.get(did)
-            serial = str((m or {}).get("adb_serial") or "")
-            it = {
-                "device_id": did,
-                "adb_serial": serial,
-                "apk_device_id": did,
-                "before_name": cur,
-                "current_name": cur,
-                "after_name": cur,
-                "action": "not_in_adb",
-                "reason": "",
-                "approved": approved,
-                "fleet_note": str(f.get("note") or ""),
-                "fleet_model": str(f.get("model") or ""),
-                "model": str((m or {}).get("apk_model") or (m or {}).get("adb_model") or ""),
-                "apk_version": str((m or {}).get("apk_version") or ""),
-                "status_ok": bool(m is not None and m.get("status_ok")),
-                "status_error": str((m or {}).get("status_error") or ""),
-                "host": str((m or {}).get("host") or ""),
-                "host_stale": bool((m or {}).get("host_stale")),
-            }
-            if not approved:
-                it["action"] = "not_approved"
-                it["reason"] = "fleet device is not approved; only approved devices can be filled"
-                if serial:
-                    it["reason"] += " (matched adb_serial: %s)" % serial
-            elif m is None:
-                it["action"] = "not_in_adb"
-                it["reason"] = ("approved fleet device has no matching ADB device: no ADB device "
-                                "reports apk_device_id equal to this device_id")
-            elif cur == serial:
-                it["action"] = "already"
-                it["reason"] = "name already equals adb_serial"
-            elif cur.strip() == "" or cur == did:
-                it["action"] = "fill"
-                it["reason"] = ("name is empty; fill with adb_serial" if cur.strip() == ""
-                                else "name equals device_id placeholder; fill with adb_serial")
-                it["after_name"] = serial
-            else:
-                it["action"] = "conflict"
-                it["overwritable"] = True
-                it["reason"] = "name is a different non-empty value; overwrite=true required to replace"
-                if overwrite:
-                    it["reason"] += " (overwrite=true requested)"
-                    it["after_name"] = serial
-            if serial and len(serial) > NAME_MAX:
-                it["reason"] += ("; adb_serial is %d chars (max %d), fill will reject it (not truncated)"
-                                 % (len(serial), NAME_MAX))
-            it["message"] = it["reason"]
-            items.append(it)
-        return c, items
-
-    def mcp_tool_match_adb_serials(self, args):
-        args = args if isinstance(args, dict) else {}
-        overwrite = _arg_bool(args.get("overwrite"))
-        c, items = self.mcp_match_plan(overwrite=overwrite)
-        counts = _mcp_count_actions(items)
-        out = {
-            "ok": True, "source": "cache", "updated_at": c["ts"], "age_seconds": c["age"],
-            "oldest_age_seconds": c["oldest_age_seconds"],
-            "stale": c["stale"], "stale_hosts": c["stale_hosts"],
-            "host": c["host"], "hosts": c["hosts"], "overwrite": overwrite,
-            "counts": counts, "items": items,
-        }
-        stale_hosts = [h["host"] for h in c["hosts"] if h["stale"]]
-        if not c["hosts"]:
-            out["message"] = ("ADB 缓存为空：先在接手机的 Windows 上运行 "
-                              "fleet_adb_mcp.py --sync（或 --watch 15）。")
-        elif stale_hosts:
-            out["message"] = ("注意：ADB 缓存已过期（主机 %s；超过 %d 秒未更新），结果可能不是当前连接状态。"
-                              % ("、".join(stale_hosts), ADB_CACHE_TTL))
-        return out
-
-    def mcp_tool_fill_adb_serials(self, args):
-        args = args if isinstance(args, dict) else {}
-        overwrite = _arg_bool(args.get("overwrite"))
-        dry_run = _arg_bool(args.get("dry_run"))
-        allow_stale = _arg_bool(args.get("allow_stale"))
-        try:
-            device_ids = _mcp_parse_device_ids(args)
-        except ValueError as e:
-            return {"ok": False, "error": str(e), "dry_run": dry_run, "overwrite": overwrite,
-                    "allow_stale": allow_stale, "changed": 0, "applied": 0, "failed": 0,
-                    "blocked": False, "counts": _mcp_empty_counts(), "items": []}
-        c, items = self.mcp_match_plan(overwrite=overwrite)
-        if device_ids is not None:
-            wanted = set(device_ids)
-            items = [x for x in items if x.get("device_id") in wanted]
-        ip = client_ip(self)
-        empty = (not c["ts"]) or (not c["devices"])
-        block_reason = ""
-        block_msg = ""
-        if empty:
-            block_reason = "adb_cache_empty"
-            if not c["ts"]:
-                block_msg = ("ADB 缓存为空：还没有 Windows 桥接上传。请在接手机的 Windows 上运行 "
-                             "fleet_adb_mcp.py --sync（或 --watch 15）；公网 MCP 只读这份缓存，不直接访问 adb。")
-            else:
-                block_msg = ("ADB 缓存为空：桥接最近一次同步没有发现任何 ADB 设备，"
-                             "已拒绝写入（ok:false）。")
-
-        def _writable(x):
-            a = x.get("action")
-            return a == "fill" or (a == "conflict" and overwrite)
-
-        # 写节流：只对真写、且至少有一项可写的调用计数；dry_run/纯冲突/全被 stale 拦不计。
-        will_try = any(_writable(x) and (allow_stale or not x.get("host_stale")) for x in items)
-        if (not dry_run) and (not empty) and will_try:
-            wblocked, wretry = _mcp_write_hit(ip)
-            if wblocked:
-                return {
-                    "ok": False, "dry_run": dry_run, "overwrite": overwrite,
-                    "allow_stale": allow_stale, "error": "write_rate_limited",
-                    "retry_after": wretry, "changed": 0, "applied": 0, "failed": 0,
-                    "blocked": False, "counts": _mcp_empty_counts(), "items": [],
-                    "message": "写入过于频繁（每 IP 60 秒最多 60 次），请 %d 秒后重试" % wretry,
-                }
-        results = []
-        pending_verify = []
-        changed = 0
-        applied = 0
-        failed = 0
-        blocked_count = 0
-        blocked_hosts = set()
-        for x in items:
-            a = x.get("action")
-            if a == "conflict" and not overwrite:
-                y = dict(x)
-                y["result"] = "conflict"
-                results.append(y)
-                continue
-            if a not in ("fill", "conflict"):
-                y = dict(x)
-                y["result"] = "unchanged" if a == "already" else a
-                results.append(y)
-                continue
-            # 按主机 stale 逐项拦截：只有该设备来源主机 stale 且未 allow_stale 时才拦，
-            # 不再因为任意一台旧主机拖累其他新鲜主机。
-            if x.get("host_stale") and not allow_stale:
-                blocked_count += 1
-                blocked_hosts.add(x.get("host") or "unknown")
-                y = dict(x)
-                if dry_run:
-                    y["result"] = "would_fill"
-                    y["blocked"] = True
-                    y["block_reason"] = "adb_cache_stale_host"
-                else:
-                    y["result"] = "blocked"
-                    y["error"] = "adb_cache_stale_host"
-                    y["reason"] = y["error"]
-                    y["block_reason"] = "adb_cache_stale_host"
-                results.append(y)
-                continue
-            if empty and not dry_run:
-                y = dict(x)
-                y["result"] = "blocked"
-                y["error"] = "adb_cache_empty"
-                y["reason"] = y["error"]
-                results.append(y)
-                continue
-            nm = str(x.get("adb_serial") or "")
-            # 与页面 maxlength=32 / REST（/api/v1/mcp/devices/name）同一口径：
-            # 超长 ADB 序列号不能截断后写入 name（会变成错误的显示名/占位符值），直接记 error 跳过。
-            if (not nm) or len(nm) > NAME_MAX or any(ord(ch) < 32 for ch in nm):
-                y = dict(x)
-                y["result"] = "error"
-                y["error"] = ("adb_serial too long: %d chars (max %d); skipped, not truncated"
-                              % (len(nm), NAME_MAX))
-                y["reason"] = y["error"]
-                y["after_name"] = x.get("before_name") or ""
-                if not dry_run:
-                    failed += 1
-                results.append(y)
-                continue
-            if dry_run:
-                y = dict(x)
-                y["result"] = "would_fill"
-                y["after_name"] = nm
-                results.append(y)
-                continue
-            did = x["device_id"]
-            old = x.get("before_name") or ""
-            # expected_name 守卫 + approved 条件：计划后设备被吊销/拒绝也不会再写。
-            nr = qx("UPDATE devices SET name=?, cfg_version=cfg_version+1 "
-                    "WHERE device_id=? AND COALESCE(name,'')=? AND approved=1", (nm, did, old))
-            y = dict(x)
-            if nr:
-                y["result"] = "updated"
-                pending_verify.append(y)
-                audit("mcp", "MCP 填写 ADB 序列号", target=did,
-                      detail="%s → %s" % (old or "(空)", nm), ip=ip)
-            else:
-                row = q("SELECT name, approved FROM devices WHERE device_id=?", (did,), one=True)
-                if not row:
-                    y["result"] = "error"
-                    y["error"] = "device not found"
-                    y["reason"] = y["error"]
-                    failed += 1
-                elif not row["approved"]:
-                    y["result"] = "not_approved"
-                    y["error"] = "device not approved"
-                    y["reason"] = y["error"]
-                    failed += 1
-                else:
-                    y["result"] = "conflict"
-                    y["current_name"] = row["name"] or ""
-                    y["after_name"] = y["current_name"]
-                    y["error"] = "name changed since plan"
-                    y["message"] = ("name changed since plan; expected %r, now %r"
-                                    % (old, row["name"] or ""))
-                    y["reason"] = y["message"]
-            results.append(y)
-        # 写入完成后重新读取 fleet 设备列表验证：以重新读到的 name 为准，不等于 adb_serial 记失败
-        if pending_verify:
-            fresh = {str(r.get("device_id") or ""): r for r in self._fleet_device_rows()}
-            for y in pending_verify:
-                did = y["device_id"]
-                actual = str((fresh.get(did) or {}).get("name") or "")
-                y["after_name"] = actual
-                if actual == y["adb_serial"]:
-                    y["result"] = "updated"
-                    changed += 1
-                    applied += 1
-                else:
-                    y["result"] = "error"
-                    y["error"] = ("verify_failed: name after write is %r, expected %r"
-                                  % (actual, y["adb_serial"]))
-                    y["reason"] = y["error"]
-                    failed += 1
-        counts = _mcp_count_actions(results)
-        conflict_count = sum(1 for z in results
-                             if z.get("action") == "conflict" or z.get("result") == "conflict")
-        blocked = bool(empty or blocked_count)
-        block_reason = block_reason or ("adb_cache_stale_host" if blocked_count else "")
-        out = {
-            "ok": True, "dry_run": dry_run, "overwrite": overwrite, "allow_stale": allow_stale,
-            "source": "cache", "updated_at": c["ts"], "stale": c["stale"],
-            "stale_hosts": c["stale_hosts"], "oldest_age_seconds": c["oldest_age_seconds"],
-            "host": c["host"], "hosts": c["hosts"], "changed": changed,
-            "applied": applied, "failed": failed, "blocked": bool(blocked),
-            "blocked_count": blocked_count, "blocked_hosts": sorted(blocked_hosts),
-            "counts": counts, "items": results,
-        }
-        if blocked:
-            if dry_run:
-                # 预览仍然成功返回：调用方应先看计划，再决定 allow_stale=true。
-                out["ok"] = True
-                out["block_reason"] = block_reason
-                if empty:
-                    out["message"] = block_msg + "（dry_run 仅预览，未写入）"
-                else:
-                    out["message"] = (
-                        "预览：主机 %s 的 ADB 缓存已过期，实际写入会被拦截（ok:false）。"
-                        "可先确认桥接/传 allow_stale=true；dry_run 仅预览，未写入。"
-                        % ("、".join(sorted(blocked_hosts)) or c["host"]))
-            else:
-                out["ok"] = False
-                out["error"] = block_reason
-                if empty:
-                    out["message"] = block_msg
-                else:
-                    out["message"] = (
-                        "ADB 缓存主机 %s 已过期（超过 %d 秒未更新），相关设备默认拒绝写入；"
-                        "新鲜主机上的设备已按计划处理。请确认对应 Windows 桥接仍在运行（--watch 15）；"
-                        "如确认旧缓存可用，可显式传 allow_stale=true 放行。"
-                        % ("、".join(sorted(blocked_hosts)) or c["host"], ADB_CACHE_TTL))
-        elif failed:
-            out["ok"] = False
-            out["error"] = "partial_failure" if applied else "all_failed"
-            out["message"] = ("写入失败 %d 台（成功 %d 台）" % (failed, applied))
-        elif (not dry_run) and changed == 0 and conflict_count:
-            out["ok"] = False
-            out["error"] = "conflict"
-            out["message"] = ("没有写入任何设备：%d 台因设备 ADB 序列号已存在不同值而冲突"
-                              "（overwrite=true 可覆盖已有不同 ADB 序列号）。" % conflict_count)
-        elif c["stale_hosts"] and allow_stale and changed > 0 and not dry_run:
-            out["message"] = ("注意：ADB 缓存已过期，本次因 allow_stale=true 显式放行而写入；"
-                              "请确认手机仍连接。")
-        return out
 
     def mcp_tool_set_device_note(self, args):
         args = args if isinstance(args, dict) else {}
@@ -5126,7 +4527,7 @@ class H(BaseHTTPRequestHandler):
         return {"ok": True, "changed": True, "device_id": did, "note": note,
                 "before_note": cur, "after_note": note}
 
-    # ---- 内部只读辅助（get_device / get_audit / list_alerts）：已不再作为 /mcp-rpc 工具暴露（按新规格只暴露 5 个业务工具），保留函数供内部/兼容调用 ----
+    # ---- 内部只读辅助（get_device / get_audit / list_alerts）：已不再作为 /mcp-rpc 工具暴露（按新规格只暴露 2 个业务工具），保留函数供内部/兼容调用 ----
     def _device_audit_rows(self, device_id, limit=15):
         """最近 N 条与该设备相关的审计，与设备详情页同口径：
         1) target 为该设备或 actor=device:<id>（走 idx_audit_target / idx_audit_actor）；
@@ -5398,14 +4799,10 @@ class H(BaseHTTPRequestHandler):
                 "protocolVersion": _mcp_protocol_pick(params.get("protocolVersion")),
                 "capabilities": {"tools": {"listChanged": False}, "resources": {}, "prompts": {}},
                 "serverInfo": {"name": "fleet-adb", "version": "1.0.0"},
-                "instructions": ("fleet-adb MCP（公网 Streamable HTTP）：ADB 数据来自 Windows 桥接上传的缓存。"
-                                 "只有 5 个工具：list_adb_devices 看 ADB 缓存，list_fleet_devices 看 fleet 设备"
-                                 "（device_id 是 APK Android ID；name 是设备页的 ADB 序列号字段，只写 adb devices "
-                                 "的序列号，最长 32 字符），match_adb_serials 只读生成 fleet 视角计划"
-                                 "（already / fill / conflict / not_approved / not_in_adb），fill_adb_serials 写 ADB "
-                                 "序列号（只写已认证设备；默认只填空名/纯空白/name==device_id；conflict 需 "
-                                 "overwrite=true；stale 或空缓存默认拒绝，allow_stale=true 显式放行；写后重读验证），"
-                                 "set_device_note 改备注（≤120 字符，空串清空，expected_note 旧值守卫）。"),
+                "instructions": ("fleet-adb MCP（公网 Streamable HTTP）：只有 2 个工具：list_fleet_devices 看 fleet 设备"
+                                 "（device_id 是 APK Android ID；name 是 Web 设备页手填的设备名，最长 32 字符；note 是备注，"
+                                 "最长 120 字符），set_device_note 改备注（≤120 字符，空串清空，expected_note 旧值守卫）。"
+                                 "设备名请在 Web 设备页手填；ADB 缓存/桥接/自动填名功能已移除。"),
             })
         if method.startswith("notifications/"):
             return None
@@ -5419,10 +4816,7 @@ class H(BaseHTTPRequestHandler):
             if not isinstance(args, dict):
                 args = {}
             fn = {
-                "list_adb_devices": self.mcp_tool_list_adb_devices,
                 "list_fleet_devices": self.mcp_tool_list_fleet_devices,
-                "match_adb_serials": self.mcp_tool_match_adb_serials,
-                "fill_adb_serials": self.mcp_tool_fill_adb_serials,
                 "set_device_note": self.mcp_tool_set_device_note,
             }.get(name)
             if fn is None:
@@ -5610,67 +5004,6 @@ class H(BaseHTTPRequestHandler):
                   detail="%s → %s" % (cur or "(空)", note or "(空)"), ip=ip)
             return self.send_json(200, {"code": 0, "changed": True, "device_id": did, "note": note,
                                         "before_note": cur, "after_note": note})
-        if p == "/api/v1/mcp/adb-sync":
-            # Windows 桥接（fleet_adb_mcp.py --sync/--watch）上传 ADB 缓存；公网 MCP 只读这份缓存
-            if not self.mcp_authorized():
-                return
-            devs_in = data.get("devices")
-            if not isinstance(devs_in, list):
-                return self.send_json(400, {"code": 400, "msg": "devices must be a list"})
-            host_raw = data.get("host")
-            if host_raw is not None and not isinstance(host_raw, str):
-                return self.send_json(400, {"code": 400, "msg": "host must be a string"})
-            devs = []
-            for it in devs_in[:ADB_CACHE_MAX_DEVICES]:
-                c = _adb_clean_device(it)
-                if c:
-                    devs.append(c)
-            host = _adb_clean_text(host_raw, 255) or "unknown"
-            ts = now()
-            wblocked, wretry = _mcp_write_hit(ip)
-            if wblocked:
-                return self.send_json(429, {"code": 429, "msg": "too many MCP writes"},
-                                      extra=[("Retry-After", str(wretry))])
-            # 按 host 分槽保存：多台 Windows 桥接互不覆盖。读-改-写和旧缓存迁移必须在
-            # 同一个 BEGIN IMMEDIATE 事务里，否则两个桥接并发上传会丢槽。
-            con = sqlite3.connect(DB, timeout=15)
-            try:
-                con.execute("PRAGMA busy_timeout=5000")
-                con.execute("PRAGMA synchronous=NORMAL")
-                con.execute("BEGIN IMMEDIATE")
-                rh = con.execute("SELECT v FROM settings WHERE k='adb_cache_hosts'").fetchone()
-                rl = con.execute("SELECT v FROM settings WHERE k='adb_cache'").fetchone()
-                slots = _adb_cache_slots(rh[0] if rh else "",
-                                         rl[0] if rl else "")
-                # 超过 24h 未上传的旧主机槽直接淘汰，避免旧设备/旧 stale 主机永久占位。
-                slots = {k: sv for k, sv in slots.items()
-                         if sv.get("ts") and ts - sv["ts"] <= ADB_CACHE_SLOT_TTL}
-                slots[host] = {"ts": ts, "host": host, "devices": devs}
-                if len(slots) > ADB_CACHE_MAX_HOSTS:
-                    for k in sorted(slots, key=lambda k: slots[k].get("ts") or 0)[
-                            :len(slots) - ADB_CACHE_MAX_HOSTS]:
-                        if k != host:
-                            slots.pop(k, None)
-                con.execute(
-                    "INSERT INTO settings(k,v) VALUES('adb_cache_hosts',?) "
-                    "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                    (json.dumps(slots, ensure_ascii=False, separators=(",", ":")),))
-                # 旧单主机缓存已迁移进 hosts，删除旧 key，避免每次 snapshot 回退/重复。
-                con.execute("DELETE FROM settings WHERE k='adb_cache'")
-                con.commit()
-            except Exception:
-                try:
-                    con.execute("ROLLBACK")
-                except Exception:
-                    pass
-                raise
-            finally:
-                try:
-                    con.close()
-                except Exception:
-                    pass
-            return self.send_json(200, {"code": 0, "count": len(devs), "ts": ts, "host": host,
-                                        "hosts": [h for h in sorted(slots, key=lambda k: -(slots[k].get("ts") or 0))]})
         if p == "/api/v1/register":
             if _reg_rate(ip):
                 return self.send_json(429, {"code": 429, "msg": "too many register attempts"},

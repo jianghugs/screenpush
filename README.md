@@ -186,9 +186,9 @@ cat /opt/fleet/data/bootstrap-admin.txt     # 初始管理员密码（0600）
 
 ### MCP（公网 `/mcp-rpc`）
 
-管理员登录后 `/mcp` 页可复制 DSH 接入配置（`https://<域名>/mcp-rpc`，`Authorization: Bearer <MCP_TOKEN>`）。ADB 序列号来自接手机的 Windows 上运行的桥接（`mcp/fleet_adb_mcp.py --sync` / `--watch 15`）上传的缓存。
+管理员登录后 `/mcp` 页可复制 DSH 接入配置（`https://<域名>/mcp-rpc`，`Authorization: Bearer <MCP_TOKEN>`）。设备名称在 Web「设备」页手填；ADB 缓存 / 桥接 / 自动匹配填名功能已移除（`mcp/fleet_adb_mcp.py --sync` / `--watch` 已删除，不再有 `/api/v1/mcp/adb-sync` 与 `settings.adb_cache*`）。
 
-只暴露 5 个工具：`list_adb_devices`、`list_fleet_devices`、`match_adb_serials`、`fill_adb_serials`、`set_device_note`。语义：`device_id` 是 APK Android ID（`apk_device_id`），设备页「ADB 序列号」字段 `name` 只写 `adb devices` 的 `adb_serial`（≤32 字符），`note` 是备注（≤120 字符）；只操作 approved 设备，超长/非法逐项返回原因、不截断；`match_adb_serials` 只读（already / fill / conflict / not_approved / not_in_adb），`fill_adb_serials` 默认只填空名或 name==device_id、`overwrite=true` 才覆盖 conflict、写后重读验证；缓存为空或 stale 默认拒绝写入。完整说明见 [`mcp/README.md`](mcp/README.md)。
+只暴露 2 个工具：`list_fleet_devices`、`set_device_note`。语义：`device_id` 是 APK Android ID（`apk_device_id`），设备页手填的设备名 `name`（≤32 字符），`note` 是备注（≤120 字符）；只操作 approved 设备，超长/非法逐项返回原因、不截断；`set_device_note` 支持 `expected_note` 旧值守卫。完整说明见 [`mcp/README.md`](mcp/README.md)。
 
 ---
 
