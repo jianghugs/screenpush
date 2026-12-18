@@ -8,6 +8,8 @@ import android.os.HandlerThread;
 import android.util.Log;
 import android.view.Surface;
 
+import com.dsh.screenpush.Status;
+
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 
@@ -57,7 +59,7 @@ public class H264Encoder {
             fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
             fmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
-            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, Math.max(1, Status.gop));
             fmt.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
             fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 0);
 

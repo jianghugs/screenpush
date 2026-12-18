@@ -18,6 +18,10 @@ public class Status {
     public static volatile int source = 0;
     /** 设备序列号（同 adb devices） */
     public static volatile String serial = "";
+    /** H.264 关键帧间隔（秒）：服务端 cfg.gop 下发，默认 2（与 server 默认一致） */
+    public static volatile int gop = 2;
+    /** 断流自动重连：服务端 cfg.reconnect 下发，默认开 */
+    public static volatile boolean reconnect = true;
 
     /** 录屏授权 token 缓存（进程内复用，避免每次都弹系统确认框） */
     public static volatile int projRc = 0;

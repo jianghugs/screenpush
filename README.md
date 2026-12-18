@@ -4,6 +4,8 @@
 
 支持**摄像头**（后置 / 前置，随屏幕方向自动转正）与**屏幕采集**两种视频源，内置 HTTP 控制接口，可远程开播停播、改参数、查状态；配上开机自启与前台服务，断电重启后也能自己接着推。
 
+v3.9 起多了另一层能力：把几十上百台这样的手机当**集群**管——设备每 10 分钟向自建看板上报 CPU / 内存 / 温度 / 流量 / 在线时长，看板按「全局默认 → 分组模板 → 单设备覆盖」三级把推流配置下发回来，APK 收到就地热应用。配套服务端在 [`server/`](server/)，见 [手机集群](#手机集群v39)。
+
 > 竖屏单栏 / 横屏两栏自适应；摄像头源默认**不出画面**，点一下才出图（省电、防误播）。
 
 ![主界面 · 横屏两栏 · 摄像头待机（默认不出画面）](docs/images/idle-landscape.jpg)
@@ -17,6 +19,8 @@
 - [截图](#截图)
 - [快速开始](#快速开始)
 - [内置 HTTP 接口](#内置-http-接口)
+- [手机集群（v3.9+）](#手机集群v39)
+- [自动同意 USB 调试授权（v4.1+）](#自动同意-usb-调试授权v41)
 - [权限与系统限制](#权限与系统限制)
 - [工作原理](#工作原理)
 - [已知限制](#已知限制)
@@ -26,7 +30,7 @@
 
 ## 下载安装
 
-直接装现成包：[**Releases · v3.3**](https://github.com/jianghugs/screenpush/releases/latest) → `screenpush-v3.3.apk`
+直接装现成包：[**Releases · v4.1**](https://github.com/jianghugs/screenpush/releases/latest) → `screenpush-v4.1.apk`
 
 - 要求 Android 10（API 29）及以上
 - release 签名，可直接安装
@@ -52,8 +56,11 @@
 - 画面方向：竖屏 / 横屏 / **跟随屏幕**（转屏后自动重建设备会话，不中断推流）
 - 预览开关：摄像头源默认不出画面，点「打开画面」才点亮预览；推流中也能随时开关预览而不影响推流
 - 开机自启：`BOOT_COMPLETED` → 前台服务（`foregroundServiceType="mediaProjection|camera"`）→ 自动起流
-- 首启引导：相机 / 通知 / 悬浮窗 / 自启动 / 电池白名单 五项一次性检查
+- 首启引导：相机 / 通知 / 悬浮窗 / 自启动 / 电池白名单 / 自动同意调试授权 六项一次性检查
 - 内置 HTTP API + 网页版接口文档（`/doc`）与 OpenAPI 描述（`/openapi.json`）
+- **自动同意 USB 调试授权**（v4.1）：无障碍服务监听弹窗，出现「允许 USB 调试吗 / RSA 密钥指纹」时自动点允许，电脑端 `adb` 掉线重连不必人工确认
+- **摄像头断流自动重连**（v4.4）：摄像头源与屏幕源同一套 2 / 5 / 10 / 20 秒退避（最多 5 次），并尊重服务端 `reconnect` 开关；集群上报会带上 APK 版本、`reconnect`、`adaptive`，设备页直接显示「APK 4.4 · 重连开」
+- **集群上报**（v3.9）：注册 / 心跳 / 接收下发配置并热应用，见 [手机集群](#手机集群v39)
 
 ---
 
@@ -132,7 +139,7 @@ curl http://<手机IP>:8866/api/v1/targets
 
 | 接口 | 说明 |
 |---|---|
-| `GET /api/v1/status` | 状态：`state / running / url / size / bitrateKbps / uptimeSec / retry / lastError / audio / source` |
+| `GET /api/v1/status` | 状态：`state / running / url / size / bitrateKbps / uptimeSec / retry / lastError / audio / source / version / reconnect / adaptive` |
 | `POST /api/v1/start` | 开始推流（可带临时参数） |
 | `POST /api/v1/stop` | 停止推流 |
 | `GET`·`PUT /api/v1/config` | 读取 / 修改当前目标 |
@@ -141,6 +148,63 @@ curl http://<手机IP>:8866/api/v1/targets
 | `GET /doc`、`GET /openapi.json` | 网页文档、OpenAPI 3.0 |
 
 摄像头上限：**摄像头源只能前台起流**（预览与编码共用同一路相机），远程 `start` 对摄像头源返回 `409 / need_foreground`；屏幕源需要录屏授权——Android 13 及以下在手机上授权过一次后，进程存活期间可远程反复 `start/stop`；Android 14+ 每次起流都要重新授权，远程 `start` 返回 `409 / need_projection_consent`。
+
+集群相关的一个接口（v3.9 起）：
+
+```bash
+# 读写集群配置（地址 / 注册密钥 / 区域 / 上报间隔），resetToken=true 会重新注册
+curl http://<手机IP>:8866/api/v1/fleet
+curl -X PUT http://<手机IP>:8866/api/v1/fleet -H 'Content-Type: application/json' \
+  -d '{"url":"https://models.jianghugs.shop","key":"sk-reg-xxx","region":"lab","reportSec":600}'
+```
+
+`GET /api/v1/status` 同时多出 `serial`、`serialProbe`、`model`、`consentCached`、`consentReusable`、`serviceAlive` 等字段，`version` / `versionCode` 现在读的是 `BuildConfig`，不再写死。
+
+---
+
+## 手机集群（v3.9+）
+
+几十台手机各自推流时，逐台改参数不现实。`server/` 提供一套**纯标准库**（`http.server` + `sqlite3` + `hashlib.scrypt`，单文件 `app.py`，无第三方依赖）的看板服务端：
+
+- Web 登录看板：负载总览、设备、下发、分组、模板、用户、操作日志
+- 设备三步走：**注册**（`X-Register-Key`）→ **Web 批准**（可填 ADB 序列号 / 分组）→ **心跳上报**（默认 10 分钟一次，带 `cpu / mem / disk / temp / battery / rx / tx / uptime_s / state / bitrate_kbps`）
+- 配置三级优先级：`settings.device_base`（全局默认）→ `groups.template_id`（分组模板）→ `device_cfg`（单设备覆盖）；上报响应里直接带回当前生效配置，APK 有变化就写回本地偏好并热重启推流
+- 账号角色：`admin` / `operator` / `viewer`；密码 `scrypt` 加盐、会话 Cookie `__Host-fleet`、每会话 CSRF、连续 5 次失败锁 15 分钟、所有写操作进不可变 `audit` 表
+- APK 下载：`GET /push.apk?k=<下载码>`，下载码在设备页显示
+
+部署（Docker，镜像 `python:3.12-slim`，非 root uid 10001，端口 8093）：
+
+```bash
+mkdir -p /opt/fleet && cp -a server/. /opt/fleet/ && cd /opt/fleet
+docker compose up -d --build
+cat /opt/fleet/data/bootstrap-admin.txt     # 初始管理员密码（0600）
+```
+
+首次启动创建 `admin`（`ADMIN_USER` 可改），密码取 `ADMIN_PASSWORD`，不设则随机生成；账号带 `must_change=1`，首次登录强制改密。数据全在 `DATA_DIR/fleet.db`，备份该目录即可。**完整说明见 [`server/README.md`](server/README.md)。**
+
+> `device_id` 由 `ANDROID_ID` 派生（非 root 应用在 Android 10+ 拿不到 `ro.serialno`），所以看板上的「ADB 序列号」是手填显示名，不影响主键与令牌。
+
+### MCP（公网 `/mcp-rpc`）
+
+管理员登录后 `/mcp` 页可复制 DSH 接入配置（`https://<域名>/mcp-rpc`，`Authorization: Bearer <MCP_TOKEN>`）。ADB 序列号来自接手机的 Windows 上运行的桥接（`mcp/fleet_adb_mcp.py --sync` / `--watch 15`）上传的缓存。
+
+只暴露 5 个工具：`list_adb_devices`、`list_fleet_devices`、`match_adb_serials`、`fill_adb_serials`、`set_device_note`。语义：`device_id` 是 APK Android ID（`apk_device_id`），设备页「ADB 序列号」字段 `name` 只写 `adb devices` 的 `adb_serial`（≤32 字符），`note` 是备注（≤120 字符）；只操作 approved 设备，超长/非法逐项返回原因、不截断；`match_adb_serials` 只读（already / fill / conflict / not_approved / not_in_adb），`fill_adb_serials` 默认只填空名或 name==device_id、`overwrite=true` 才覆盖 conflict、写后重读验证；缓存为空或 stale 默认拒绝写入。完整说明见 [`mcp/README.md`](mcp/README.md)。
+
+---
+
+## 自动同意 USB 调试授权（v4.1+）
+
+`AutoAllowService`（无障碍服务）监听窗口变化，在 USB 调试授权弹窗出现时自动点「允许」，让电脑端 `adb` 掉线重连后不必人工确认。
+
+开启方式：首启引导第 6 项「自动同意调试授权」→ 跳到系统无障碍设置，打开「屏幕推流器 · 自动同意调试」。主界面会显示「已开 · 已代点 N 次」或「未开」。
+
+防误点是按**正向特征**判断的，不只看有没有按钮：
+
+- 必须同时出现 `usb` 与 `调试`（或 `debug`）
+- 必须带正向特征之一：`指纹`、`rsa`、`允许 usb 调试`、`always allow`
+- 树里出现 `撤销 / 撤消 / 取消 / 拒绝 / 停用 / revoke / deny / cancel / disable` 任一即整棵树放弃——这样「撤消 USB 调试授权」的确认框不会被点到确定
+
+> ⚠️ 已知问题：`DENY_TEXT` 里含「取消」，而标准 USB 授权弹窗本身带一个「取消」按钮，导致该弹窗会被整树放弃。目前只在无障碍树未暴露「取消」的情况下才会命中。修复方向是收窄拒绝词表。
 
 ---
 
@@ -155,6 +219,7 @@ curl http://<手机IP>:8866/api/v1/targets
 | `RECEIVE_BOOT_COMPLETED` | 开机自启 |
 | `SYSTEM_ALERT_WINDOW` | 后台起流时拉起界面的兜底 |
 | `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | 申请电池白名单 |
+| `BIND_ACCESSIBILITY_SERVICE`（无障碍） | 自动同意 USB 调试授权（v4.1，需手动在系统设置里开启） |
 
 国产 ROM（MIUI / hyperOS 等）额外注意：
 
@@ -202,7 +267,8 @@ curl http://<手机IP>:8866/api/v1/targets
 app/src/main/java/com/dsh/screenpush/
 ├── capture/
 │   ├── CamPipeline.java      # 摄像头采集 + 旋转 + 编码
-│   ├── P3Pipeline.java       # 屏幕采集 + 编码
+│   ├── P3Pipeline.java       # 屏幕采集 + 编码（v3.4 起走 GL 桥接）
+│   ├── GlBridge.java         # GL 纹理中转，屏幕源缩放 / 旋转交给 GPU
 │   ├── H264Encoder.java      # MediaCodec 封装（Surface 模式）
 │   ├── AacEncoder.java       # AAC 编码
 │   └── RtmpPublisher.java    # RTMP 推流（封装 RootEncoder RtmpClient）
@@ -210,10 +276,19 @@ app/src/main/java/com/dsh/screenpush/
 ├── StreamService.java        # 前台服务，保活与后台起流
 ├── BootReceiver.java         # 开机自启
 ├── ApiServer.java            # 内置 HTTP 接口
+├── AutoAllowService.java     # 无障碍服务：自动同意 USB 调试授权（v4.1）
+├── FleetReporter.java        # 集群注册 / 心跳上报 / 下发配置热应用（v3.9）
+├── Capabilities.java         # 编码器能力探测（分辨率 / 帧率上限）
+├── AdaptiveController.java   # 按负载 / 温度自动调整参数
+├── Dev.java                  # 设备标识探测链 + probe() 诊断
+├── Consent.java              # 录屏授权缓存与复用策略（按 Android 版本）
+├── Prefs.java / Status.java / Ui.java / DocRender.java   # 偏好、运行态、控件工厂、文档渲染
 ├── MainActivity.java         # 主界面
 ├── TargetsActivity.java      # 目标列表
 ├── EditActivity.java         # 目标编辑
 └── ApiDocActivity.java       # 接口文档
+
+server/                       # 集群看板服务端（纯标准库，见 server/README.md）
 ```
 
 ---
@@ -224,6 +299,8 @@ app/src/main/java/com/dsh/screenpush/
 - Android 14+ 屏幕源每次起流都要人工确认一次录屏授权（系统不允许复用），无法绕过；Android 13 及以下授权一次即可复用；摄像头源没有这个限制
 - CPU 侧旋转在高分辨率高帧率下会吃性能，长时间 1080p30 建议给手机散热
 - 只实现了 RTMP 推流（H.264 + AAC），没有 RTSP / SRT / 本地录制
+- **自动同意 USB 调试授权依赖无障碍服务**，只在屏幕唤醒、系统弹窗实际渲染时才能命中；锁屏或弹窗被系统收起时点不到
+- 集群上报依赖手机能访问到看板地址；注册后需在 Web 端**人工批准**一次，未批准期间上报返回 `403 pending_approval`
 
 ---
 

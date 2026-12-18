@@ -319,16 +319,9 @@ public class EditActivity extends Activity {
         if (segSource != null) t.source = segSource.getIndex();
         if (segAuto != null) t.autoStart = segAuto.getIndex() == 1;
         if (segAdapt != null) t.adaptive = segAdapt.getIndex() == 1;
-        // 全局只保留一个「开机自启」，避免开机时抢同一条流
-        if (t.autoStart) {
-            for (Prefs.Target x : Prefs.targets(this)) {
-                if (!x.id.equals(t.id) && x.autoStart) {
-                    x.autoStart = false;
-                    Prefs.upsert(this, x);
-                }
-            }
-        }
+        // 全局只保留一个「开机自启」：Prefs.upsert / setAutoStart 会唯一化，避免开机时抢同一条流
         Prefs.upsert(this, t);
+        if (t.autoStart) Prefs.setAutoStart(this, t.id, true);
         if (isNew || Prefs.currentId(this).isEmpty()) Prefs.setCurrentId(this, t.id);
         finish();
     }

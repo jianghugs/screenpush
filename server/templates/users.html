@@ -1,90 +1,135 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>用户与角色 · 手机集群</title><style>:root{--bg:#080a0c;--panel:#0e1216;--panel2:#0b0f13;--line:#1c232b;--line2:#151b21;--fg:#e6edf3;--dim:#7d8896;--dim2:#5a6472;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--acc:#4da3ff;--mono:ui-monospace,"SF Mono","Cascadia Mono",Consolas,monospace}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.55 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
-a{color:var(--acc);text-decoration:none}
-header{display:flex;align-items:center;gap:14px;padding:13px 22px;border-bottom:1px solid var(--line);position:sticky;top:0;background:rgba(8,10,12,.96);backdrop-filter:blur(8px);z-index:9;flex-wrap:wrap}
-h1{font-size:15px;margin:0;font-weight:600;letter-spacing:.3px;white-space:nowrap}
-.chips{display:flex;gap:7px;margin-left:auto;flex-wrap:wrap}
-.chip{font:11px/1 var(--mono);color:var(--dim);border:1px solid var(--line);padding:6px 9px;border-radius:6px;background:var(--panel2);white-space:nowrap}
-.chip b{color:var(--fg);font-weight:600;margin-left:4px}
-.chip.warn{color:var(--warn);border-color:#3a2f14;background:#14110a}
-.chip.bad{color:var(--bad);border-color:#3d1d1c;background:#140d0d}
-.chip.ok{color:var(--ok);border-color:#173a22;background:#0a140d}
-.umenu{display:flex;align-items:center;gap:10px;font:11.5px var(--mono);color:var(--dim);border-left:1px solid var(--line);padding-left:12px;margin-left:10px}
-.umenu b{color:var(--fg);font-weight:600}
-.umenu a{color:var(--dim)}
-.umenu a:hover{color:var(--fg)}
-.umenu a.out{color:#ff8b84}
-.tabs{display:flex;gap:3px;padding:0 22px;border-bottom:1px solid var(--line);background:var(--bg);position:sticky;top:55px;z-index:8}
-.tab{font-size:12.5px;color:var(--dim);padding:9px 13px;border-bottom:2px solid transparent;text-decoration:none}
-.tab:hover{color:var(--fg)}
-.tab.on{color:var(--fg);border-bottom-color:var(--acc)}
-main{padding:16px 22px 40px;max-width:1720px;margin:0 auto}
-.kpis{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}
-.kpi{flex:1 1 150px;background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:11px 13px}
-.kpi .k{font-size:11.5px;color:var(--dim2);letter-spacing:.3px}
-.kpi .v{font:600 21px/1.25 var(--mono);margin-top:5px}
-.kpi .v small{font-size:11.5px;color:var(--dim2);font-weight:400;margin-left:3px}
-.split{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:12px;align-items:start}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:9px;overflow:hidden}
-.card>h2{font-size:12.5px;margin:0;padding:10px 13px;color:var(--dim);font-weight:500;border-bottom:1px solid var(--line2);display:flex;gap:8px;align-items:center}
-.card>h2 .r{margin-left:auto;font:11px var(--mono);color:var(--dim2)}
-table{width:100%;border-collapse:collapse}
-th{font:11px var(--mono);color:var(--dim2);text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);font-weight:500;white-space:nowrap;background:var(--panel2)}
-td{padding:8px 10px;border-bottom:1px solid var(--line2);vertical-align:middle}
-tr:hover td{background:#0c1116}
-td.num,th.num{font-family:var(--mono);font-size:11.5px;text-align:right;white-space:nowrap}
-td.dim{color:var(--dim)}
-td.nm{font-weight:500}
-.bar{height:4px;border-radius:3px;background:#1a2129;overflow:hidden;min-width:52px}
-.bar i{display:block;height:100%;background:var(--acc)}
-.bar.ok i{background:var(--ok)}.bar.warn i{background:var(--warn)}.bar.bad i{background:var(--bad)}
-.pill{font:11px var(--mono);padding:3px 7px;border-radius:5px;border:1px solid var(--line);color:var(--dim);white-space:nowrap}
-.pill.ok{color:var(--ok);border-color:#173a22;background:#0a140d}
-.pill.warn{color:var(--warn);border-color:#3a2f14;background:#14110a}
-.pill.bad{color:var(--bad);border-color:#3d1d1c;background:#140d0d}
-.pill.off{color:var(--dim2)}
-.field{margin-bottom:11px}
-.field label{display:block;font-size:11.5px;color:var(--dim);margin-bottom:5px}
-input[type=text],input[type=password],select{width:100%;background:#0a0e12;border:1px solid var(--line);color:var(--fg);border-radius:7px;padding:8px 10px;font:12.5px var(--mono);outline:none}
-input:focus,select:focus{border-color:#28425f;box-shadow:0 0 0 3px #0d1c2b}
-button{background:#16202b;color:var(--fg);border:1px solid #26323f;border-radius:7px;padding:8px 14px;font-size:12.5px;cursor:pointer}
-button:hover{background:#1b2733;border-color:#334457}
-button.primary{background:#12324f;border-color:#1e4d74;color:#cfe6ff}
-button.primary:hover{background:#164062}
-button.mini{padding:5px 9px;font-size:11.5px}
-button.bad{background:#2a1414;border-color:#4a2020;color:#ff9d94}
-.err{display:flex;gap:8px;align-items:center;background:#1a0f0f;border:1px solid #4a2020;color:#ff9d94;padding:9px 11px;border-radius:7px;font-size:12px;margin-bottom:12px}
-.hint{font-size:11.5px;color:var(--dim2);line-height:1.7}
-.pad{padding:13px}
-.flt{display:flex;gap:8px;padding:10px 13px;border-bottom:1px solid var(--line2);align-items:center;flex-wrap:wrap}
-.flt input,.flt select{width:auto;min-width:130px}
-.mono{font-family:var(--mono)}
-.wrap{max-width:430px;margin:0 auto;padding:0 20px}
-.loginwrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
-.login{width:100%;max-width:392px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:26px 24px}
-.login h1{font-size:17px;margin:0 0 4px}
-.login .sub{font-size:12px;color:var(--dim2);margin-bottom:20px}
-.login .foot{margin-top:16px;font-size:11px;color:var(--dim2);text-align:center;line-height:1.8}
-.brand{display:flex;align-items:center;gap:9px;margin-bottom:18px}
-.brand .dot{width:9px;height:9px;border-radius:50%;background:var(--acc);box-shadow:0 0 10px #4da3ff88}
-.chk{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--dim);margin:12px 0 16px}
-.chk input{accent-color:#4da3ff}</style></head><body>
-<header><h1>手机集群 · 负载监控</h1><div class="chips"><span class="chip">admin 管理员</span><span class="chip">operator 运维</span><span class="chip">viewer 只读</span></div>
+<title>用户与角色 · 手机集群</title><link rel="stylesheet" href="/static/app.css">
+<style>
+/* 用户与角色页专属样式（app.css 不动）：角色胶囊 / 角色胶囊下拉 / 行 hover / 新建账号卡 / 权限矩阵 */
+main.users{max-width:2240px}
+a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.phead{display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap;margin:2px 2px 12px}
+.phead h2{margin:0;font-size:17px;font-weight:600;letter-spacing:.4px}
+.phead p{margin:4px 0 0;font-size:12px;color:var(--dim);line-height:1.7;max-width:1000px}
+.pr{margin-left:auto;font:11px var(--mono);color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:5px 10px;background:var(--panel2);white-space:nowrap}
+.note{display:flex;align-items:flex-start;gap:8px;background:color-mix(in srgb,var(--ok) 11%,var(--bg));border:1px solid color-mix(in srgb,var(--ok) 38%,var(--bg));color:var(--ok);padding:9px 12px;border-radius:8px;font-size:12.5px;margin-bottom:12px;line-height:1.6;overflow-wrap:anywhere}
+.note::before{content:"✓";flex:0 0 auto;font-weight:700;color:var(--ok)}
+.note.err{background:color-mix(in srgb,var(--bad) 10%,var(--bg));border-color:color-mix(in srgb,var(--bad) 38%,var(--bg));color:color-mix(in srgb,var(--bad) 72%,var(--fg))}
+.note.err::before{content:"⚠";color:var(--bad)}
+.usplit{display:grid;grid-template-columns:minmax(0,1fr) 352px;gap:12px;align-items:start}
+@media (max-width:1180px){.usplit{grid-template-columns:minmax(0,1fr)}}
+.ucol{display:flex;flex-direction:column;gap:12px;min-width:0}
+.tw{overflow-x:auto}
+/* ---- 账号表 ---- */
+.utbl{width:100%;min-width:860px;border-collapse:collapse;table-layout:fixed}
+.utbl col.u-id{width:52px}.utbl col.u-role{width:19%}.utbl col.u-st{width:10%}.utbl col.u-ct{width:11%}.utbl col.u-ll{width:15%}.utbl col.u-op{width:17%}
+@media (max-width:1500px){.utbl col.u-id{width:46px}.utbl col.u-role{width:172px}.utbl col.u-st{width:88px}.utbl col.u-ct{width:104px}.utbl col.u-ll{width:162px}.utbl col.u-op{width:160px}}
+.utbl th{white-space:nowrap}
+.utbl td{padding:8px 10px;vertical-align:middle}
+.utbl tbody tr:nth-child(even) td{background:color-mix(in srgb,var(--acc) 11%,var(--bg))}
+.utbl tbody tr.self td{background:color-mix(in srgb,var(--acc) 15%,var(--bg))}
+.utbl tbody tr:hover td{background:color-mix(in srgb,var(--acc) 19%,var(--bg))}
+.utbl tbody tr.self:hover td{background:color-mix(in srgb,var(--acc) 20%,var(--bg))}
+.utbl td.idc{width:1%;color:var(--dim);font:11px var(--mono);white-space:nowrap}
+.utbl td.ops{width:1%;white-space:nowrap}
+.opsin{display:flex;gap:6px;align-items:center}
+.opsin form{margin:0}
+.utbl form.rform{display:flex;gap:6px;align-items:center;margin:0}
+.uname{font-weight:600;letter-spacing:.2px}
+.utbl td.nm{overflow:hidden}
+.utbl td.nm .uname{display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
+.utbl tr.inactive .uname{color:var(--dim);font-weight:500}
+.utag{display:inline-block;margin-left:6px;font:10px/1.6 var(--mono);padding:0 5px;border-radius:4px;border:1px solid var(--line);color:var(--dim);vertical-align:1px;white-space:nowrap}
+.utag-me{color:color-mix(in srgb,var(--acc) 56%,var(--fg));border-color:color-mix(in srgb,var(--acc) 42%,var(--bg));background:color-mix(in srgb,var(--acc) 16%,var(--bg))}
+.utag-warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 25%,var(--bg));background:color-mix(in srgb,var(--warn) 9%,var(--bg))}
+.dot{display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:5px;vertical-align:1px}
+.dot.ok{background:var(--ok)}.dot.off{background:var(--dim)}
+.utbl .pill{display:inline-flex;align-items:center}
+/* 角色胶囊 + 角色胶囊下拉（下拉颜色随当前角色） */
+.rolepill{display:inline-block;font:600 11px/1.6 var(--mono);padding:1px 9px;border-radius:999px;border:1px solid var(--line);white-space:nowrap}
+.r-admin{color:color-mix(in srgb,var(--acc) 42%,var(--fg));background:color-mix(in srgb,var(--acc) 21%,var(--bg));border-color:color-mix(in srgb,var(--acc) 42%,var(--bg))}
+.r-operator{color:var(--ok);background:color-mix(in srgb,var(--ok) 15%,var(--bg));border-color:color-mix(in srgb,var(--ok) 38%,var(--bg))}
+.r-viewer{color:color-mix(in srgb,var(--acc) 65%,var(--fg));background:color-mix(in srgb,var(--acc) 14%,var(--bg));border-color:color-mix(in srgb,var(--acc) 34%,var(--bg))}
+.utbl select.rolesel{width:auto;min-width:102px;padding:3px 4px 3px 10px;border-radius:999px;font:600 11.5px var(--mono);background:color-mix(in srgb,var(--acc) 11%,var(--bg))}
+.utbl select.rolesel.r-admin{color:color-mix(in srgb,var(--acc) 42%,var(--fg));border-color:color-mix(in srgb,var(--acc) 42%,var(--bg))}
+.utbl select.rolesel.r-operator{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 38%,var(--bg))}
+.utbl select.rolesel.r-viewer{color:color-mix(in srgb,var(--acc) 65%,var(--fg));border-color:color-mix(in srgb,var(--acc) 34%,var(--bg))}
+.utbl button.mini{padding:4px 9px;font-size:11.5px}
+.utbl button.ghost{opacity:.45}
+.utbl button.bad:hover{background:color-mix(in srgb,var(--bad) 17%,var(--bg));border-color:color-mix(in srgb,var(--bad) 35%,var(--bg))}
+.utbl td.uempty{padding:22px 12px;color:var(--dim);text-align:center}
+.tf{padding:8px 13px;border-top:1px solid var(--line2);font-size:11px;color:var(--dim);line-height:1.7;background:var(--panel2)}
+/* ---- 登录会话 ---- */
+.utbl.stbl{min-width:980px;table-layout:auto}
+.utbl.stbl td.sua{max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:10.5px var(--mono);color:var(--dim)}
+.utbl.stbl td.mono{font:10.5px var(--mono)}
+/* ---- 新建账号 ---- */
+.cform{padding:13px 14px 2px}
+.cform .field{margin-bottom:12px}
+.cform label{display:block;font-size:11.5px;color:var(--dim);margin-bottom:5px}
+.cform input[type=text],.cform input[type=password],.cform select{padding:7px 9px}
+.fh{margin-top:5px;font:10.5px var(--mono);color:var(--dim);line-height:1.6}
+.cbtn{width:100%;padding:9px 14px;font-weight:600;letter-spacing:.5px}
+.chint{padding:11px 14px 13px;margin-top:12px;border-top:1px solid var(--line2);font-size:11.5px;color:var(--dim);line-height:1.75}
+/* ---- 角色权限矩阵 ---- */
+.ptbl{width:100%;border-collapse:collapse}
+.ptbl th{font:10.5px var(--mono);color:var(--dim);font-weight:500;text-align:left;padding:7px 8px;background:var(--panel2);border-bottom:1px solid var(--line);white-space:nowrap}
+.ptbl th.pc{text-align:center;width:56px}
+.ptbl th.h-admin{color:color-mix(in srgb,var(--acc) 42%,var(--fg))}.ptbl th.h-operator{color:var(--ok)}.ptbl th.h-viewer{color:color-mix(in srgb,var(--acc) 65%,var(--fg))}
+.ptbl td{padding:7px 8px;border-bottom:1px solid var(--line2);font-size:12px;vertical-align:middle}
+.ptbl tbody tr:last-child td{border-bottom:0}
+.ptbl tbody tr:hover td{background:color-mix(in srgb,var(--acc) 13%,var(--bg))}
+.ptbl td.pc{text-align:center;width:56px;font:600 12px var(--mono)}
+.ptbl td.pc.yes{color:var(--ok)}
+.ptbl td.pc.no{color:var(--dim)}
+.ptbl .pl b{display:block;font-weight:600;color:var(--fg);font-size:12px}
+.ptbl .pk{display:block;font:10px var(--mono);color:var(--dim);margin-top:1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pfoot{padding:9px 13px 12px;border-top:1px solid var(--line2);font-size:11px;color:var(--dim);line-height:1.75}
+.sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+</style></head><body>
+<header><h1>用户与角色</h1>
+<div class="chips"><span class="chip">账号<b>{{U_TOTAL}}</b></span><span class="chip ok">启用<b>{{U_ON}}</b></span><span class="chip">停用<b>{{U_OFF}}</b></span><span class="chip">管理员<b>{{U_ADMIN}}</b></span></div>
 {{USERMENU}}</header>
 <div class="tabs">{{NAV}}</div>
-<main>{{BANNER}}<div class="split">
-<div class="card"><h2>账号列表</h2><table>
-<thead><tr><th class="num">ID</th><th>账号</th><th>角色</th><th>状态</th><th class="num">创建</th><th class="num">最近登录</th><th>操作</th></tr></thead>
-<tbody>{{ROWS}}</tbody></table></div>
-<div class="card"><h2>新建账号</h2><div class="pad">
-<form method="post" action="/users/create">
+<main class="users">
+<div class="phead">
+<div><h2>用户与角色</h2>
+<p>管理登录账号、角色与启用状态：角色决定该账号能进哪些页面、能做哪些操作（权限对照见右下「角色与权限」）。所有改动写入操作日志。</p></div>
+<span class="pr">共 {{U_TOTAL}} 个账号 · 启用 {{U_ON}} · 停用 {{U_OFF}} · 管理员 {{U_ADMIN}}</span>
+</div>
+{{BANNER}}
+<div class="usplit">
+<div class="ucol">
+<div class="card">
+<h2>账号列表<span class="r">按 ID 升序 · 选角色 → 点保存；保存后即时生效</span></h2>
+<div class="tw" role="region" tabindex="0" aria-label="账号列表表格，可横向滚动"><table class="utbl">
+<caption class="sr">账号列表</caption>
+<colgroup><col class="u-id"><col><col class="u-role"><col class="u-st"><col class="u-ct"><col class="u-ll"><col class="u-op"></colgroup>
+<thead><tr><th class="num" scope="col">ID</th><th scope="col">账号</th><th scope="col">角色</th><th scope="col">状态</th><th class="num" scope="col">创建</th><th class="num" scope="col">最近登录</th><th scope="col">操作</th></tr></thead>
+<tbody>{{ROWS}}</tbody>
+</table></div>
+<div class="tf">改角色：选角色 → 点保存；保存后即时生效；重置密码会生成新的随机密码并立即踢掉该账号的全部会话；停用的账号无法登录。所有操作写入操作日志。</div>
+</div>
+{{SESSIONS_CARD}}
+</div>
+<div class="ucol">
+<div class="card">
+<h2>新建账号<span class="r">创建后强制首次改密</span></h2>
+<form class="cform" method="post" action="/users/create">
 <input type="hidden" name="csrf" value="{{CSRF}}">
-<div class="field"><label>账号（2–32 位字母数字 _ . -）</label><input type="text" name="username"></div>
-<div class="field"><label>角色</label><select name="role">{{ROLEOPTS}}</select></div>
-<div class="field"><label>初始密码（留空自动生成）</label><input type="text" name="password" placeholder="留空则随机 12 位"></div>
-<button class="primary" style="width:100%">创建</button></form>
-<div class="hint" style="margin-top:12px">新账号首次登录会被要求修改密码；重置密码会立即踢掉该账号所有会话。所有操作写入操作日志。</div>
-</div></div></div></main></body></html>
+<div class="field"><label for="nu">账号</label><input id="nu" type="text" name="username" placeholder="例如 zhangsan" maxlength="32" autocomplete="off" spellcheck="false" required><div class="fh">2–32 位：字母 / 数字 / 下划线 / 点 / 连字符</div></div>
+<div class="field"><label for="nr">角色</label><select id="nr" name="role">{{ROLEOPTS}}</select><div class="fh">权限范围见下方「角色与权限」</div></div>
+<div class="field"><label for="np">初始密码</label><input id="np" type="password" name="password" placeholder="留空自动生成 12 位随机密码" maxlength="128" autocomplete="off" spellcheck="false"><div class="fh">留空自动生成；生成结果只在页面顶部提示中显示一次</div></div>
+<button class="primary cbtn" type="submit">创建账号</button>
+</form>
+<div class="chint">新账号首次登录会被要求修改密码；重置密码会立即踢掉该账号所有会话。所有操作写入操作日志。</div>
+</div>
+<div class="card">
+<h2>角色与权限<span class="r">✓ 可用 · — 不可用</span></h2>
+<div class="tw" role="region" tabindex="0" aria-label="角色与权限矩阵，可横向滚动"><table class="ptbl">
+<caption class="sr">角色与权限矩阵</caption>
+<thead><tr><th scope="col">权限</th><th class="pc h-admin" scope="col">管理员</th><th class="pc h-operator" scope="col">运维</th><th class="pc h-viewer" scope="col">只读</th></tr></thead>
+<tbody>{{PERM_ROWS}}</tbody>
+</table></div>
+<div class="pfoot">权限键与 app.py 的 PERM 一致：管理员拥有全部权限；运维可下发配置、审批设备并查看日志，但不能管理用户与注册密钥；只读只能浏览页面。</div>
+</div>
+</div>
+</div>
+</main></body></html>

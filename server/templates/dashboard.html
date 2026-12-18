@@ -1,32 +1,370 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>负载总览 · 手机集群</title><link rel="stylesheet" href="/static/app.css"></head><body>
+<title>负载总览 · 手机集群</title><link rel="stylesheet" href="/static/app.css">{{AUTO_META}}
+<style>
+main.dash{max-width:2240px;display:flex;flex-direction:column;gap:12px}
+.dash *{font-variant-numeric:tabular-nums}
+.sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+.eb{font:600 9.5px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--dim2);white-space:nowrap}
+.sep{color:var(--dim2);padding:0 3px}
+/* ---------- 页头区 ---------- */
+.pghead{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;padding:2px 2px 11px;border-bottom:1px solid var(--line2)}
+.pghead>.pg-l{min-width:0}
+.pghead .eb{display:block;margin-bottom:7px}
+.pg-title{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.pg-h{font-size:19px;font-weight:600;letter-spacing:.3px;line-height:1.2}
+.pg-scope{font:11px var(--mono);color:var(--dim);padding:3px 8px;border:1px solid var(--line);border-radius:5px;background:var(--panel2);white-space:nowrap}
+.pg-state{display:inline-flex;align-items:center;gap:6px;font:600 11px var(--mono);padding:4px 9px;border-radius:20px;border:1px solid var(--line);color:var(--dim);white-space:nowrap}
+.pg-state i{width:6px;height:6px;border-radius:50%;background:currentColor}
+.pg-state.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 32%,var(--bg));background:color-mix(in srgb,var(--ok) 10%,var(--bg))}
+.pg-state.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 25%,var(--bg));background:color-mix(in srgb,var(--warn) 9%,var(--bg))}
+.pg-state.bad{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 18%,var(--bg));background:color-mix(in srgb,var(--bad) 8%,var(--bg))}
+.pg-state.none{color:var(--dim2)}
+.pg-sub{font-size:11.5px;color:var(--dim2);margin-top:7px}
+.pg-sub b{color:var(--fg);font-weight:600;font-family:var(--mono)}
+.pg-tip{border-bottom:1px dashed var(--dim2);cursor:help;color:var(--dim)}
+.pg-legend{display:flex;gap:14px;font:10.5px var(--mono);color:var(--dim2);padding-bottom:3px;white-space:nowrap}
+.lg{display:inline-block;width:10px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
+.lg.ok{background:var(--ok)} .lg.warn{background:var(--warn)} .lg.bad{background:var(--bad)}
+/* ---------- 卡片标题行 ---------- */
+.dash .card>h2{padding:10px 15px;gap:7px;flex-wrap:wrap}
+.dash .card>h2 .eb{color:var(--acc);opacity:.72;letter-spacing:.12em}
+.dash .card>h2 .t{color:var(--fg);font-weight:600;font-size:12.5px;letter-spacing:.2px}
+.dash .card>h2 .r b{color:var(--fg);font-weight:600}
+/* ---------- 状态总览：环形仪表 ---------- */
+.ov-body{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(300px,1fr);gap:18px;padding:16px 15px 12px;align-items:center;
+  background-image:linear-gradient(color-mix(in srgb,var(--acc) 4%,transparent) 1px,transparent 1px),linear-gradient(90deg,color-mix(in srgb,var(--acc) 4%,transparent) 1px,transparent 1px);
+  background-size:24px 24px;background-position:-1px -1px}
+.ov-rings{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.gauge{text-align:center;min-width:0}
+.g-wrap{position:relative;width:100%;max-width:136px;aspect-ratio:1/1;margin:0 auto}
+.g-svg{width:100%;height:100%;display:block}
+.g-tick{fill:none;stroke:var(--line);stroke-width:2.2;opacity:.6}
+.g-bg{fill:none;stroke:var(--line2);stroke-width:8}
+.g-fg{fill:none;stroke-width:8;stroke-linecap:round}
+.g-fg.ok{stroke:var(--ok)}
+.g-fg.warn{stroke:var(--warn)}
+.g-fg.bad{stroke:var(--bad)}
+.g-fg.acc{stroke:var(--acc)}
+.g-fg.none{stroke:var(--dim2)}
+.g-val{position:absolute;inset:0;display:flex;align-items:center;justify-content:center}
+.g-num{display:flex;align-items:baseline;gap:1px;line-height:1}
+.g-num b{font:600 30px/1 var(--mono);letter-spacing:-.6px}
+.g-num small{font:600 11px/1 var(--mono);color:var(--dim)}
+.g-name{font-size:12px;color:var(--fg);margin-top:8px;letter-spacing:.2px}
+.g-sub{font:10.5px var(--mono);color:var(--dim2);margin-top:2px;min-height:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* 告警小卡 */
+.ov-alerts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.ac{position:relative;display:flex;flex-direction:column;gap:2px;min-width:0;padding:11px 13px 12px;border:1px solid var(--line);border-left:3px solid var(--line);border-radius:10px;background:var(--panel2);text-decoration:none;color:var(--fg);transition:box-shadow .12s,transform .12s}
+.ac:hover{box-shadow:inset 0 0 0 1px var(--acc);transform:translateY(-1px)}
+.ac-top{display:flex;align-items:center;gap:6px;min-width:0}
+.ac-dot{width:6px;height:6px;border-radius:50%;background:var(--dim2);flex:0 0 auto}
+.ac-k{font-size:11.5px;color:var(--dim);white-space:nowrap}
+.ac-go{margin-left:auto;font:10px var(--mono);color:var(--acc);opacity:0;transition:opacity .12s;white-space:nowrap}
+.ac:hover .ac-go{opacity:1}
+.ac-v{font:600 27px/1.15 var(--mono);letter-spacing:-.5px}
+.ac-s{font:10.5px var(--mono);color:var(--dim2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ac.warn{border-left-color:var(--warn)} .ac.warn .ac-v{color:var(--warn)} .ac.warn .ac-dot{background:var(--warn)}
+.ac.bad{border-left-color:var(--bad)} .ac.bad .ac-v{color:var(--bad)} .ac.bad .ac-dot{background:var(--bad)}
+.ac.acc{border-left-color:var(--acc)} .ac.acc .ac-v{color:var(--acc)} .ac.acc .ac-dot{background:var(--acc)}
+.ac.zero{border-left-color:var(--line)}
+.ac.zero .ac-v{color:var(--dim2)}
+.ac.zero .ac-dot{background:var(--line)}
+.ac.zero .ac-go{display:none}
+.ov-foot{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;padding:8px 15px 10px;border-top:1px solid var(--line2);font-size:11px;color:var(--dim2);line-height:1.6}
+.tipi{display:inline-flex;align-items:center;justify-content:center;width:13px;height:13px;border-radius:50%;border:1px solid var(--dim2);color:var(--dim2);font:600 9px var(--mono);cursor:help;vertical-align:middle;flex:0 0 auto}
+/* ---------- 近 24 小时集群趋势 ---------- */
+.tr-meta{display:flex;gap:7px;flex-wrap:wrap;align-items:center;padding:9px 15px;border-bottom:1px solid var(--line2);font:11px var(--mono);color:var(--dim2);background:var(--panel2)}
+.tr-meta b{color:var(--fg);font-weight:600}
+.tr-cal{color:var(--dim2)}
+.trend{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:14px 15px 15px}
+.tr-card{border:1px solid var(--line2);border-radius:8px;background:var(--panel2);padding:11px 12px 10px;min-width:0;display:flex;flex-direction:column;gap:5px}
+.tr-top{display:flex;align-items:baseline;gap:6px}
+.tr-k{font-size:12.5px;color:var(--fg);font-weight:600}
+.tr-e{font:10.5px var(--mono);color:var(--dim2)}
+.tr-v{font:600 21px/1.2 var(--mono);color:var(--fg);display:flex;align-items:baseline;gap:3px}
+.tr-v b{font-weight:600}
+.tr-v small{font-size:11px;color:var(--dim2);font-weight:400}
+.tr-v.nil,.tr-card.empty .tr-v{color:var(--dim2)}
+.tr-stats{font:10.5px var(--mono);color:var(--dim2);line-height:1.65;overflow-wrap:anywhere}
+.tr-stats .mono{color:var(--dim)}
+.tr-stats b{color:var(--fg);font-weight:600}
+.tr-empty-note{font:10px var(--mono);color:var(--dim2);opacity:.85}
+.tr-empty{font-size:11.5px;color:var(--dim2);line-height:1.7;padding:14px 4px 16px;border-top:1px dashed var(--line2);margin-top:6px}
+.tr-overall{grid-column:1/-1;padding:20px 16px;border:1px dashed var(--line2);border-radius:8px;background:var(--panel2);text-align:center;display:flex;flex-direction:column;gap:6px}
+.tr-overall b{font-size:12.5px;color:var(--fg);font-weight:600}
+.tr-overall span{font-size:11.5px;color:var(--dim2);line-height:1.7}
+.tsp{display:block;width:100%;height:62px;margin:2px 0 1px;overflow:visible}
+.tsp.acc{color:var(--acc)} .tsp.warn{color:var(--warn)} .tsp.ok{color:var(--ok)}
+.tsp-line{fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.tsp-area{fill:currentColor;stroke:none;opacity:.12}
+.tsp-dot{fill:currentColor;stroke:none}
+.tsp-ring{fill:none;stroke:currentColor;stroke-width:1.2;opacity:.45}
+.tsp-axis{stroke:var(--line2);stroke-width:1;stroke-dasharray:4 4}
+/* ---------- 分组范围条 ---------- */
+.rail .flt{padding:8px 15px;gap:6px;align-items:center}
+.rail .flt .eb{margin-right:4px}
+.rail .flt .tab{display:inline-flex;align-items:center;gap:5px;padding:5px 10px;background:var(--panel2);border:1px solid var(--line);border-radius:6px;transition:border-color .12s,color .12s}
+.rail .flt .tab b{font:600 10.5px var(--mono);color:var(--dim2)}
+.rail .flt .tab:hover{border-color:color-mix(in srgb,var(--acc) 38%,var(--bg));color:var(--fg)}
+.rail .flt .tab.on{border-color:var(--acc);color:var(--fg);background:color-mix(in srgb,var(--acc) 8%,transparent)}
+.rail .flt .tab.on b{color:var(--acc)}
+.rail .flt .tab.pend-hot b{color:var(--warn)}
+/* ---------- 分组概览 ---------- */
+.grps{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;padding:13px 15px}
+.gcard{display:block;min-width:0;padding:12px 13px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel2);text-decoration:none;color:var(--fg);transition:border-color .12s,background .12s}
+.gcard:hover{border-color:var(--acc)}
+.gcard.on{border-color:var(--acc);background:var(--panel);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--acc) 35%,transparent)}
+.gc-h{display:flex;gap:8px;align-items:center;margin-bottom:9px}
+.gc-h b{font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.gc-n{margin-left:auto;font:10.5px var(--mono);color:var(--dim);border:1px solid var(--line);border-radius:4px;padding:1px 5px;white-space:nowrap;background:var(--panel)}
+.gc-track{height:4px;border-radius:2px;background:var(--line2);overflow:hidden;margin-bottom:9px}
+.gc-track i{display:block;height:100%;border-radius:2px;background:var(--dim2)}
+.gc-track i.ok{background:var(--ok)} .gc-track i.warn{background:var(--warn)} .gc-track i.bad{background:var(--bad)}
+.gc-kv{display:flex;align-items:baseline;gap:8px;font:11px var(--mono);color:var(--dim)}
+.gc-kv b{color:var(--fg);font-weight:600;margin-left:auto}
+.gc-kv em{font-style:normal;color:var(--dim2);font-size:10.5px;min-width:30px;text-align:right}
+.gc-cells{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:9px;padding-top:9px;border-top:1px solid var(--line2)}
+.gc-cell{min-width:0}
+.gc-cell span{display:block;font-size:10px;color:var(--dim2);letter-spacing:.2px;white-space:nowrap}
+.gc-cell b{display:block;font:600 13px/1.3 var(--mono);margin-top:2px;color:var(--fg)}
+.gc-cell b.ok{color:var(--ok)} .gc-cell b.warn{color:var(--warn)} .gc-cell b.bad{color:var(--bad)} .gc-cell b.none{color:var(--dim2)}
+.g-note{padding:0 15px 12px;font-size:11px;color:var(--dim2);line-height:1.6}
+.g-note .dot{margin-right:6px}
+.empty-box{grid-column:1/-1;padding:20px 15px;display:flex;flex-direction:column;gap:4px;color:var(--dim2)}
+.empty-box b{color:var(--dim);font-weight:600;font-size:12.5px}
+.empty-box span{font-size:11.5px}
+/* ---------- 负载分布 ---------- */
+.dists{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:20px;padding:14px 15px 15px}
+.dist{min-width:0}
+.dist-h{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:9px}
+.dist-h b{font-size:12px;font-weight:600;letter-spacing:.2px}
+.dist-h span{font:10px var(--mono);color:var(--dim2);white-space:nowrap}
+.drow{display:grid;grid-template-columns:62px minmax(0,1fr) 32px;gap:8px;align-items:center;padding:2.5px 0}
+.dl{font:10.5px var(--mono);color:var(--dim);white-space:nowrap}
+.dtr{height:8px;border-radius:4px;background:var(--line2);overflow:hidden}
+.dtr i{display:block;height:100%;border-radius:4px}
+.dtr i.ok{background:var(--ok)} .dtr i.acc{background:var(--acc);opacity:.7} .dtr i.warn{background:var(--warn)} .dtr i.bad{background:var(--bad)}
+.dc{font:11.5px var(--mono);text-align:right;color:var(--fg)}
+.dc.zero{color:var(--dim2)}
+.drow:hover .dl{color:var(--fg)}
+.dist-empty{padding:8px 0 4px;font-size:11px;color:var(--dim2)}
+.ostack{display:flex;height:8px;border-radius:4px;overflow:hidden;background:var(--line2);gap:2px;margin-top:2px}
+.ostack i{display:block;height:100%}
+.ostack i.ok{background:var(--ok)} .ostack i.off{background:var(--dim2)}
+.oleg{display:flex;gap:16px;flex-wrap:wrap;align-items:center;font:11px var(--mono);color:var(--dim);margin-top:10px}
+.oleg b{color:var(--fg)}
+.oleg em{font-style:normal;color:var(--dim2);font-size:10.5px}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px;vertical-align:middle}
+.dot.ok{background:var(--ok)} .dot.off{background:var(--dim2)}
+/* ---------- 需关注：告警队列 ---------- */
+.watch{display:flex;flex-direction:column}
+.wt-row{display:grid;grid-template-columns:minmax(180px,1.6fr) minmax(84px,.7fr) minmax(150px,1.1fr) auto auto;gap:12px;align-items:center;padding:9px 15px;border-top:1px solid var(--line2);font-size:12px}
+.watch>.wt-row:first-child{border-top:0}
+.wt-row:hover{background:color-mix(in srgb,var(--acc) 4%,transparent);box-shadow:inset 2px 0 0 var(--acc)}
+.wt-idc{display:flex;gap:8px;align-items:flex-start;min-width:0}
+.wt-dot{flex:0 0 auto;width:6px;height:6px;border-radius:50%;margin-top:6px;background:var(--dim2)}
+.s-bad .wt-dot{background:var(--bad)}
+.s-warn .wt-dot{background:var(--warn)}
+.s-off .wt-dot{background:var(--dim2)}
+.wt-idc-t{min-width:0;display:flex;flex-direction:column;gap:1px}
+.wt-nm{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg);font-weight:500;text-decoration:none}
+.wt-nm:hover{color:var(--acc)}
+.wt-dev{font:10.5px var(--mono);color:var(--dim2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wt-grp{min-width:0;overflow:hidden}
+.wt-bd{display:flex;gap:5px;flex-wrap:wrap}
+.wt-mets{display:flex;gap:11px;align-items:baseline;justify-content:flex-end;white-space:nowrap;font:11px var(--mono)}
+.mv{display:inline-flex;align-items:baseline;gap:4px}
+.mv em{font-style:normal;font-size:10px;color:var(--dim2);letter-spacing:.2px}
+.mv b{font-weight:600;color:var(--fg)}
+.mv.warn b{color:var(--warn)} .mv.bad b{color:var(--bad)} .mv.none b{color:var(--dim2);font-weight:500}
+.wt-more{padding:8px 15px 11px;border-top:1px solid var(--line2);font:11px var(--mono);color:var(--dim2)}
+.wt-acked{padding:8px 15px 10px;border-top:1px solid var(--line2);font:11px var(--mono);color:var(--dim)}
+.wt-act{display:flex;justify-content:flex-end}
+.wt-ackf{display:flex;gap:5px;align-items:center;margin:0;flex-wrap:wrap}
+.wt-ackf button.mini{padding:3px 7px;font-size:10.5px}
+/* 告警 Webhook 设置条 */
+.wt-wh{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;padding:9px 15px 11px;border-top:1px solid var(--line2);background:var(--panel2);font-size:11px;color:var(--dim)}
+.wt-whf{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0}
+.wt-whf label{font:10.5px var(--mono);color:var(--dim2);white-space:nowrap}
+.wt-whf input[type=text]{width:320px;max-width:100%;padding:4px 7px;font-size:11px;font-family:var(--mono)}
+.wt-whh{font:10.5px var(--mono);color:var(--dim2);line-height:1.6}
+.wt-ok{display:flex;align-items:center;gap:12px;padding:18px 15px 16px}
+.wt-ck{display:inline-flex;color:var(--ok);flex:0 0 auto}
+.wt-ok div b{display:block;font-size:13px;font-weight:600;color:var(--fg)}
+.wt-ok div span{display:block;font-size:11.5px;color:var(--dim2);margin-top:2px}
+.qi{display:inline-flex;align-items:center;gap:5px;font:10.5px var(--mono);color:var(--dim);white-space:nowrap}
+.qi i{width:6px;height:6px;border-radius:50%;display:inline-block;background:var(--dim2)}
+.qi.all{color:var(--dim2)}
+.qi.bad{color:var(--bad)} .qi.bad i{background:var(--bad)}
+.qi.warn{color:var(--warn)} .qi.warn i{background:var(--warn)}
+.qi.off{color:var(--dim2)}
+/* ---------- 布局 ---------- */
+.dash-split{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:12px;align-items:start}
+.col-main,.col-side{display:flex;flex-direction:column;gap:12px;min-width:0}
+.col-side{position:sticky;top:100px}
+/* ---------- 设备表 ---------- */
+.ds-bar{display:flex;gap:8px;padding:10px 15px;align-items:center;flex-wrap:wrap;border-bottom:1px solid var(--line2);background:var(--panel2)}
+.ds-bar input[type=text]{width:280px;min-width:150px;max-width:100%;padding:6px 9px}
+.ds-bar select{width:auto;min-width:112px;padding:6px 9px}
+.ds-reset{font:11.5px var(--mono);color:var(--dim);border-bottom:1px dashed var(--dim2);margin-left:2px}
+.ds-reset:hover{color:var(--fg);border-bottom-color:var(--acc)}
+.ds-wrap{overflow-x:auto;max-width:100%}
+.ds-wrap:focus-visible{outline:2px solid var(--acc);outline-offset:2px;border-radius:6px}
+table.ds-tbl{min-width:980px;font-size:12px}
+table.ds-tbl th{padding:7px 9px;font-size:10.5px;letter-spacing:.2px}
+table.ds-tbl td{padding:6px 9px}
+table.ds-tbl tbody tr:hover td{background:color-mix(in srgb,var(--acc) 15%,var(--bg))}
+table.ds-tbl td.num{font-size:11px}
+.ds-s{display:inline-flex;align-items:center;gap:3px;color:var(--dim2);white-space:nowrap}
+table.ds-tbl th a.ds-s:hover{color:var(--fg)}
+a.ds-s.on{color:var(--acc)}
+.ds-arrow{font-size:9px;line-height:1;opacity:.35}
+a.ds-s.on .ds-arrow{opacity:1}
+.ds-sub{font-size:10.5px}
+.ds-note{display:inline-block;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom;font-size:11px;color:var(--dim2)}
+.ds-apk{display:block;margin-top:2px;font:10.5px var(--mono);color:var(--dim2);white-space:nowrap}
+.ds-none{padding:24px 15px;color:var(--dim2);text-align:center}
+.tv.ok{color:var(--fg)} .tv.warn{color:var(--warn)} .tv.bad{color:var(--bad)} .tv.none{color:var(--dim2)}
+.ds-pgbar{display:flex;gap:5px;align-items:center;flex-wrap:wrap;padding:10px 15px;border-top:1px solid var(--line2)}
+.ds-pginfo{font:11px var(--mono);color:var(--dim2);margin-right:4px}
+.ds-pgb{display:inline-block;font:11px var(--mono);color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:4px 9px;background:var(--panel2);text-decoration:none}
+a.ds-pgb:hover{color:var(--fg);border-color:var(--acc)}
+.ds-pgb.on{color:var(--acc);border-color:var(--acc);background:color-mix(in srgb,var(--acc) 8%,transparent)}
+.ds-pgb.off{color:var(--dim2);opacity:.45}
+/* ---------- 右侧模板卡 ---------- */
+.side-sec{margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)}
+.ss-h{display:flex;align-items:center;gap:7px;margin-bottom:9px;min-width:0}
+.ss-h b{font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.ef{margin:0;display:flex;flex-direction:column;gap:5px}
+.ef>div{display:flex;gap:10px;align-items:baseline}
+.ef dt{flex:0 0 42px;font-size:10.5px;color:var(--dim2)}
+.ef dd{margin:0;min-width:0;font-size:10.5px;color:var(--dim);overflow-wrap:anywhere;line-height:1.55;font-family:var(--mono)}
+.linkbtn{display:block;text-align:center;border:1px solid var(--line);background:var(--panel2);color:var(--acc);border-radius:7px;padding:8px;margin-top:13px;text-decoration:none;font-size:12px}
+.linkbtn:hover{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 6%,transparent)}
+.side-note{margin-top:11px;font-size:10.5px;color:var(--dim2);line-height:1.65}
+.gs-fix{display:flex;align-items:baseline;gap:6px;font-size:12.5px;color:var(--fg);padding:6px 9px;border:1px solid var(--line);border-radius:7px;background:var(--panel2)}
+.gs-fix b{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.gs-fix .dim{flex:none;font-size:10.5px}
+/* ---------- 响应式 ---------- */
+@media (max-width:1560px){
+  .dists{grid-template-columns:repeat(2,minmax(0,1fr));gap:16px 24px}
+  .trend{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media (max-width:1400px) and (min-width:1181px){
+  .dash-split{grid-template-columns:minmax(0,1fr) 300px}
+  table.ds-tbl{min-width:0}
+  table.ds-tbl th,table.ds-tbl td{padding:5px 6px}
+  table.ds-tbl td.num .bar{width:34px;min-width:34px}
+  table.ds-tbl .pill{padding:2px 5px;font-size:10px}
+  table.ds-tbl .ds-note{max-width:150px}
+  .ds-bar input[type=text]{width:220px}
+}
+@media (min-width:2000px){
+  .g-wrap{max-width:152px}
+  .g-num b{font-size:34px}
+  .ac{padding:13px 15px 14px}
+  .ac-v{font-size:29px}
+}
+@media (max-width:1180px){
+  .ov-body{grid-template-columns:minmax(0,1fr);gap:14px}
+  .dash-split{grid-template-columns:minmax(0,1fr)}
+  .col-side{position:static}
+}
+@media (max-width:860px){
+  .dists{grid-template-columns:minmax(0,1fr)}
+  .trend{grid-template-columns:minmax(0,1fr)}
+  .wt-row{grid-template-columns:minmax(0,1fr) auto;row-gap:5px}
+  .wt-grp{display:none}
+  .wt-mets{grid-column:1 / -1;justify-content:flex-start}
+  .wt-act{grid-column:1 / -1;justify-content:flex-start}
+  .watch>.wt-row:first-child{border-top:1px solid var(--line2)}
+}
+.ds-dev{color:var(--fg);text-decoration:none}
+.ds-dev:hover{color:var(--acc);text-decoration:underline}
+.auto-links{font:11px var(--mono);color:var(--dim2);margin-left:10px;white-space:nowrap}
+.auto-links a{color:var(--dim);text-decoration:none;border-bottom:1px dotted var(--line)}
+.auto-links a:hover{color:var(--acc);border-color:var(--acc)}
+.auto-links .on{color:var(--acc)}
+.ds-detail{font:10.5px var(--mono);color:var(--dim2);margin-left:6px;text-decoration:none}
+.ds-detail:hover{color:var(--acc)}
+@media (max-width:620px){
+  .ov-rings{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+  .wt-row{grid-template-columns:minmax(0,1fr)}
+  .pg-legend{display:none}
+}
+</style></head><body>
 <header><h1>手机集群 · 负载监控</h1>{{BANNER}}
-<div class="chips"><span class="chip">总计<b>{{C_TOTAL}}</b></span><span class="chip ok">在线<b>{{C_ON}}</b></span><span class="chip warn">高负载<b>{{C_HOT}}</b></span><span class="chip bad">过热<b>{{C_TEMP}}</b></span><span class="chip">低电量<b>{{C_LOW}}</b></span><span class="chip">待认证<b>{{C_PEND}}</b></span><span class="chip">心跳<b>10m</b></span></div>
+<div class="chips"><span class="chip">总计<b>{{C_TOTAL}}</b></span><span class="chip ok">在线<b>{{C_ON}}</b></span><span class="chip warn">高负载<b>{{C_HOT}}</b></span><span class="chip bad">过热<b>{{C_TEMP}}</b></span><span class="chip warn">低电量<b>{{C_LOW}}</b></span><span class="chip" title="{{C_PEND_TITLE}}">待认证{{C_PEND_LABEL}}<b>{{C_PEND}}</b></span></div>
 {{USERMENU}}</header>
 <div class="tabs">{{NAV}}</div>
-<main>
-<div class="kpis">
-<div class="kpi"><div class="k">平均 CPU</div><div class="v">{{K_CPU}}<small>%</small></div></div>
-<div class="kpi"><div class="k">平均内存</div><div class="v">{{K_MEM}}<small>%</small></div></div>
-<div class="kpi"><div class="k">平均温度</div><div class="v">{{K_TEMP}}<small>°C</small></div></div>
-<div class="kpi"><div class="k">高负载设备</div><div class="v" style="color:#d29922">{{C_HOT}}</div></div>
-<div class="kpi"><div class="k">低电量 &lt;25%</div><div class="v" style="color:#f85149">{{C_LOW}}</div></div>
+<main class="dash">
+<div class="pghead">
+<div class="pg-l">
+<div class="eb">Fleet · Load Overview</div>
+<div class="pg-title"><div class="pg-h">负载总览</div><span class="pg-scope">{{SCOPE_NAME}}</span>{{STATE_BADGE}}</div>
+<div class="pg-sub">已认证 <b>{{C_TOTAL}}</b> 台 · 在线 <b>{{C_ON}}</b> 台 · <span class="pg-tip" title="{{CALIBER_TITLE}}">统计口径</span> {{AUTO_HTML}}</div>
 </div>
-<div class="card" style="margin-bottom:12px"><h2>分组<span class="r">手动指定 · 每组可设默认模板</span></h2>
-<div class="flt">{{G_CHIPS}}</div></div>
-<div class="split">
-<div class="card"><h2>设备负载<span class="r">在线 {{C_ON}} / 总 {{C_TOTAL}} · 来自设备心跳</span></h2>
-<table><thead><tr><th>设备</th><th>分组</th><th>机型</th><th class="num">CPU</th><th class="num">内存</th><th class="num">存储</th><th class="num">温度</th><th class="num">电量</th><th>状态</th><th class="num">上次上报</th></tr></thead>
+<div class="pg-legend"><span><i class="lg ok"></i>正常</span><span><i class="lg warn"></i>偏高</span><span><i class="lg bad"></i>告警</span></div>
+</div>
+<section class="card">
+<h2><span class="eb">01 / Status</span><span class="t">状态总览</span><span class="r">已认证 {{C_TOTAL}} 台 · 在线 {{C_ON}} 台</span></h2>
+<div class="ov-body">
+<div class="ov-rings">{{G_ONLINE}}{{G_CPU}}{{G_MEM}}{{G_TEMP}}</div>
+<div class="ov-alerts">{{ALERT_CARDS}}</div>
+</div>
+<div class="ov-foot"><span class="eb">Caliber</span><span>分母 = 当前范围全部已认证设备 · 均值只计在线 · 温度满刻度 60°C · 告警阈值按每台设备生效配置</span><span class="tipi" title="{{CALIBER_TITLE}}">i</span></div>
+</section>
+<section class="card">
+<h2><span class="eb">02 / 24H Pulse</span><span class="t">近 24 小时集群趋势</span><span class="r">当前范围 · 30 分钟 × 48 桶 · 每桶先设备均值再设备间等权</span></h2>
+{{TREND_META}}
+<div class="trend">{{TREND_CARDS}}</div>
+</section>
+<div class="card rail"><div class="flt"><span class="eb">Scope</span>{{G_CHIPS}}</div></div>
+<section class="card">
+<h2><span class="eb">03 / Groups</span><span class="t">分组概览</span><span class="r">点击卡片切换分组</span></h2>
+<div class="grps">{{GROUP_CARDS}}</div>
+{{GROUP_NOTE}}
+</section>
+<section class="card">
+<h2><span class="eb">04 / Distribution</span><span class="t">负载分布</span><span class="r">每台设备最新上报 · 条长相对最大档</span></h2>
+<div class="dists">{{DIST_CPU}}{{DIST_MEM}}{{DIST_TEMP}}{{DIST_ONLINE}}</div>
+</section>
+<section class="card">
+<h2><span class="eb">05 / Alerts</span><span class="t">需关注</span><span class="r">{{WATCH_INFO}}</span></h2>
+<div class="watch">{{WATCH_LIST}}</div>
+{{ALERT_WEBHOOK_BOX}}
+</section>
+<div class="dash-split">
+<div class="col-main">
+<div class="card">
+<h2><span class="eb">06 / Devices</span><span class="t">设备负载</span><span class="r" title="表格与分页仅作用于筛选结果（{{MATCH_COUNT}} 台），不影响上方统计与图表">{{RESULT_INFO}}</span></h2>
+<form class="ds-bar" method="get" action="/" role="search" aria-label="筛选设备">{{F_HIDDEN}}
+<input type="text" name="q" value="{{F_Q}}" placeholder="搜索 ADB 序列号 / APK 设备号 / 备注 / 机型 / APK 版本" maxlength="120" aria-label="关键词搜索">
+<select name="st" aria-label="状态筛选">{{F_ST_OPTS}}</select>
+<button class="mini primary">筛选</button>{{RESET_LINK}}
+</form>
+<div class="ds-wrap" tabindex="0" role="region" aria-label="设备负载表格，可横向滚动">
+<table class="ds-tbl"><caption class="sr">设备负载</caption><thead><tr>{{THEAD}}</tr></thead>
 <tbody>{{DEVROWS}}</tbody></table></div>
-<div class="card"><h2>分组默认模板<span class="r">作用于该分组全部设备</span></h2><div class="pad">
-<form method="post" action="/groups/apply"><input type="hidden" name="csrf" value="{{CSRF}}">
-<div class="field"><label>分组</label><select name="group_id">{{G_OPTS}}</select></div>
-<div class="field"><label>默认模板（0 = 沿用全局默认）</label><select name="template_id">{{T_OPTS}}</select></div>
-<button class="primary" style="width:100%">应用到该分组</button></form>
-<div class="hint" style="margin-top:12px">当前生效范围：<b style="color:#e6edf3">{{G_NAME}}</b><br>
-推流 {{V_RTMP}}<br>{{V_SIZE}}<br>{{V_LIMITS}}<br>{{V_BATREP}}</div>
-<a class="tab" href="/dispatch" style="display:block;text-align:center;background:#1b4b7d;color:#e6edf3;border:1px solid #2a6db3;border-radius:7px;padding:9px;margin-top:12px;text-decoration:none">去下发页改全局默认</a>
-<div class="hint" style="margin-top:10px">分组在「设备」页手动指定；每次下发都记入操作日志。</div>
+<div class="ds-pgbar">{{PAGER}}</div>
+</div>
+</div>
+<div class="col-side">
+<div class="card"><h2><span class="eb">07 / Template</span><span class="t">分组默认模板</span><span class="r">只作用于当前查看的分组</span></h2><div class="pad">
+{{G_TPL_FORM}}
+<div class="side-sec">
+<div class="ss-h"><span class="eb">Effective</span><b class="gname">{{G_NAME}}</b></div>
+<dl class="ef">
+<div><dt>推流</dt><dd>{{V_RTMP}}</dd></div>
+<div><dt>画面</dt><dd>{{V_SIZE}}</dd></div>
+<div><dt>阈值</dt><dd>{{V_LIMITS}}</dd></div>
+<div><dt>电量</dt><dd>{{V_BATREP}}</dd></div>
+</dl>
+</div>
+{{DISPATCH_LINK}}
+<div class="side-note">分组在「设备」页手动指定 · 每次下发都记入操作日志</div>
 </div></div>
-</div></main></body></html>
+</div>
+</div>
+</main></body></html>

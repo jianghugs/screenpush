@@ -1,86 +1,144 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>修改密码 · 手机集群</title><style>:root{--bg:#080a0c;--panel:#0e1216;--panel2:#0b0f13;--line:#1c232b;--line2:#151b21;--fg:#e6edf3;--dim:#7d8896;--dim2:#5a6472;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--acc:#4da3ff;--mono:ui-monospace,"SF Mono","Cascadia Mono",Consolas,monospace}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.55 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
-a{color:var(--acc);text-decoration:none}
-header{display:flex;align-items:center;gap:14px;padding:13px 22px;border-bottom:1px solid var(--line);position:sticky;top:0;background:rgba(8,10,12,.96);backdrop-filter:blur(8px);z-index:9;flex-wrap:wrap}
-h1{font-size:15px;margin:0;font-weight:600;letter-spacing:.3px;white-space:nowrap}
-.chips{display:flex;gap:7px;margin-left:auto;flex-wrap:wrap}
-.chip{font:11px/1 var(--mono);color:var(--dim);border:1px solid var(--line);padding:6px 9px;border-radius:6px;background:var(--panel2);white-space:nowrap}
-.chip b{color:var(--fg);font-weight:600;margin-left:4px}
-.chip.warn{color:var(--warn);border-color:#3a2f14;background:#14110a}
-.chip.bad{color:var(--bad);border-color:#3d1d1c;background:#140d0d}
-.chip.ok{color:var(--ok);border-color:#173a22;background:#0a140d}
-.umenu{display:flex;align-items:center;gap:10px;font:11.5px var(--mono);color:var(--dim);border-left:1px solid var(--line);padding-left:12px;margin-left:10px}
-.umenu b{color:var(--fg);font-weight:600}
-.umenu a{color:var(--dim)}
-.umenu a:hover{color:var(--fg)}
-.umenu a.out{color:#ff8b84}
-.tabs{display:flex;gap:3px;padding:0 22px;border-bottom:1px solid var(--line);background:var(--bg);position:sticky;top:55px;z-index:8}
-.tab{font-size:12.5px;color:var(--dim);padding:9px 13px;border-bottom:2px solid transparent;text-decoration:none}
-.tab:hover{color:var(--fg)}
-.tab.on{color:var(--fg);border-bottom-color:var(--acc)}
-main{padding:16px 22px 40px;max-width:1720px;margin:0 auto}
-.kpis{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}
-.kpi{flex:1 1 150px;background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:11px 13px}
-.kpi .k{font-size:11.5px;color:var(--dim2);letter-spacing:.3px}
-.kpi .v{font:600 21px/1.25 var(--mono);margin-top:5px}
-.kpi .v small{font-size:11.5px;color:var(--dim2);font-weight:400;margin-left:3px}
-.split{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:12px;align-items:start}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:9px;overflow:hidden}
-.card>h2{font-size:12.5px;margin:0;padding:10px 13px;color:var(--dim);font-weight:500;border-bottom:1px solid var(--line2);display:flex;gap:8px;align-items:center}
-.card>h2 .r{margin-left:auto;font:11px var(--mono);color:var(--dim2)}
-table{width:100%;border-collapse:collapse}
-th{font:11px var(--mono);color:var(--dim2);text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);font-weight:500;white-space:nowrap;background:var(--panel2)}
-td{padding:8px 10px;border-bottom:1px solid var(--line2);vertical-align:middle}
-tr:hover td{background:#0c1116}
-td.num,th.num{font-family:var(--mono);font-size:11.5px;text-align:right;white-space:nowrap}
-td.dim{color:var(--dim)}
-td.nm{font-weight:500}
-.bar{height:4px;border-radius:3px;background:#1a2129;overflow:hidden;min-width:52px}
-.bar i{display:block;height:100%;background:var(--acc)}
-.bar.ok i{background:var(--ok)}.bar.warn i{background:var(--warn)}.bar.bad i{background:var(--bad)}
-.pill{font:11px var(--mono);padding:3px 7px;border-radius:5px;border:1px solid var(--line);color:var(--dim);white-space:nowrap}
-.pill.ok{color:var(--ok);border-color:#173a22;background:#0a140d}
-.pill.warn{color:var(--warn);border-color:#3a2f14;background:#14110a}
-.pill.bad{color:var(--bad);border-color:#3d1d1c;background:#140d0d}
-.pill.off{color:var(--dim2)}
-.field{margin-bottom:11px}
-.field label{display:block;font-size:11.5px;color:var(--dim);margin-bottom:5px}
-input[type=text],input[type=password],select{width:100%;background:#0a0e12;border:1px solid var(--line);color:var(--fg);border-radius:7px;padding:8px 10px;font:12.5px var(--mono);outline:none}
-input:focus,select:focus{border-color:#28425f;box-shadow:0 0 0 3px #0d1c2b}
-button{background:#16202b;color:var(--fg);border:1px solid #26323f;border-radius:7px;padding:8px 14px;font-size:12.5px;cursor:pointer}
-button:hover{background:#1b2733;border-color:#334457}
-button.primary{background:#12324f;border-color:#1e4d74;color:#cfe6ff}
-button.primary:hover{background:#164062}
-button.mini{padding:5px 9px;font-size:11.5px}
-button.bad{background:#2a1414;border-color:#4a2020;color:#ff9d94}
-.err{display:flex;gap:8px;align-items:center;background:#1a0f0f;border:1px solid #4a2020;color:#ff9d94;padding:9px 11px;border-radius:7px;font-size:12px;margin-bottom:12px}
-.hint{font-size:11.5px;color:var(--dim2);line-height:1.7}
-.pad{padding:13px}
-.flt{display:flex;gap:8px;padding:10px 13px;border-bottom:1px solid var(--line2);align-items:center;flex-wrap:wrap}
-.flt input,.flt select{width:auto;min-width:130px}
+<title>修改密码 · 手机集群</title>
+<link rel="stylesheet" href="/static/app.css">
+<style>
+.eb{font:600 10px/1 var(--mono);letter-spacing:.18em;text-transform:uppercase;color:color-mix(in srgb,var(--acc) 68%,var(--dim))}
 .mono{font-family:var(--mono)}
-.wrap{max-width:430px;margin:0 auto;padding:0 20px}
-.loginwrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
-.login{width:100%;max-width:392px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:26px 24px}
-.login h1{font-size:17px;margin:0 0 4px}
-.login .sub{font-size:12px;color:var(--dim2);margin-bottom:20px}
-.login .foot{margin-top:16px;font-size:11px;color:var(--dim2);text-align:center;line-height:1.8}
-.brand{display:flex;align-items:center;gap:9px;margin-bottom:18px}
-.brand .dot{width:9px;height:9px;border-radius:50%;background:var(--acc);box-shadow:0 0 10px #4da3ff88}
-.chk{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--dim);margin:12px 0 16px}
-.chk input{accent-color:#4da3ff}</style></head><body>
-<header><h1>手机集群 · 负载监控</h1><div class="chips"><span class="chip">角色<b>{{ROLE}}</b></span></div>{{USERMENU}}</header>
+
+/* ---------- 页头品牌 / 主体 ---------- */
+main.me{max-width:1040px;margin:0 auto;padding:36px 22px 64px}
+.me-card{position:relative;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);overflow:hidden;border-radius:18px;
+  border:1px solid color-mix(in srgb,var(--fg) 9%, var(--line));
+  background:linear-gradient(180deg,color-mix(in srgb,var(--fg) 4%, transparent),transparent 34%),var(--panel);
+  box-shadow:0 32px 70px -42px rgba(0,0,0,.68), inset 0 1px 0 color-mix(in srgb,var(--fg) 6%, transparent)}
+.me-card::before{content:"";position:absolute;left:28px;right:28px;top:0;height:1px;
+  background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--acc) 64%, transparent),transparent)}
+.me-side{position:relative;display:flex;flex-direction:column;padding:36px 34px 34px;
+  border-right:1px solid color-mix(in srgb,var(--fg) 7%, var(--line));
+  background:radial-gradient(520px 300px at 0% 0%, color-mix(in srgb,var(--acc) 13%, transparent), transparent 72%)}
+.wm{display:inline-flex;align-items:center;gap:10px;font:600 12px/1 var(--mono);letter-spacing:.16em;color:var(--fg);white-space:nowrap;margin-bottom:30px}
+.wm svg{width:29px;height:29px;flex:none;color:var(--acc);filter:drop-shadow(0 0 12px color-mix(in srgb,var(--acc) 42%, transparent))}
+.wm b{font-weight:700}
+.wm span{color:var(--dim2);font-weight:500;letter-spacing:.14em}
+.me-title{margin:12px 0 0;font-size:30px;font-weight:700;letter-spacing:.01em;line-height:1.2}
+.me-sub{margin:12px 0 0;font-size:13px;line-height:1.8;color:var(--dim);max-width:36ch}
+.tips{list-style:none;margin:28px 0 0;padding:0;display:grid;gap:9px}
+.tips li{position:relative;padding:10px 13px 10px 34px;border-radius:11px;font-size:12px;line-height:1.6;color:var(--dim);
+  border:1px solid color-mix(in srgb,var(--fg) 7%, var(--line2));background:color-mix(in srgb,var(--fg) 2.5%, var(--panel2))}
+.tips li::before{content:"";position:absolute;left:14px;top:16px;width:6px;height:6px;border-radius:50%;background:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 15%, transparent)}
+.tips b{color:var(--fg);font-weight:600}
+
+.me-form{padding:36px 34px 28px;min-width:0}
+.f-head{margin-bottom:20px}
+.f-head .eb{display:block;margin-bottom:10px}
+.f-title{margin:0;font-size:19px;font-weight:650;letter-spacing:.01em}
+
+.errwrap:empty{display:none}
+.err{display:flex;gap:9px;align-items:flex-start;margin-bottom:16px;padding:10px 12px;border-radius:10px;font-size:12.5px;line-height:1.55;
+  background:color-mix(in srgb,var(--bad) 11%, var(--panel2));
+  border:1px solid color-mix(in srgb,var(--bad) 44%, var(--line));
+  color:color-mix(in srgb,var(--bad) 74%, var(--fg))}
+.err>span:first-child{flex:none;color:var(--bad);font-size:13px;line-height:1.45}
+
+.field{position:relative;margin-bottom:15px}
+.field label{display:flex;align-items:baseline;gap:8px;margin-bottom:7px;font-size:12px;font-weight:500;letter-spacing:.01em;color:var(--dim)}
+.field label small{font:10.5px var(--mono);letter-spacing:.02em;color:var(--dim2)}
+.inwrap{position:relative}
+.inwrap .ico{position:absolute;left:13px;top:50%;width:15px;height:15px;transform:translateY(-50%);color:var(--dim2);pointer-events:none}
+input[type=password]{width:100%;height:44px;padding:0 13px 0 38px;border-radius:10px;outline:none;
+  border:1px solid var(--line);background:color-mix(in srgb,var(--acc) 4%, var(--bg));color:var(--fg);
+  font:12.5px var(--mono);transition:border-color .15s,box-shadow .15s,background .15s}
+input[type=password]::placeholder{color:var(--dim2)}
+input[type=password]:focus-visible{outline:none;
+  border-color:color-mix(in srgb,var(--acc) 62%, var(--line));
+  background:color-mix(in srgb,var(--acc) 6%, var(--bg));
+  box-shadow:0 0 0 4px color-mix(in srgb,var(--acc) 14%, transparent)}
+
+button.btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;height:46px;margin-top:22px;padding:0 16px;cursor:pointer;
+  border-radius:11px;border:1px solid color-mix(in srgb,var(--acc) 72%, var(--fg));
+  font:600 13.5px/1 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;letter-spacing:.08em;
+  color:color-mix(in srgb,var(--bg) 88%, var(--fg));
+  background:linear-gradient(180deg,color-mix(in srgb,var(--acc) 94%, var(--fg) 6%),color-mix(in srgb,var(--acc) 82%, var(--bg)));
+  box-shadow:0 14px 30px -18px color-mix(in srgb,var(--acc) 85%, transparent), inset 0 1px 0 color-mix(in srgb,var(--fg) 30%, transparent);
+  transition:background .15s,box-shadow .15s,transform .12s}
+button.btn:hover{background:linear-gradient(180deg,color-mix(in srgb,var(--acc) 99%, var(--fg) 1%),color-mix(in srgb,var(--acc) 88%, var(--bg)));box-shadow:0 18px 34px -18px color-mix(in srgb,var(--acc) 92%, transparent)}
+button.btn:active{transform:translateY(1px)}
+.p-foot{margin-top:16px;padding-top:14px;border-top:1px solid color-mix(in srgb,var(--fg) 6%, var(--line2));text-align:center;font-size:11.5px;line-height:1.6;color:var(--dim2)}
+
+@media (max-width:860px){
+  main.me{padding:22px 16px 40px}
+  .me-card{grid-template-columns:minmax(0,1fr)}
+  .me-side{padding:26px 22px 22px;border-right:0;border-bottom:1px solid color-mix(in srgb,var(--fg) 7%, var(--line))}
+  .wm{margin-bottom:20px}
+  .me-title{font-size:24px;margin-top:10px}
+  .me-sub{max-width:none}
+  .tips{margin-top:18px}
+  .me-form{padding:24px 22px 22px}
+}
+@media (max-width:520px){
+  .tips{margin-top:14px}
+  .tips li:nth-child(n+2){display:none}
+}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<header><h1>修改密码</h1><div class="chips"><span class="chip">角色<b>{{ROLE}}</b></span></div>{{USERMENU}}</header>
 <div class="tabs">{{NAV}}</div>
-<main><div class="wrap"><div class="card"><h2>修改密码</h2><div class="pad">
-{{BANNER}}
-<form method="post" action="/me/password">
-<input type="hidden" name="csrf" value="{{CSRF}}">
-<div class="field"><label>原密码</label><input type="password" name="old"></div>
-<div class="field"><label>新密码（至少 8 位）</label><input type="password" name="new"></div>
-<div class="field"><label>再输一次</label><input type="password" name="new2"></div>
-<button class="primary" style="width:100%">保存</button></form>
-<div class="hint" style="margin-top:12px">改密后其他设备上的会话会失效。</div>
-</div></div></div></main></body></html>
+<main class="me">
+  <div class="me-card">
+    <aside class="me-side">
+      <div class="wm">
+        <svg viewBox="0 0 32 32" aria-hidden="true" focusable="false"><rect x="1" y="1" width="30" height="30" rx="9" fill="none" stroke="currentColor" stroke-opacity=".32"/><rect x="6.5" y="17" width="4.5" height="9" rx="2" fill="currentColor"/><rect x="13.8" y="12" width="4.5" height="14" rx="2" fill="currentColor" opacity=".78"/><rect x="21" y="7" width="4.5" height="19" rx="2" fill="currentColor" opacity=".55"/></svg>
+        <span><b>FLEET</b> CONSOLE</span>
+      </div>
+      <div class="eb">Fleet Console · Account</div>
+      <h2 class="me-title">修改密码</h2>
+      <p class="me-sub">更新你的控制台登录凭据。操作会写入审计日志。</p>
+      <ul class="tips">
+        <li><b>至少 8 位</b>，建议大小写字母与数字混合。</li>
+        <li><b>独立使用</b>，不要与其他站点复用同一密码。</li>
+        <li><b>即时生效</b>，其他设备上的会话会立即失效。</li>
+      </ul>
+    </aside>
+    <section class="me-form">
+      <div class="f-head">
+        <span class="eb">Update password</span>
+        <h3 class="f-title">设置新密码</h3>
+      </div>
+      <div class="errwrap" role="alert">{{BANNER}}</div>
+      <form method="post" action="/me/password">
+        <input type="hidden" name="csrf" value="{{CSRF}}">
+        <div class="field">
+          <label for="pw-old">原密码</label>
+          <div class="inwrap">
+            <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3" y="7" width="10" height="6.5" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.2 7V5.4a2.8 2.8 0 0 1 5.6 0V7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            <input id="pw-old" type="password" name="old" autocomplete="current-password" placeholder="输入当前密码" autofocus required maxlength="128">
+          </div>
+        </div>
+        <div class="field">
+          <label for="pw-new">新密码 <small>至少 8 位</small></label>
+          <div class="inwrap">
+            <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3" y="7" width="10" height="6.5" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.2 7V5.4a2.8 2.8 0 0 1 5.6 0V7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            <input id="pw-new" type="password" name="new" autocomplete="new-password" minlength="8" maxlength="128" placeholder="输入新密码" required>
+          </div>
+        </div>
+        <div class="field">
+          <label for="pw-new2">确认新密码</label>
+          <div class="inwrap">
+            <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3" y="7" width="10" height="6.5" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.2 7V5.4a2.8 2.8 0 0 1 5.6 0V7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            <input id="pw-new2" type="password" name="new2" autocomplete="new-password" minlength="8" maxlength="128" placeholder="再次输入新密码" required>
+          </div>
+        </div>
+        <button type="submit" class="btn">保存新密码</button>
+      </form>
+      <div class="p-foot">改密后，其他设备上的会话会立即失效。</div>
+    </section>
+  </div>
+</main>
+</body>
+</html>

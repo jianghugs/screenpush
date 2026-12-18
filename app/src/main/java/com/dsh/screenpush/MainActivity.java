@@ -42,6 +42,11 @@ public class MainActivity extends Activity {
 
     private final Handler h = new Handler(Looper.getMainLooper());
     private boolean waitingAudioPerm = false;
+    private static final int PENDING_NONE = 0;
+    private static final int PENDING_PREVIEW = 1;
+    private static final int PENDING_START_CAM = 2;
+    private int pendingCameraAction = PENDING_NONE;
+    private int pendingAudioAction = PENDING_NONE;
     private CameraStreamer camera;
     private boolean camPreviewAttached = false;
     private boolean camPreviewRebindPending = false;
@@ -108,7 +113,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        if (camera != null) camera.setForeground(true);
+        CameraStreamer.shared(this).setForeground(true);
         refreshTarget();
         applySourceUi();
         refreshGuide();
@@ -118,13 +123,18 @@ public class MainActivity extends Activity {
 
     @Override protected void onPause() {
         super.onPause();
-        if (camera != null) camera.setForeground(false);
+        CameraStreamer.shared(this).setForeground(false);
         h.removeCallbacks(tick);
     }
 
     @Override protected void onDestroy() {
         // 退出界面不停流：把预览面摘掉就好，推流由相机单例在背后继续跑
-        if (camera != null) camera.detachPreview();
+        try {
+            CameraStreamer cs = CameraStreamer.shared(this);
+            cs.detachPreview();
+            cs.clearListener();   // 别让单例长期持有 Activity 的 Listener
+        } catch (Throwable ignored) { }
+        camera = null;
         camPreviewAttached = false;
         super.onDestroy();
     }
@@ -303,8 +313,8 @@ public class MainActivity extends Activity {
         lpSub.topMargin = Ui.dp(c, 6);
         card.addView(sub, lpSub);
 
-        guideState = new TextView[6];
-        String[] names = {"相机权限", "通知权限", "显示在其他应用上层", "自启动 / 后台运行", "电池优化白名单", "自动同意调试授权"};
+        guideState = new TextView[7];
+        String[] names = {"相机权限", "通知权限", "显示在其他应用上层", "自启动 / 后台运行", "电池优化白名单", "自动同意调试授权", "录音权限"};
         for (int i = 0; i < names.length; i++) {
             final int idx = i;
             LinearLayout row = Ui.row(c);
@@ -357,10 +367,11 @@ public class MainActivity extends Activity {
         boolean overlay = Build.VERSION.SDK_INT < 23 || android.provider.Settings.canDrawOverlays(this);
         boolean battery = batteryIgnored();
         boolean acc = AutoAllowService.enabled(this);
-        boolean[] ready = {cam, notif, overlay, false, battery, acc};
+        boolean rec = hasAudioPerm();
+        boolean[] ready = {cam, notif, overlay, false, battery, acc, rec};
         String[] txt = {cam ? "已开启" : "未开启", notif ? "已开启" : "未开启",
                 overlay ? "已开启" : "未开启", "去打开", battery ? "已忽略" : "未忽略",
-                acc ? "已开启" : "去打开"};
+                acc ? "已开启" : "去打开", rec ? "已开启" : "未开启"};
         for (int i = 0; i < guideState.length; i++) {
             if (guideState[i] == null) continue;
             guideState[i].setText(txt[i]);
@@ -373,6 +384,7 @@ public class MainActivity extends Activity {
             switch (idx) {
                 case 0:
                     if (!hasCameraPerm()) {
+                        pendingCameraAction = PENDING_NONE;
                         requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA_PERM);
                     } else {
                         refreshGuide();
@@ -397,6 +409,15 @@ public class MainActivity extends Activity {
                 case 5:
                     startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));
                     tvHint.setText("找到「屏幕推流器」并把开关打开");
+                    return;
+                case 6:
+                    if (!hasAudioPerm()) {
+                        waitingAudioPerm = false;
+                        pendingAudioAction = PENDING_NONE;
+                        requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_AUDIO_PERM);
+                    } else {
+                        refreshGuide();
+                    }
                     return;
                 default:
                     startActivity(new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
@@ -447,8 +468,10 @@ public class MainActivity extends Activity {
         camBox.setVisibility(cam ? View.VISIBLE : View.GONE);
         if (cam) {
             boolean want = Prefs.previewOn(this);
-            boolean live = camera != null && camera.streaming();
-            boolean open = camera != null && camera.isOpen();
+            // 实时读单例：开机自启/服务路径起的摄像头流不会经过本 Activity 的 camera 字段
+            CameraStreamer cs = CameraStreamer.shared(this);
+            boolean live = cs.streaming();
+            boolean open = cs.isOpen();
             boolean showing = want && open;
             camEye.setVisibility(View.VISIBLE);
             camEye.setText(showing ? "关闭画面" : "打开画面");
@@ -469,9 +492,11 @@ public class MainActivity extends Activity {
     }
 
     private void attachPreview() {
-        if (camPreviewAttached || camera == null) return;
+        if (camPreviewAttached) return;
+        CameraStreamer cs = CameraStreamer.shared(this);
+        camera = cs;
         try {
-            android.view.View v = camera.getView(this);
+            android.view.View v = cs.getView(this);
             if (v.getParent() instanceof FrameLayout) ((FrameLayout) v.getParent()).removeView(v);
             camBox.addView(v, 0, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
@@ -488,10 +513,11 @@ public class MainActivity extends Activity {
         h.postDelayed(new Runnable() {
             @Override public void run() {
                 camPreviewRebindPending = false;
-                if (camera == null) return;
-                if (!camera.streaming() || !Prefs.previewOn(MainActivity.this)) return;
-                if (camera.isPreviewEnabled()) return;   // 已经挂着有效预览面，不用重建会话
-                camera.enablePreview();
+                CameraStreamer cs = CameraStreamer.shared(MainActivity.this);
+                camera = cs;
+                if (!cs.streaming() || !Prefs.previewOn(MainActivity.this)) return;
+                if (cs.isPreviewEnabled()) return;   // 已经挂着有效预览面，不用重建会话
+                cs.enablePreview();
             }
         }, 400);
     }
@@ -504,36 +530,36 @@ public class MainActivity extends Activity {
         Prefs.Target t = Prefs.current(this);
         if (!t.isCamera()) return;
         if (!hasCameraPerm()) {
+            pendingCameraAction = PENDING_PREVIEW;
             requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA_PERM);
             return;
         }
+        CameraStreamer cs = CameraStreamer.shared(this);
         // 以「真实是否在出画面」为准，而不是只看偏好位（相机可能已被系统收回或刚启动）
-        boolean showing = camera != null && camera.isOpen() && Prefs.previewOn(this);
+        boolean showing = cs.isOpen() && Prefs.previewOn(this);
         boolean want = !showing;
         Prefs.setPreviewOn(this, want);
-        boolean live = camera != null && camera.streaming();
+        boolean live = cs.streaming();
 
         if (want) {
-            if (camera == null) {
-                camera = CameraStreamer.shared(this);
-                camera.setListener(camListener);
-            }
+            camera = cs;
+            cs.setListener(camListener);
             boolean wasAttached = camPreviewAttached;
             attachPreview();                     // 未挂载时会挂载并自动 rebind
             if (camIdle != null) camIdle.setVisibility(View.GONE);
             camEye.setText("关闭画面");
             if (live && wasAttached) {
-                camera.enablePreview();          // 预览框早就在，只是被关掉了 → 直接挂回
-            } else if (!live && !camera.isOpen()) {
+                cs.enablePreview();              // 预览框早就在，只是被关掉了 → 直接挂回
+            } else if (!live && !cs.isOpen()) {
                 int[] sz = cameraSize(t);        // 未推流：真开相机做纯预览
                 tvHint.setText("正在打开相机…");
-                camera.startPreviewOnly(t, sz[0], sz[1]);
+                cs.startPreviewOnly(t, sz[0], sz[1]);
             }
         } else {
             if (live) {
-                camera.disablePreview();         // 推流中：摘掉预览面，流继续
-            } else if (camera != null) {
-                camera.stop();                   // 未推流：真关相机
+                cs.disablePreview();             // 推流中：摘掉预览面，流继续
+            } else {
+                cs.stop();                       // 未推流：真关相机
             }
             if (camIdle != null) camIdle.setVisibility(View.VISIBLE);
             if (camBig != null) camBig.setText(live ? "画面已关闭" : "相机未打开");
@@ -554,16 +580,19 @@ public class MainActivity extends Activity {
         t.source = index;
         Prefs.upsert(this, t);
         Status.source = index;
-        if (camera != null) { camera.detachPreview(); camPreviewAttached = false; }
+        if (CameraStreamer.shared(this).isOpen()) {
+            CameraStreamer.shared(this).detachPreview();
+            camPreviewAttached = false;
+        }
         if (camIdle != null) camIdle.setVisibility(View.VISIBLE);
-        CameraStreamer keep = camera;
-        if (keep == null) { }
         applySourceUi();
     }
 
     // ---------------- 摄像头 ----------------
 
-    private boolean camRunning() { return camera != null && camera.streaming(); }
+    private boolean camRunning() {
+        try { return CameraStreamer.shared(this).streaming(); } catch (Throwable t) { return false; }
+    }
 
     private boolean hasCameraPerm() {
         return checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
@@ -571,11 +600,18 @@ public class MainActivity extends Activity {
 
     private void startCameraStream() {
         if (!hasCameraPerm()) {
+            pendingCameraAction = PENDING_START_CAM;
             requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA_PERM);
             return;
         }
         Prefs.Target t = Prefs.current(this);
         if (!t.isCamera()) return;
+        // 摄像头源的音频只能是麦克风（内部声音需要录屏授权），没录音权限先申请
+        if (t.audio != Prefs.AUDIO_NONE && !hasAudioPerm()) {
+            pendingAudioAction = PENDING_START_CAM;
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_AUDIO_PERM);
+            return;
+        }
         camera = CameraStreamer.shared(this);
         camera.setListener(camListener);
         boolean want = Prefs.previewOn(this);
@@ -610,7 +646,9 @@ public class MainActivity extends Activity {
     private void stopCameraStream() {
         Prefs.Target t = Prefs.current(this);
         boolean keepPreview = Prefs.previewOn(this) && t.isCamera();
-        if (camera != null) camera.stop();
+        CameraStreamer cs = CameraStreamer.shared(this);
+        camera = cs;
+        cs.stop();
         Status.running = false;
         Status.state = "已停止";
         Status.bitrateKbps = 0;
@@ -620,12 +658,12 @@ public class MainActivity extends Activity {
         camStop.setText("开始推流");
         camStop.setBackground(Ui.round(Ui.GREEN, Ui.dp(this, 13)));
         camBadgeTxt.setText("");
-        if (keepPreview && camera != null) {
+        if (keepPreview) {
             // 推流停但画面还开着：相机切回纯预览（真的还开着相机）
             int[] sz = cameraSize(t);
             tvHint.setText("预览中（未推流）");
             if (camIdle != null) camIdle.setVisibility(View.GONE);
-            camera.startPreviewOnly(t, sz[0], sz[1]);
+            cs.startPreviewOnly(t, sz[0], sz[1]);
         } else {
             if (camIdle != null) camIdle.setVisibility(View.VISIBLE);
             if (camBig != null) camBig.setText("相机未打开");
@@ -635,7 +673,8 @@ public class MainActivity extends Activity {
     }
 
     private void onFlipClick() {
-        if (camera == null) {
+        CameraStreamer cs = CameraStreamer.shared(this);
+        if (!cs.isOpen() && !cs.streaming()) {
             // 未开始时翻转＝直接切目标里的前后置
             Prefs.Target t = Prefs.current(this);
             t.source = t.source == Prefs.SRC_FRONT ? Prefs.SRC_BACK : Prefs.SRC_FRONT;
@@ -645,7 +684,8 @@ public class MainActivity extends Activity {
             refreshTarget();
             return;
         }
-        camera.switchCamera();
+        camera = cs;
+        cs.switchCamera();
         Prefs.Target t = Prefs.current(this);
         t.source = t.source == Prefs.SRC_FRONT ? Prefs.SRC_BACK : Prefs.SRC_FRONT;
         Prefs.upsert(this, t);
@@ -677,26 +717,6 @@ public class MainActivity extends Activity {
         @Override public void onRotation(int degrees) { }
     };
 
-    /** 开机自启的两个前提：能收到开机广播 + 能后台拉起界面（悬浮窗权限） */
-    private void updateAutoStartHint() {
-        if (tvHint == null) return;
-        Prefs.Target auto = Prefs.autoStartTarget(this);
-        if (auto == null) return;
-        boolean overlay = android.os.Build.VERSION.SDK_INT < 23
-                || android.provider.Settings.canDrawOverlays(this);
-        if (!overlay) {
-            tvHint.setText("开机自启还差一步：点这里给「显示在其他应用上层」权限");
-            tvHint.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    try {
-                        startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                android.net.Uri.parse("package:" + getPackageName())));
-                    } catch (Throwable ignored) { }
-                }
-            });
-        }
-    }
-
     private void updateApiLine() {
         if (tvApi == null) return;
         String api = ApiServer.isRunning()
@@ -714,9 +734,16 @@ public class MainActivity extends Activity {
         return "自动同意调试授权：未开 \u00b7 底部「权限状态」里开启";
     }
 
+    private long lastApiLineMs = 0;
+
     private final Runnable tick = new Runnable() {
         @Override public void run() {
-            updateApiLine();
+            // 每秒一帧；接口地址（网卡枚举）与集群状态行每 2 秒刷一次就够
+            long nowMs = System.currentTimeMillis();
+            if (nowMs - lastApiLineMs >= 2000) {
+                lastApiLineMs = nowMs;
+                updateApiLine();
+            }
             boolean cam = Prefs.current(MainActivity.this).isCamera();
             boolean live = Status.running || camRunning();
             if (cam) {
@@ -732,7 +759,7 @@ public class MainActivity extends Activity {
                 } else {
                     st(tvInfo, "");
                 }
-                h.postDelayed(this, 500);
+                h.postDelayed(this, 1000);
                 return;
             }
             if (Status.running) {
@@ -775,7 +802,7 @@ public class MainActivity extends Activity {
                 }
                 st(tvInfo, info);
             }
-            h.postDelayed(this, 500);
+            h.postDelayed(this, 1000);
         }
     };
 
@@ -844,7 +871,18 @@ public class MainActivity extends Activity {
                 } else {
                     tvInfo.setText("没有录音权限，内部声音采集不了：请到系统设置里允许录音，或把音频改成「静音」");
                 }
+                return;
             }
+            if (pendingAudioAction == PENDING_START_CAM) {
+                pendingAudioAction = PENDING_NONE;
+                if (res.length > 0 && res[0] == PackageManager.PERMISSION_GRANTED) {
+                    startCameraStream();
+                } else {
+                    tvHint.setText("没有录音权限，麦克风音频用不了：请到系统设置里允许录音，或把音频改成「静音」");
+                }
+                return;
+            }
+            refreshGuide();
             return;
         }
         if (req == REQ_NOTIF_PERM) {
@@ -852,8 +890,17 @@ public class MainActivity extends Activity {
             return;
         }
         if (req == REQ_CAMERA_PERM) {
+            int action = pendingCameraAction;
+            pendingCameraAction = PENDING_NONE;
             if (res.length > 0 && res[0] == PackageManager.PERMISSION_GRANTED) {
-                startCameraStream();
+                if (action == PENDING_PREVIEW) {
+                    togglePreview();
+                } else if (action == PENDING_START_CAM) {
+                    startCameraStream();
+                } else {
+                    applySourceUi();
+                    refreshGuide();
+                }
             } else {
                 tvHint.setText("没有相机权限，摄像头推流用不了");
             }

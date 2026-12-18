@@ -19,8 +19,8 @@ android {
         applicationId = "com.dsh.screenpush"
         minSdk = 29
         targetSdk = 34
-        versionCode = 15
-        versionName = "3.9"
+    versionCode = 20
+    versionName = "4.4"
     }
 
     signingConfigs {

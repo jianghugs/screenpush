@@ -120,27 +120,30 @@ public class AacEncoder {
     }
 
     private void readLoop() {
+        final AudioRecord rec = record;
+        final MediaCodec enc = codec;
+        if (rec == null || enc == null) return;
         int bytesPerSample = 2 * (stereo ? 2 : 1);
         byte[] buf = new byte[4096];
         while (running) {
             try {
-                int n = record.read(buf, 0, buf.length);
+                int n = rec.read(buf, 0, buf.length);
                 if (n <= 0) continue;
-                int idx = codec.dequeueInputBuffer(10000);
+                int idx = enc.dequeueInputBuffer(10000);
                 if (idx >= 0) {
-                    ByteBuffer ib = codec.getInputBuffer(idx);
+                    ByteBuffer ib = enc.getInputBuffer(idx);
                     if (ib != null) {
                         ib.clear();
                         ib.put(buf, 0, n);
                         long pts = samplesRead * 1000000L / sampleRate;
                         samplesRead += n / bytesPerSample;
-                        codec.queueInputBuffer(idx, 0, n, pts, 0);
+                        enc.queueInputBuffer(idx, 0, n, pts, 0);
                     } else {
-                        codec.queueInputBuffer(idx, 0, 0, 0, 0);
+                        enc.queueInputBuffer(idx, 0, 0, 0, 0);
                     }
                 }
             } catch (Throwable t) {
-                cb.onAudioError("音频读取异常 " + t.getClass().getSimpleName() + ": " + t.getMessage());
+                if (running) cb.onAudioError("音频读取异常 " + t.getClass().getSimpleName() + ": " + t.getMessage());
                 return;
             }
         }
@@ -177,25 +180,37 @@ public class AacEncoder {
                 }
             }
         } catch (Throwable t) {
-            cb.onAudioError("音频编码异常 " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            if (running) cb.onAudioError("音频编码异常 " + t.getClass().getSimpleName() + ": " + t.getMessage());
         }
     }
 
     public void release() {
         running = false;
-        try { if (record != null && record.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) record.stop(); } catch (Throwable ignored) { }
-        try { if (record != null) record.release(); } catch (Throwable ignored) { }
-        record = null;
+        // 1) 先停止录音（打断 readLoop 里阻塞的 read），再 join 读线程/编码线程——顺序反了会在 release 后还去动 codec
+        try {
+            if (record != null && record.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) record.stop();
+        } catch (Throwable ignored) { }
+        final Thread rt = readThread;
+        readThread = null;
+        if (rt != null && rt != Thread.currentThread()) {
+            try { rt.join(300); } catch (Throwable ignored) { }
+        }
         try { if (encHandler != null) encHandler.removeCallbacksAndMessages(null); } catch (Throwable ignored) { }
-        try { if (encThread != null) encThread.quitSafely(); } catch (Throwable ignored) { }
+        final HandlerThread et = encThread;
         encThread = null;
         encHandler = null;
-        try { if (codec != null) codec.stop(); } catch (Throwable ignored) { }
-        try { if (codec != null) codec.release(); } catch (Throwable ignored) { }
-        codec = null;
-        if (readThread != null) {
-            try { readThread.join(300); } catch (Throwable ignored) { }
-            readThread = null;
+        if (et != null) {
+            try { et.quitSafely(); } catch (Throwable ignored) { }
+            try { et.join(200); } catch (Throwable ignored) { }
         }
+        // 2) 线程退出（或已尽力）后再释放 codec / AudioRecord
+        final MediaCodec c = codec;
+        codec = null;
+        try { if (c != null) c.stop(); } catch (Throwable ignored) { }
+        try { if (c != null) c.release(); } catch (Throwable ignored) { }
+        final AudioRecord r = record;
+        record = null;
+        try { if (r != null) r.stop(); } catch (Throwable ignored) { }
+        try { if (r != null) r.release(); } catch (Throwable ignored) { }
     }
 }

@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{TITLE}}</title>
+<link rel="stylesheet" href="/static/app.css">
+<style>
+main.mcpmain{max-width:940px;margin:0 auto;padding:22px 22px 64px}
+.mcp-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:8px}
+.mcp-head h2{margin:0;font-size:19px}
+.mcp-code{display:block;width:100%;box-sizing:border-box;margin-top:10px;padding:11px 12px;border-radius:8px;border:1px solid var(--line2);background:var(--panel2);color:var(--fg);font:11.5px/1.65 var(--mono);resize:vertical;white-space:pre;overflow:auto}
+.mcp-card .pad{padding:16px 17px}
+.mcp-card h3{margin:0 0 8px;font-size:13.5px}
+.mcp-card h3 + p{margin-top:0}
+.wrapx{overflow-x:auto;-webkit-overflow-scrolling:touch;margin-top:8px;border-radius:8px}
+.mcp-tbl{width:100%;border-collapse:collapse;font-size:12px;overflow-wrap:anywhere}
+.mcp-tbl th,.mcp-tbl td{padding:7px 8px;border-bottom:1px solid var(--line2);text-align:left;vertical-align:top;line-height:1.65}
+.mcp-tbl th{font:10.5px var(--mono);color:var(--dim2);text-transform:uppercase;letter-spacing:.04em}
+.mcp-tbl tr:last-child td{border-bottom:0}
+.mcp-list{margin:8px 0 0;padding-left:18px;font-size:12px;line-height:1.8;color:var(--dim)}
+.mcp-list code,.mcp-tbl code{font-family:var(--mono);font-size:11.5px;color:var(--fg)}
+.note{display:flex;align-items:flex-start;gap:8px;background:color-mix(in srgb,var(--ok) 11%,var(--bg));border:1px solid color-mix(in srgb,var(--ok) 38%,var(--bg));color:var(--ok);padding:9px 12px;border-radius:8px;font-size:12.5px;margin-bottom:12px;line-height:1.6;overflow-wrap:anywhere}
+.note.err{background:color-mix(in srgb,var(--bad) 10%,var(--bg));border-color:color-mix(in srgb,var(--bad) 38%,var(--bg));color:color-mix(in srgb,var(--bad) 72%,var(--fg))}
+.mcp-rotate{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:12px;padding-top:12px;border-top:1px solid var(--line2)}
+.mcp-rotate .hint{margin:0;flex:1 1 260px;min-width:0}
+.sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+@media(max-width:560px){
+  main.mcpmain{padding:14px 12px 48px}
+  .mcp-card .pad{padding:12px 11px}
+  .mcp-tbl th,.mcp-tbl td{padding:5px 6px;font-size:11.5px}
+  .mcp-code{font-size:11px;padding:9px 10px}
+}
+</style>
+</head>
+<body>
+<header><h1>MCP 接入</h1>{{USERMENU}}</header>
+<div class="tabs">{{NAV}}</div>
+<main class="mcpmain">
+<section class="card mcp-card">
+  <div class="pad">
+    {{BANNER}}
+    {{TOKEN_WARN}}
+    <div class="mcp-head">
+      <h2>公网 MCP · 给其他 DSH / AI</h2>
+      <span class="chip">serverName: fleet-adb</span>
+    </div>
+    <p class="hint">管理员（拥有「注册密钥 / 吊销令牌」权限）登录且令牌存在时，下面整段已包含当前 MCP 令牌；令牌为空时会显示红色告警；其他角色只看到占位符 <code>&lt;MCP_TOKEN&gt;</code>。复制到目标 DSH 的 <code>cordis.patch.yml</code> 顶层数组，重启 DSH 即可使用；不需要其他机器安装 Python、adb 或本地文件。</p>
+    <textarea class="mcp-code" readonly rows="14" spellcheck="false" aria-label="MCP 接入配置">{{YAML_HTTP}}</textarea>
+    {{ROTATE_FORM}}
+    <p class="hint" style="margin-top:10px">工具（5 个）：<code>list_adb_devices</code> · <code>list_fleet_devices</code> · <code>match_adb_serials</code> · <code>fill_adb_serials</code> · <code>set_device_note</code>。统一语义：<code>device_id</code> 是 APK Android ID（<code>apk_device_id</code>）；设备页「ADB 序列号」字段 <code>name</code> 只写 <code>adb devices</code> 的 <code>adb_serial</code>（≤32 字符），「备注」字段 <code>note</code> ≤120 字符；只操作已认证（<code>approved</code>）设备。<code>fill_adb_serials</code> 默认只填空名/纯空白或 name==device_id，<code>overwrite=true</code> 才覆盖 conflict；写后重新读取验证；超长（&gt;32 字符）ADB 序列号会报错跳过、不截断。</p>
+  </div>
+</section>
+
+<section class="card mcp-card" style="margin-top:12px">
+  <div class="pad">
+    <h3>能做什么</h3>
+    <p class="hint">让其他 AI / DSH 通过公网接口读写 fleet-web 设备数据。入口：<code>{{MCP_URL}}</code>（Streamable HTTP，Bearer token；JSON-RPC 批量请求最多 20 条）。</p>
+    <p class="hint">ADB 缓存来源：需要接手机的 Windows 上常驻 <code>fleet_adb_mcp.py --watch 15</code> 上传；缓存超过 300 秒会 stale。写入默认拒绝 stale，<code>allow_stale=true</code> 可显式放行。</p>
+    <div class="wrapx" role="region" tabindex="0" aria-label="MCP 工具列表，可横向滚动">
+    <table class="mcp-tbl">
+      <caption class="sr">MCP 工具列表</caption>
+      <thead><tr><th scope="col">工具</th><th scope="col">能做什么</th></tr></thead>
+      <tbody>
+        <tr><td><code>list_adb_devices</code></td><td>读 Windows 桥接上传的 ADB 缓存（按主机分槽、汇总多台 Windows 桥接）：每个设备至少保证 <code>adb_serial</code>（ADB 序列号）、<code>apk_device_id</code>（APK 设备号 = fleet <code>device_id</code>，即 APK Android ID）、<code>state</code>、<code>status_ok</code>、<code>status_error</code>（缺失补空字符串），另有型号、APK 版本等；同时带 <code>hosts</code>（每台主机的更新时间/age/stale/count）和每台设备的 <code>host</code>/<code>host_stale</code>。顶层 <code>stale</code> 仅在<b>全部主机都过期</b>（或缓存为空）时为 true，部分过期看 <code>stale_hosts</code> / <code>host_stale</code>。只读。</td></tr>
+        <tr><td><code>list_fleet_devices</code></td><td>看 fleet-web 设备列表：<code>device_id</code>（APK Android ID）、<code>name</code>（ADB 序列号，≤32）、<code>note</code>（备注，≤120）、<code>approved</code> 至少保证，另有 <code>model</code>、在线状态、APK 版本；支持 <code>query</code> / <code>only_approved</code>。</td></tr>
+        <tr><td><code>match_adb_serials</code></td><td><b>只读</b> fleet 视角匹配计划（按 <code>device_id</code> 排序）：<code>not_approved</code>（设备未认证，不参与写入；找到匹配 ADB 也带 <code>adb_serial</code>）/ <code>not_in_adb</code>（已认证但 ADB 缓存里没有匹配 <code>apk_device_id</code> 的设备）/ <code>already</code>（<code>name == adb_serial</code>）/ <code>fill</code>（<code>name</code> 为空/纯空白，或 <code>name == device_id</code>）/ <code>conflict</code>（已有其他非空不同值，带 <code>overwritable:true</code>）。每项含 <code>device_id</code>、<code>adb_serial</code>、<code>before_name</code>、<code>after_name</code>（计划预测，非写入）、<code>action</code>、<code>reason</code>；<code>overwrite=true</code> 只影响预测，action 仍是 conflict；不写库；缓存过期时保留 <code>stale</code>/提示。</td></tr>
+        <tr><td><code>fill_adb_serials</code></td><td>按计划把 <code>adb_serial</code> 写进设备页的「ADB 序列号」字段（<code>devices.name</code>）；只写已认证（<code>approved</code>）设备；<code>not_approved</code> / <code>not_in_adb</code> / <code>already</code> 不写并逐项给 <code>reason</code>。默认只写 <code>fill</code> 项（空名/纯空白或 <code>name==device_id</code>）；<code>conflict</code> 仅 <code>overwrite=true</code> 才写；<code>dry_run=true</code> 只预览不写不验；可选 <code>device_ids</code>（字符串数组，只处理指定 device_id）。写后重新读取 fleet 设备列表验证（name 不等于 <code>adb_serial</code> 记失败 <code>verify_failed</code>，<code>applied</code> 不增、<code>failed</code> 加）。缓存为空或来源主机过期（<code>host_stale</code>）默认拒绝写入（<code>ok:false</code>），<code>allow_stale=true</code> 显式放行；返回 <code>ok</code>/<code>dry_run</code>/<code>counts</code>（五种 action）/ <code>applied</code>/<code>failed</code>/<code>items</code>（含 <code>before_name</code>/<code>after_name</code>/<code>reason</code>）；成功后 <code>cfg_version+1</code> 并写审计；超过 32 字符的 ADB 序列号报错跳过、不截断。</td></tr>
+        <tr><td><code>set_device_note</code></td><td>只改设备「备注」字段（≤120 字、拒绝控制字符、不截断，空字符串清空）；<code>device_id</code> / <code>note</code> / <code>expected_note</code> 必须是字符串（类型不对直接报错）；只操作已认证设备；支持 <code>expected_note</code> 原子旧值守卫（<code>UPDATE ... WHERE COALESCE(note,'')=?</code>），不一致返回结构化冲突（<code>ok:false</code>、<code>error:"note changed"</code>、<code>before_note</code>/<code>after_note</code>/<code>current_note</code> = 当前值），不写库；返回 <code>before_note</code>/<code>after_note</code>（并保留 <code>note</code>/<code>changed</code>/<code>device_id</code>）；成功后 <code>cfg_version+1</code> 并写审计。</td></tr>
+      </tbody>
+    </table>
+    </div>
+
+    <h3 style="margin-top:16px">典型用法</h3>
+    <ol class="mcp-list">
+      <li><code>list_adb_devices</code> 看当前 ADB 到的手机，<code>list_fleet_devices</code> 看 fleet 设备。</li>
+      <li><code>match_adb_serials</code> 先预览匹配结果（already / fill / conflict / not_approved / not_in_adb）。</li>
+      <li>确认无误后 <code>fill_adb_serials</code> 自动写入 ADB 序列号并重读验证（缓存 stale 时需先修桥接，或显式 <code>allow_stale=true</code>；可用 <code>device_ids</code> 限定设备）。</li>
+      <li>需要整理备注时调用 <code>set_device_note</code>。</li>
+    </ol>
+    <p class="hint" style="margin-top:8px">对其他 DSH 说「把当前连着的手机 ADB 序列号填到 fleet 对应设备里」即可；它会先 <code>match_adb_serials</code>，再 <code>fill_adb_serials</code>。</p>
+  </div>
+</section>
+
+<section class="card mcp-card" style="margin-top:12px">
+  <div class="pad">
+    <h3>权限边界</h3>
+    <p class="hint">MCP 令牌只能修改：设备页的 <code>ADB 序列号</code>（<code>devices.name</code>）、<code>备注</code>（<code>devices.note</code>），以及通过桥接同步写入的 ADB 缓存；<code>list_adb_devices</code> / <code>list_fleet_devices</code> / <code>match_adb_serials</code> 为只读。不能新增/删除/批准/吊销设备，不能改分组、机型、在线状态、模板、下发配置、全局配置、用户、密码、会话，也不能改 MCP 令牌本身（令牌轮换只能在登录后的 /mcp 页由管理员操作）。</p>
+  </div>
+</section>
+</main>
+</body>
+</html>

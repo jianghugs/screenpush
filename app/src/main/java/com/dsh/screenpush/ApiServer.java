@@ -34,6 +34,8 @@ import java.util.concurrent.Executors;
 public class ApiServer {
     public static final int PORT = 8866;
     public static final String VERSION = "1";
+    /** 请求体上限：超过直接 413，不再悄悄截断 */
+    private static final int MAX_BODY = 65536;
 
     private static ServerSocket server;
     private static Thread thread;
@@ -99,9 +101,36 @@ public class ApiServer {
                 if (i > 0) headers.put(line.substring(0, i).trim().toLowerCase(Locale.ROOT),
                         line.substring(i + 1).trim());
             }
+
+            // 1) 浏览器来源（带 Origin，或 Sec-Fetch-Site 不是顶层导航的 none）一律 403：
+            //    防止局域网里任意网页 / 本地页面用 fetch 驱动本机接口。curl / adb 桥接不带这些头，不受影响。
+            String origin = headers.get("origin");
+            String sfs = headers.get("sec-fetch-site");
+            if (origin != null || (sfs != null && !sfs.isEmpty() && !"none".equalsIgnoreCase(sfs))) {
+                json(s, 403, err("cross_site_blocked",
+                        "拒绝浏览器跨站/本地网页请求（Origin / Sec-Fetch-Site）；请用 curl 或 adb 桥接调用"));
+                return;
+            }
+
             int len = 0;
             try { len = Integer.parseInt(headers.getOrDefault("content-length", "0")); } catch (Exception ignored) { }
-            byte[] buf = new byte[Math.max(0, Math.min(len, 65536))];
+            if (len < 0) { json(s, 400, err("bad_request", "Content-Length 非法")); return; }
+            if (len > MAX_BODY) {
+                json(s, 413, err("payload_too_large", "请求体超过 " + MAX_BODY + " 字节上限"));
+                return;
+            }
+            // 2) POST/PUT 只要带请求体就必须是 JSON；无请求体的（如 POST /stop）不受影响
+            if (("POST".equals(method) || "PUT".equals(method)) && len > 0) {
+                String ct = headers.getOrDefault("content-type", "").toLowerCase(Locale.ROOT);
+                int semi = ct.indexOf(';');
+                String mime = (semi >= 0 ? ct.substring(0, semi) : ct).trim();
+                if (!"application/json".equals(mime) && !mime.endsWith("+json")) {
+                    json(s, 415, err("unsupported_media_type",
+                            "POST/PUT 带请求体时 Content-Type 必须是 application/json"));
+                    return;
+                }
+            }
+            byte[] buf = new byte[len];
             int got = 0;
             while (got < buf.length) {
                 int r = in.read(buf, got, buf.length - got);
@@ -123,7 +152,7 @@ public class ApiServer {
                 String html = "<!doctype html><meta charset='utf-8'><title>屏幕推流器 接口</title>"
                         + "<body style='font:15px/1.7 system-ui;background:#12141a;color:#e6e8ee;padding:32px'>"
                         + "<h2 style='color:#3DDC97;margin:0 0 8px'>屏幕推流器 · 内置接口</h2>"
-                        + "<p style='color:#9aa3b2'>无鉴权，局域网可直接调用。API " + VERSION + " · 端口 " + PORT + "</p><ul>"
+                        + "<p style='color:#9aa3b2'>无鉴权，请仅在可信局域网使用。API " + VERSION + " · 端口 " + PORT + "</p><ul>"
                         + "<li><a style='color:#7fd7ff' href='/doc'>/doc</a> 接口文档</li>"
                         + "<li><a style='color:#7fd7ff' href='/openapi.json'>/openapi.json</a> OpenAPI 3.0</li>"
                         + "<li><a style='color:#7fd7ff' href='/api/v1/status'>/api/v1/status</a> 当前状态</li>"
@@ -156,6 +185,7 @@ public class ApiServer {
                     json(s, 200, statusJson());
                     return;
                 case "/version":
+                    if (!"GET".equals(method)) { json(s, 405, err("method_not_allowed", "用 GET")); return; }
                     json(s, 200, versionJson());
                     return;
                 case "/start":
@@ -173,6 +203,13 @@ public class ApiServer {
                 case "/fleet":
                     if ("GET".equals(method)) { json(s, 200, fleetJson()); return; }
                     if ("PUT".equals(method) || "POST".equals(method)) {
+                        // 远程写默认限制：只允许本机回环（adb forward tcp:8866 tcp:8866）。
+                        // 防止局域网内任意主机改集群地址/密钥把设备指到别处。
+                        if (!isLoopback(s)) {
+                            json(s, 403, err("fleet_write_restricted",
+                                    "/fleet 远程写默认关闭：请用 adb forward tcp:8866 tcp:8866 后访问 http://127.0.0.1:8866/api/v1/fleet"));
+                            return;
+                        }
                         json(s, 200, setFleetJson(bodyText));
                         FleetReporter.kick(app);
                         return;
@@ -193,6 +230,8 @@ public class ApiServer {
                 default:
                     json(s, 404, err("not_found", "未知接口 " + pathOnly));
             }
+        } catch (org.json.JSONException je) {
+            try { json(s, 400, err("invalid_json", "JSON 解析失败：" + je.getMessage())); } catch (Throwable ignored) { }
         } catch (Throwable t) {
             try { json(s, 500, err("server_error", t.getClass().getSimpleName() + ": " + t.getMessage())); } catch (Throwable ignored) { }
         } finally {
@@ -257,6 +296,9 @@ public class ApiServer {
         o.put("version", BuildConfig.VERSION_NAME);
         o.put("versionCode", BuildConfig.VERSION_CODE);
         o.put("port", PORT);
+        o.put("reconnect", Status.reconnect);
+        o.put("adaptive", Status.adaptive);
+        o.put("adaptKbps", Status.adaptKbps);
         return o;
     }
 
@@ -275,6 +317,8 @@ public class ApiServer {
 
     private static JSONObject startJson(String bodyText) throws Exception {
         JSONObject body = (bodyText == null || bodyText.trim().isEmpty()) ? new JSONObject() : new JSONObject(bodyText);
+        String bad = validateParams(body);
+        if (bad != null) return err("bad_param", bad);
 
         Prefs.Target t;
         String tid = body.optString("target", "");
@@ -289,9 +333,9 @@ public class ApiServer {
         }
 
         if (body.has("url")) t.url = body.getString("url");
-        if (body.has("res")) t.res = body.getInt("res");
-        if (body.has("fps")) t.fps = body.getInt("fps");
-        if (body.has("bitrate")) t.bitrate = body.getInt("bitrate");
+        if (body.has("res")) t.res = intVal(body, "res", t.res);
+        if (body.has("fps")) t.fps = intVal(body, "fps", t.fps);
+        if (body.has("bitrate")) t.bitrate = intVal(body, "bitrate", t.bitrate);
         if (body.has("orient")) t.orient = parseOrient(body.get("orient"));
         if (body.has("audio")) t.audio = parseAudio(body.get("audio"));
         if (body.has("source")) t.source = Prefs.parseSource(body.get("source"));
@@ -384,12 +428,14 @@ public class ApiServer {
     private static JSONObject saveConfigJson(String bodyText) throws Exception {
         if (bodyText == null || bodyText.trim().isEmpty()) return err("empty_body", "请求体为空");
         JSONObject b = new JSONObject(bodyText);
+        String bad = validateParams(b);
+        if (bad != null) return err("bad_param", bad);
         Prefs.Target t = Prefs.current(app).copy();
         if (b.has("name")) t.name = b.getString("name");
         if (b.has("url")) t.url = b.getString("url");
-        if (b.has("res")) t.res = b.getInt("res");
-        if (b.has("fps")) t.fps = b.getInt("fps");
-        if (b.has("bitrate")) t.bitrate = b.getInt("bitrate");
+        if (b.has("res")) t.res = intVal(b, "res", t.res);
+        if (b.has("fps")) t.fps = intVal(b, "fps", t.fps);
+        if (b.has("bitrate")) t.bitrate = intVal(b, "bitrate", t.bitrate);
         if (b.has("orient")) t.orient = parseOrient(b.get("orient"));
         if (b.has("audio")) t.audio = parseAudio(b.get("audio"));
         if (b.has("source")) t.source = Prefs.parseSource(b.get("source"));
@@ -415,6 +461,8 @@ public class ApiServer {
     private static JSONObject upsertJson(String bodyText) throws Exception {
         if (bodyText == null || bodyText.trim().isEmpty()) return err("empty_body", "请求体为空");
         JSONObject b = new JSONObject(bodyText);
+        String bad = validateParams(b);
+        if (bad != null) return err("bad_param", bad);
         String id = b.optString("id", "");
         Prefs.Target t = new Prefs.Target();
         if (!id.isEmpty()) t.id = id;
@@ -425,9 +473,10 @@ public class ApiServer {
         }
         t.name = b.has("name") ? b.getString("name") : (old != null ? old.name : "新目标");
         t.url = b.has("url") ? b.getString("url") : (old != null ? old.url : "");
-        t.res = b.has("res") ? b.getInt("res") : (old != null ? old.res : 1080);
-        t.fps = b.has("fps") ? b.getInt("fps") : (old != null ? old.fps : 30);
-        t.bitrate = b.has("bitrate") ? b.getInt("bitrate") : (old != null ? old.bitrate : 8000);
+        t.res = b.has("res") ? intVal(b, "res", old != null ? old.res : 1080) : (old != null ? old.res : 1080);
+        t.fps = b.has("fps") ? intVal(b, "fps", old != null ? old.fps : 30) : (old != null ? old.fps : 30);
+        t.bitrate = b.has("bitrate") ? intVal(b, "bitrate", old != null ? old.bitrate : 8000)
+                : (old != null ? old.bitrate : 8000);
         t.orient = b.has("orient") ? parseOrient(b.get("orient")) : (old != null ? old.orient : Prefs.ORIENT_PORTRAIT);
         t.audio = b.has("audio") ? parseAudio(b.get("audio")) : (old != null ? old.audio : Prefs.AUDIO_INTERNAL);
         t.source = b.has("source") ? Prefs.parseSource(b.get("source")) : (old != null ? old.source : Prefs.SRC_SCREEN);
@@ -451,6 +500,70 @@ public class ApiServer {
     }
 
     // ---------- 工具 ----------
+
+    /** 校验 /start、/config、/targets 的数值/枚举参数；返回 null 表示通过 */
+    private static String validateParams(JSONObject b) {
+        if (b.has("res")) {
+            Integer v = strictInt(b.opt("res"));
+            if (v == null || !(v == 720 || v == 1080 || v == 1440)) return "res 只支持 720 / 1080 / 1440";
+        }
+        if (b.has("fps")) {
+            Integer v = strictInt(b.opt("fps"));
+            if (v == null || v < 1 || v > 60) return "fps 必须是 1..60 的整数";
+        }
+        if (b.has("bitrate")) {
+            Integer v = strictInt(b.opt("bitrate"));
+            if (v == null || v < 100 || v > 40000) return "bitrate 必须是 100..40000 的整数（kbps）";
+        }
+        if (b.has("orient") && !enumOk(b.opt("orient"), 0, 2,
+                new String[]{"portrait", "landscape", "follow"})) {
+            return "orient 只支持 portrait / landscape / follow（或 0/1/2）";
+        }
+        if (b.has("audio") && !enumOk(b.opt("audio"), 0, 2,
+                new String[]{"internal", "mic", "none"})) {
+            return "audio 只支持 internal / mic / none（或 0/1/2）";
+        }
+        if (b.has("source") && !enumOk(b.opt("source"), 0, 2,
+                new String[]{"screen", "back", "front"})) {
+            return "source 只支持 screen / back / front（或 0/1/2）";
+        }
+        return null;
+    }
+
+    private static Integer strictInt(Object v) {
+        if (v instanceof Number) {
+            double d = ((Number) v).doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d) || d != Math.rint(d)
+                    || d < Integer.MIN_VALUE || d > Integer.MAX_VALUE) return null;
+            return ((Number) v).intValue();
+        }
+        if (v instanceof String) {
+            try { return Integer.parseInt(((String) v).trim()); } catch (Exception e) { return null; }
+        }
+        return null;
+    }
+
+    private static int intVal(JSONObject b, String k, int def) {
+        Integer v = strictInt(b.opt(k));
+        return v == null ? def : v;
+    }
+
+    private static boolean enumOk(Object v, int min, int max, String[] names) {
+        if (v instanceof Number) {
+            Integer n = strictInt(v);
+            return n != null && n >= min && n <= max;
+        }
+        if (v instanceof String) {
+            String s = ((String) v).trim().toLowerCase(Locale.ROOT);
+            if (s.isEmpty()) return false;
+            for (String name : names) if (name.equals(s)) return true;
+            try {
+                int n = Integer.parseInt(s);
+                return n >= min && n <= max;
+            } catch (Exception ignored) { return false; }
+        }
+        return false;
+    }
 
     private static int parseOrient(Object v) {
         if (v instanceof Number) return ((Number) v).intValue();
@@ -526,9 +639,6 @@ public class ApiServer {
             String head = "HTTP/1.1 " + code + " " + reason(code) + "\r\n"
                     + "Content-Type: " + type + "\r\n"
                     + "Content-Length: " + body.length + "\r\n"
-                    + "Access-Control-Allow-Origin: *\r\n"
-                    + "Access-Control-Allow-Methods: GET,POST,PUT,DELETE,OPTIONS\r\n"
-                    + "Access-Control-Allow-Headers: Content-Type\r\n"
                     + "Connection: close\r\n\r\n";
             out.write(head.getBytes(StandardCharsets.UTF_8));
             out.write(body);
@@ -541,9 +651,12 @@ public class ApiServer {
             case 200: return "OK";
             case 204: return "No Content";
             case 400: return "Bad Request";
+            case 403: return "Forbidden";
             case 404: return "Not Found";
             case 405: return "Method Not Allowed";
             case 409: return "Conflict";
+            case 413: return "Payload Too Large";
+            case 415: return "Unsupported Media Type";
             case 500: return "Internal Server Error";
             default: return "OK";
         }
@@ -553,8 +666,22 @@ public class ApiServer {
         try { Thread.sleep(ms); } catch (InterruptedException ignored) { }
     }
 
-    /** 局域网 IPv4，用于文档展示 */
+    private static boolean isLoopback(Socket s) {
+        try {
+            InetAddress a = s.getInetAddress();
+            return a != null && a.isLoopbackAddress();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static volatile String ipCache = "";
+    private static volatile long ipCacheAt = 0;
+
+    /** 局域网 IPv4，用于文档展示；5 秒缓存，避免界面 tick 每次都枚举网卡 */
     public static String localIp() {
+        long now = System.currentTimeMillis();
+        if (!ipCache.isEmpty() && now - ipCacheAt < 5000) return ipCache;
         try {
             for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
                 if (!ni.isUp() || ni.isLoopback()) continue;
@@ -563,11 +690,17 @@ public class ApiServer {
                 for (InetAddress a : Collections.list(ni.getInetAddresses())) {
                     if (a instanceof Inet4Address && !a.isLoopbackAddress()) {
                         String ip = a.getHostAddress();
-                        if (ip != null && !ip.startsWith("169.254")) return ip;
+                        if (ip != null && !ip.startsWith("169.254")) {
+                            ipCache = ip;
+                            ipCacheAt = now;
+                            return ip;
+                        }
                     }
                 }
             }
         } catch (Throwable ignored) { }
+        ipCache = "127.0.0.1";
+        ipCacheAt = now;
         return "127.0.0.1";
     }
 

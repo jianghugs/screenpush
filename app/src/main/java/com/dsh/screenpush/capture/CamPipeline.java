@@ -25,6 +25,8 @@ import android.util.Size;
 import android.view.Display;
 import android.view.Surface;
 
+import com.dsh.screenpush.Status;
+
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
@@ -389,6 +391,7 @@ public class CamPipeline {
                     if (old != null) {
                         try { old.join(500); } catch (InterruptedException ignored) { }
                     }
+                    if (!running) return;   // 等旧 drain 线程期间 stop() 了：交给 stop() 收尾，别再起新编码器
                     // 2) 收旧编码器；新编码器从 0 起算，用 ptsOffset 接回原时间轴
                     try { if (venc != null) { venc.stop(); venc.release(); } } catch (Throwable ignored) { }
                     venc = null;
@@ -478,7 +481,7 @@ public class CamPipeline {
         f.setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFmt);
         f.setInteger(MediaFormat.KEY_BIT_RATE, bitrateKbps * 1024);
         f.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
-        f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+        f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, Math.max(1, Status.gop));
         try {
             venc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
             venc.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
@@ -747,32 +750,47 @@ public class CamPipeline {
         } catch (Throwable t) {
             android.util.Log.e(TAG, "audio start fail", t);
             listener.onAudioState("麦克风启动失败");
+            // 清理已经创建出来的 AudioRecord / MediaCodec / 线程，别让半成品占着麦克风
+            try { if (aenc != null) aenc.stop(); } catch (Throwable ignored) { }
+            try { if (aenc != null) aenc.release(); } catch (Throwable ignored) { }
+            aenc = null;
+            try { if (record != null) record.stop(); } catch (Throwable ignored) { }
+            try { if (record != null) record.release(); } catch (Throwable ignored) { }
+            record = null;
+            final Thread at = audioThread;
+            audioThread = null;
+            if (at != null && at != Thread.currentThread()) {
+                try { at.join(200); } catch (InterruptedException ignored) { }
+            }
         }
     }
 
     private void pumpAudio() {
+        final AudioRecord rec = record;
+        final MediaCodec enc = aenc;
+        if (rec == null || enc == null) return;
         byte[] pcm = new byte[4096];
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         while (running) {
             try {
-                int n = record.read(pcm, 0, pcm.length);
+                int n = rec.read(pcm, 0, pcm.length);
                 if (n <= 0) continue;
-                int idx = aenc.dequeueInputBuffer(10000);
+                int idx = enc.dequeueInputBuffer(10000);
                 if (idx >= 0) {
-                    ByteBuffer ib = aenc.getInputBuffer(idx);
+                    ByteBuffer ib = enc.getInputBuffer(idx);
                     if (ib != null) {
                         ib.clear();
                         ib.put(pcm, 0, n);
                         if (ptsBase < 0) ptsBase = System.nanoTime() / 1000L;
                         long pts = System.nanoTime() / 1000L - ptsBase;
-                        aenc.queueInputBuffer(idx, 0, n, pts, 0);
+                        enc.queueInputBuffer(idx, 0, n, pts, 0);
                     } else {
-                        aenc.queueInputBuffer(idx, 0, 0, 0, 0);
+                        enc.queueInputBuffer(idx, 0, 0, 0, 0);
                     }
                 }
-                int oi = aenc.dequeueOutputBuffer(info, 0);
+                int oi = enc.dequeueOutputBuffer(info, 0);
                 while (oi >= 0) {
-                    ByteBuffer ob = aenc.getOutputBuffer(oi);
+                    ByteBuffer ob = enc.getOutputBuffer(oi);
                     if (ob != null && info.size > 0
                             && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
                         ob.position(info.offset);
@@ -782,8 +800,8 @@ public class CamPipeline {
                         if (firstAudioPts < 0) firstAudioPts = info.presentationTimeUs;
                         publisher.sendAudio(frame, info.presentationTimeUs - firstAudioPts);
                     }
-                    aenc.releaseOutputBuffer(oi, false);
-                    oi = aenc.dequeueOutputBuffer(info, 0);
+                    enc.releaseOutputBuffer(oi, false);
+                    oi = enc.dequeueOutputBuffer(info, 0);
                 }
             } catch (Throwable t) {
                 if (running) android.util.Log.e(TAG, "audio pump error", t);
@@ -812,24 +830,29 @@ public class CamPipeline {
 
         cm.openCamera(id, new CameraDevice.StateCallback() {
             @Override public void onOpened(CameraDevice d) {
+                if (!running) {   // stop 已发生：别把相机重新接回来
+                    try { d.close(); } catch (Throwable ignored) { }
+                    return;
+                }
                 device = d;
                 android.util.Log.i(TAG, "camera opened " + id);
                 createSession(fpsRange);
             }
             @Override public void onDisconnected(CameraDevice d) {
-                d.close();
-                device = null;
-                fail("相机被占用");
+                try { d.close(); } catch (Throwable ignored) { }
+                if (device == d) device = null;
+                if (running) fail("相机被占用");
             }
             @Override public void onError(CameraDevice d, int code) {
-                d.close();
-                device = null;
-                fail("相机打开失败 code=" + code);
+                try { d.close(); } catch (Throwable ignored) { }
+                if (device == d) device = null;
+                if (running) fail("相机打开失败 code=" + code);
             }
         }, camHandler);
     }
 
     private void createSession(final Range<Integer> fpsRange) {
+        if (!running) return;   // 已 stop：别在已关闭的相机上建会话
         this.fpsRangeCache = fpsRange;
         final int gen = sessionGen;
         try {
@@ -900,27 +923,69 @@ public class CamPipeline {
 
     public void stop() {
         running = false;
+        vencActive = false;
         sessionGen++;
         previewOnly = false;
         previewEnabled = false;
-        try { if (session != null) session.close(); } catch (Throwable ignored) { }
-        session = null;
-        try { if (device != null) device.close(); } catch (Throwable ignored) { }
-        device = null;
-        try { if (reader != null) reader.close(); } catch (Throwable ignored) { }
-        reader = null;
-        try { if (record != null) { record.stop(); record.release(); } } catch (Throwable ignored) { }
-        record = null;
-        try { if (aenc != null) { aenc.stop(); aenc.release(); } } catch (Throwable ignored) { }
-        aenc = null;
-        try { if (venc != null) { venc.stop(); venc.release(); } } catch (Throwable ignored) { }
-        venc = null;
-        try { if (publisher != null) publisher.disconnect(); } catch (Throwable ignored) { }
-        publisher = null;
-        try { if (camThread != null) camThread.quitSafely(); } catch (Throwable ignored) { }
+
+        // 1) 先让相机回调线程（帧回调/会话回调都在它上面）停止收活
+        final Thread self = Thread.currentThread();
+        final HandlerThread ct = camThread;
         camThread = null;
         camHandler = null;
+        if (ct != null) {
+            try { ct.quitSafely(); } catch (Throwable ignored) { }
+        }
+
+        // 2) 通知编码/音频线程退出，并在有限时间内等它们离开（不在 camThread 自身上 join 自己）
+        final Thread dt = drainThread;
+        drainThread = null;
+        final Thread at = audioThread;
+        audioThread = null;
+        // 音频线程可能正阻塞在 record.read()：先 stop 录音打断它（release 留到线程退出后）
+        try {
+            if (record != null && record.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) record.stop();
+        } catch (Throwable ignored) { }
+        final long deadline = System.currentTimeMillis() + 350L;
+        joinBounded(dt, self, deadline);
+        joinBounded(at, self, deadline);
+        joinBounded(ct, self, deadline);
+
+        // 3) 线程已尽力停下（或 stop 就发生在 camThread 上），再释放 codec/相机/RTMP；
+        //    字段先置空，万一有漏网的晚到回调也只会看到 null 而直接跳过
+        final CameraCaptureSession ss = session;
+        session = null;
+        try { if (ss != null) ss.close(); } catch (Throwable ignored) { }
+        final CameraDevice dev = device;
+        device = null;
+        try { if (dev != null) dev.close(); } catch (Throwable ignored) { }
+        final ImageReader rd = reader;
+        reader = null;
+        try { if (rd != null) rd.close(); } catch (Throwable ignored) { }
+        final AudioRecord rec = record;
+        record = null;
+        try { if (rec != null) rec.stop(); } catch (Throwable ignored) { }
+        try { if (rec != null) rec.release(); } catch (Throwable ignored) { }
+        final MediaCodec a = aenc;
+        aenc = null;
+        try { if (a != null) a.stop(); } catch (Throwable ignored) { }
+        try { if (a != null) a.release(); } catch (Throwable ignored) { }
+        final MediaCodec v = venc;
+        venc = null;
+        try { if (v != null) v.stop(); } catch (Throwable ignored) { }
+        try { if (v != null) v.release(); } catch (Throwable ignored) { }
+        final RtmpPublisher pub = publisher;
+        publisher = null;
+        try { if (pub != null) pub.disconnect(); } catch (Throwable ignored) { }
         listener.onState("已停止", "");
+    }
+
+    /** 有限等待线程退出：跳过自己（在 camThread 上调用 stop 时不能 join 自己），总预算由 deadline 控制 */
+    private static void joinBounded(Thread t, Thread self, long deadline) {
+        if (t == null || t == self) return;
+        long left = deadline - System.currentTimeMillis();
+        if (left <= 0) return;
+        try { t.join(Math.min(left, 150L)); } catch (InterruptedException ignored) { }
     }
 
     // ---------- H264 工具（与 H264Encoder 同一套：解码端按 AnnexB 解析） ----------

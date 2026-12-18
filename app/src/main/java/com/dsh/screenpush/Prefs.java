@@ -213,7 +213,7 @@ public class Prefs {
         sp(c).edit().putString(K_SERIAL, s == null ? "" : s.trim()).apply();
     }
 
-    public static List<Target> targets(Context c) {
+    public static synchronized List<Target> targets(Context c) {
         List<Target> out = new ArrayList<>();
         String raw = sp(c).getString(K_TARGETS, "");
         if (raw == null || raw.isEmpty()) return out;
@@ -227,14 +227,22 @@ public class Prefs {
         return out;
     }
 
-    public static void saveTargets(Context c, List<Target> list) {
+    public static synchronized void saveTargets(Context c, List<Target> list) {
         JSONArray arr = new JSONArray();
-        for (Target t : list) arr.put(t.toJson());
+        // 全局唯一化：无论如何写入，最多只保留一个 autoStart（先出现的保留）
+        boolean seenAuto = false;
+        for (Target t : list) {
+            if (t.autoStart) {
+                if (seenAuto) t.autoStart = false;
+                else seenAuto = true;
+            }
+            arr.put(t.toJson());
+        }
         sp(c).edit().putString(K_TARGETS, arr.toString()).apply();
     }
 
     /** 首次启动塞一个默认目标 */
-    public static void ensureDefault(Context c) {
+    public static synchronized void ensureDefault(Context c) {
         if (!targets(c).isEmpty()) return;
         Target a = new Target();
         a.id = "t1";
@@ -257,7 +265,7 @@ public class Prefs {
         sp(c).edit().putString(K_CURRENT, id).apply();
     }
 
-    public static Target current(Context c) {
+    public static synchronized Target current(Context c) {
         ensureDefault(c);
         List<Target> l = targets(c);
         String cid = currentId(c);
@@ -270,7 +278,7 @@ public class Prefs {
     }
 
     /** 新增或按 id 覆盖 */
-    public static void upsert(Context c, Target t) {
+    public static synchronized void upsert(Context c, Target t) {
         List<Target> l = targets(c);
         if (t.id == null || t.id.isEmpty()) t.id = String.valueOf(System.currentTimeMillis());
         boolean hit = false;
@@ -278,11 +286,28 @@ public class Prefs {
             if (l.get(i).id.equals(t.id)) { l.set(i, t); hit = true; break; }
         }
         if (!hit) l.add(t);
+        // 打开 autoStart 时，其它目标的 autoStart 一律关掉（全局唯一）
+        if (t.autoStart) {
+            for (Target x : l) if (!x.id.equals(t.id)) x.autoStart = false;
+        }
         saveTargets(c, l);
         if (currentId(c) == null || currentId(c).isEmpty()) setCurrentId(c, t.id);
     }
 
-    public static void remove(Context c, String id) {
+    /** 把指定目标设为/取消「开机自启」；设为 on 时其它目标自动关闭（全局唯一） */
+    public static synchronized void setAutoStart(Context c, String id, boolean on) {
+        if (id == null || id.isEmpty()) return;
+        List<Target> l = targets(c);
+        boolean hit = false;
+        for (Target t : l) if (t.id.equals(id)) { t.autoStart = on; hit = true; }
+        if (!hit) return;
+        if (on) {
+            for (Target t : l) if (!t.id.equals(id)) t.autoStart = false;
+        }
+        saveTargets(c, l);
+    }
+
+    public static synchronized void remove(Context c, String id) {
         List<Target> l = targets(c);
         for (int i = 0; i < l.size(); i++) {
             if (l.get(i).id.equals(id)) { l.remove(i); break; }
@@ -294,7 +319,7 @@ public class Prefs {
     }
 
     /** 开机要自动推流的目标（最多一个：第一个开了自启的） */
-    public static Target autoStartTarget(Context c) {
+    public static synchronized Target autoStartTarget(Context c) {
         for (Target t : targets(c)) if (t.autoStart) return t;
         return null;
     }

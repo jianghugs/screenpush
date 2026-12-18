@@ -1,0 +1,85 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>移动快捷 · 手机集群</title>
+<link rel="stylesheet" href="/static/app.css">
+<style>
+/* ===== 移动快捷页 /m：大按钮、卡片、安全区；只复用主题变量，不依赖 JS ===== */
+.mpage{font-size:15px;min-height:100vh}
+.mpage header.mhead{display:flex;align-items:center;gap:10px;padding:13px 16px;padding-top:calc(13px + env(safe-area-inset-top,0px));position:sticky;top:0;z-index:10;flex-wrap:wrap;background:color-mix(in srgb,var(--bg) 94%,transparent)}
+.mpage .mwho{margin-left:auto;display:flex;align-items:center;gap:6px;font:11.5px var(--mono);color:var(--dim);border-left:1px solid var(--line);padding-left:10px}
+.mpage .mwho b{color:var(--fg)}
+.mpage .mnav{display:flex;gap:8px;flex-wrap:wrap;max-width:860px;margin:0 auto;padding:12px 16px 2px}
+.mpage .mnavbtn{flex:1 1 110px;display:flex;align-items:center;justify-content:center;min-height:48px;padding:8px 12px;border:1px solid color-mix(in srgb,var(--acc) 34%,var(--line));border-radius:13px;background:var(--panel);color:var(--fg);font-size:14.5px;font-weight:600;text-align:center;text-decoration:none;box-shadow:inset 0 1px 0 color-mix(in srgb,var(--fg) 5%,transparent)}
+.mpage .mnavbtn:hover{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 14%,var(--panel))}
+.mpage main.mmain{max-width:860px;margin:0 auto;padding:12px 16px calc(30px + env(safe-area-inset-bottom,0px))}
+.mpage .mflash{display:flex;align-items:center;gap:8px;margin:0 0 12px;padding:11px 13px;border:1px solid color-mix(in srgb,var(--ok) 42%,var(--line));border-radius:11px;background:color-mix(in srgb,var(--ok) 12%,var(--panel));font-size:13.5px;color:var(--fg)}
+.mpage .mflash.err{border-color:color-mix(in srgb,var(--bad) 45%,var(--line));background:color-mix(in srgb,var(--bad) 12%,var(--panel))}
+.mpage .msec{background:var(--panel);border:1px solid var(--line);border-radius:15px;margin:0 0 14px;overflow:hidden;box-shadow:inset 0 1px 0 color-mix(in srgb,var(--fg) 4%,transparent),0 18px 40px -34px #000}
+.mpage .msec>h2{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0;padding:13px 15px;font-size:14.5px;font-weight:600;color:var(--fg);border-bottom:1px solid var(--line2);background:linear-gradient(180deg,color-mix(in srgb,var(--fg) 3%,transparent),transparent)}
+.mpage .mcnt{display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:21px;padding:0 8px;border-radius:11px;border:1px solid var(--line);background:var(--panel2);font:600 11.5px var(--mono);color:var(--dim)}
+.mpage .mcnt.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 30%,var(--bg));background:color-mix(in srgb,var(--warn) 10%,var(--bg))}
+.mpage .mlist{display:flex;flex-direction:column}
+.mpage .mcard-item{padding:13px 15px;border-top:1px solid var(--line2)}
+.mpage .mcard-item:first-child{border-top:0}
+.mpage .mcard-item.ac-bad{box-shadow:inset 3px 0 0 var(--bad)}
+.mpage .mcard-item.ac-warn{box-shadow:inset 3px 0 0 var(--warn)}
+.mpage .mcard-item.ac-off{box-shadow:inset 3px 0 0 var(--dim2)}
+.mpage .mihead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:7px}
+.mpage .miname{font-size:15.5px;font-weight:600;color:var(--fg);overflow-wrap:anywhere;text-decoration:none}
+.mpage a.miname:hover{color:var(--acc)}
+.mpage .mmeta{display:grid;grid-template-columns:1fr;gap:3px;margin:0 0 11px}
+.mpage .mmeta>div{display:flex;gap:8px;font-size:13px;line-height:1.55}
+.mpage .mmeta dt{flex:0 0 62px;color:var(--dim2);font:11.5px var(--mono);padding-top:1px}
+.mpage .mmeta dd{margin:0;min-width:0;overflow-wrap:anywhere;color:var(--fg)}
+.mpage .mdim{color:var(--dim2);font-size:12px}
+.mpage .mpill{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;border:1px solid var(--line);background:var(--panel2);font:600 11px var(--mono);color:var(--dim);white-space:nowrap}
+.mpage .mpill.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 38%,var(--bg));background:color-mix(in srgb,var(--ok) 12%,var(--bg))}
+.mpage .mpill.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 34%,var(--bg));background:color-mix(in srgb,var(--warn) 12%,var(--bg))}
+.mpage .mpill.bad{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 36%,var(--bg));background:color-mix(in srgb,var(--bad) 12%,var(--bg))}
+.mpage .mpill.off{color:var(--dim2)}
+.mpage .mops{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.mpage .mops .mform{display:flex;gap:7px;flex-wrap:wrap;align-items:center;margin:0}
+.mpage .mops .mform.appf{flex:1 1 100%}
+.mpage .mgsel{display:flex;align-items:center;gap:6px;flex:1 1 170px;min-width:0;font:11.5px var(--mono);color:var(--dim)}
+.mpage .mgsel span{white-space:nowrap}
+.mpage .mgsel select{flex:1;min-width:0;width:auto;height:44px;padding:6px 8px;font-size:14px}
+.mpage .mbtn{display:inline-flex;align-items:center;justify-content:center;min-height:46px;padding:8px 20px;border-radius:12px;font-size:15px;font-weight:600;cursor:pointer;flex:1 1 auto;white-space:nowrap}
+.mpage .mbtn.primary{background:color-mix(in srgb,var(--acc) 30%,var(--bg));border-color:color-mix(in srgb,var(--acc) 52%,var(--bg));color:var(--fg)}
+.mpage .mbtn.primary:hover{background:color-mix(in srgb,var(--acc) 38%,var(--bg))}
+.mpage .mbtn.bad{background:color-mix(in srgb,var(--bad) 14%,var(--bg));border-color:color-mix(in srgb,var(--bad) 30%,var(--bg));color:color-mix(in srgb,var(--bad) 65%,var(--fg))}
+.mpage .mbtn.bad:hover{background:color-mix(in srgb,var(--bad) 22%,var(--bg))}
+.mpage .mreasonrow{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 8px}
+.mpage .mreason{display:inline-flex;align-items:center;padding:3px 9px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);font:11.5px var(--mono);color:var(--dim)}
+.mpage .mreason.bad{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 36%,var(--bg));background:color-mix(in srgb,var(--bad) 10%,var(--bg))}
+.mpage .mreason.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 32%,var(--bg));background:color-mix(in srgb,var(--warn) 10%,var(--bg))}
+.mpage .mreason.off{color:var(--dim2)}
+.mpage .mameta{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.mpage .mdetail{margin-left:auto;color:var(--acc);font-size:13px;font-weight:600;white-space:nowrap}
+.mpage .mempty{padding:18px 15px;color:var(--dim2);font-size:13px;line-height:1.7}
+.mpage .mempty a{color:var(--acc)}
+.mpage .mfoot{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 2px 0;font:11.5px var(--mono);color:var(--dim2)}
+.mpage .mlogout{margin-left:auto;display:inline}
+.mpage .mlinkbtn{background:none;border:0;padding:6px 0;color:var(--bad);font:inherit;cursor:pointer;box-shadow:none}
+.mpage .mlinkbtn:hover{color:var(--fg);background:none;transform:none}
+@media (min-width:720px){
+  .mpage .mmeta{grid-template-columns:1fr 1fr;column-gap:18px}
+  .mpage .mcard-item{padding:15px 17px}
+}
+</style></head>
+<body class="mpage">
+<header class="mhead"><h1>移动快捷</h1><span class="mwho"><b>{{USER}}</b><span>{{ROLE}}</span></span></header>
+<nav class="mnav" aria-label="快捷入口">{{TOPNAV}}</nav>
+<main class="mmain">
+{{FLASH}}
+<section class="msec" aria-labelledby="mh-pend">
+<h2 id="mh-pend">待认证设备 <span class="mcnt warn">{{PEND_N}}</span> {{PEND_MORE}}</h2>
+<div class="mlist">{{PENDING}}</div>
+</section>
+<section class="msec" aria-labelledby="mh-alert">
+<h2 id="mh-alert">需关注告警 <span class="mcnt">{{ALERT_N}}</span> <span class="mdim">前 10 条</span></h2>
+<div class="mlist">{{ALERTS}}</div>
+</section>
+<div class="mfoot"><span>手机快捷页 · /m · 无需 JS</span><a href="/me">改密</a>
+<form class="mlogout" method="post" action="/logout"><input type="hidden" name="csrf" value="{{CSRF}}"><button type="submit" class="mlinkbtn">退出登录</button></form></div>
+</main>
+</body></html>

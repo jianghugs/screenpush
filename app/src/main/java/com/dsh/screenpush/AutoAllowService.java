@@ -24,10 +24,13 @@ public class AutoAllowService extends AccessibilityService {
 
     private long lastTryMs = 0L;
 
-    private static final String[] ALLOW = {"允许", "确定", "同意", "确认", "始终允许", "allow", "ok"};
-    private static final String[] DENY_TEXT = {"撤销", "撤消", "停用", "删除", "重置", "拒绝", "取消授权", "revoke", "deny", "cancel", "disable"};
+    /** 只认 USB 调试授权弹窗里的精确按钮词（不再匹配通用的「确定/同意/确认」） */
+    private static final String[] ALLOW = {"允许", "始终允许", "始终允许使用这台计算机进行调试", "allow", "always allow", "always allow from this computer"};
+    private static final String[] DENY_TEXT = {"撤销", "撤消", "停用", "删除", "重置", "拒绝", "取消授权", "不允许", "revoke", "deny", "cancel", "disable"};
     private static final String[] NEED_TEXT = {"指纹", "rsa", "允许 usb 调试", "allow usb debugging", "always allow"};
-    private static final String[] BLOCK = {"撤销", "撤消", "取消", "拒绝", "停用", "deny", "cancel", "revoke"};
+    private static final String[] BLOCK = {"撤销", "撤消", "取消", "拒绝", "停用", "不允许", "禁止", "deny", "cancel", "revoke", "don't allow", "dont allow"};
+    /** 只有系统 UI / 系统本身的窗口才可能是 USB 调试授权弹窗 */
+    private static final String[] PKG_WHITELIST = {"com.android.systemui", "android"};
 
     public static boolean isConnected() { return connected; }
 
@@ -63,6 +66,13 @@ public class AutoAllowService extends AccessibilityService {
         int type = ev.getEventType();
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                 && type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return;
+        // 双保险：XML 里也有 packageNames 白名单，这里再拦一次，避免任意 App 的「允许」被点
+        String pkg = ev.getPackageName() == null ? "" : ev.getPackageName().toString();
+        boolean pkgOk = false;
+        for (int i = 0; i < PKG_WHITELIST.length; i++) {
+            if (PKG_WHITELIST[i].equals(pkg)) { pkgOk = true; break; }
+        }
+        if (!pkgOk) return;
         long now = System.currentTimeMillis();
         if (now - lastTryMs < 350) return;
         lastTryMs = now;
@@ -128,7 +138,6 @@ public class AutoAllowService extends AccessibilityService {
         }
         for (int i = 0; i < ALLOW.length; i++) {
             if (low.equals(ALLOW[i])) return true;
-            if (s.length() <= 6 && low.contains(ALLOW[i])) return true;
         }
         return false;
     }

@@ -15,10 +15,8 @@ public class BootReceiver extends BroadcastReceiver {
     @Override public void onReceive(Context c, Intent intent) {
         String a = intent == null ? null : intent.getAction();
         if (a == null) return;
-        boolean boot = Intent.ACTION_BOOT_COMPLETED.equals(a)
-                || "android.intent.action.QUICKBOOT_POWERON".equals(a)
-                || "android.intent.action.LOCKED_BOOT_COMPLETED".equals(a);
-        if (!boot) return;
+        // 只认系统保护的 BOOT_COMPLETED（第三方 App 无法伪造发送）；不再接 QUICKBOOT_POWERON / LOCKED_BOOT_COMPLETED
+        if (!Intent.ACTION_BOOT_COMPLETED.equals(a)) return;
 
         try {
             ApiServer.start(c);

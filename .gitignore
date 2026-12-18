@@ -26,3 +26,11 @@ keystore.properties
 
 # Windows/MSYS 控制台设备名，勿提交
 CON
+
+# Python / 本地运行产物
+__pycache__/
+*.pyc
+mcp/bridge-watch.log
+mcp/bridge-watch.out
+server/.agent_staging/
+unslop-mockup/

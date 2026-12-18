@@ -13,7 +13,7 @@ import android.util.Log;
  *   · 起跑取用户设定值的 60%，先保证稳
  *   · 连续 4 拍（20 秒）实测 ≥ 目标 90% 且没重连 → 升 15%
  *   · 一旦重连 → 立刻砍到 60%，并把这个档位记成「撞过的墙」，以后不再往上探
- *   · 全程限制在 2000–16000 kbps
+ *   · 上限 = 用户设定值（不超过 16000 kbps）；下限 = min(2000, 起跑值)，不会把极低配置抬高
  *
  * 为什么不看「实测低于目标就降」：静止画面 VBR 本来就只有目标的 20%，
  * 按那个判据会一直往下掉，一动起来就糊。
@@ -27,6 +27,8 @@ public class AdaptiveController {
 
     private final Sink sink;
     private final int hardMax;
+    /** 本实例的下限：min(MIN_KBPS, 起跑值)，保证不会把低于 2000 的用户配置抬上去 */
+    private final int floorKbps;
     private final long startMs = System.currentTimeMillis();
 
     private int cur;
@@ -37,9 +39,18 @@ public class AdaptiveController {
 
     public AdaptiveController(int userKbps, int maxKbps, Sink sink) {
         this.sink = sink;
-        this.hardMax = Math.max(MIN_KBPS, Math.min(MAX_KBPS, maxKbps));
+        this.hardMax = Math.max(1, Math.min(MAX_KBPS, maxKbps));
         int start = userKbps * 60 / 100;
-        this.cur = Math.max(MIN_KBPS, Math.min(this.hardMax, start));
+        this.floorKbps = Math.min(MIN_KBPS, Math.max(1, Math.min(this.hardMax, start)));
+        this.cur = Math.max(this.floorKbps, Math.min(this.hardMax, start));
+    }
+
+    /** 慢启动值：用户设定值的 60%，夹在 [floor, hardMax] 内；起播编码码率应与它一致 */
+    public static int slowStartKbps(int userKbps) {
+        int max = Math.max(500, Math.min(userKbps, MAX_KBPS));
+        int start = Math.max(1, userKbps * 60 / 100);
+        int floor = Math.min(MIN_KBPS, Math.max(1, Math.min(max, start)));
+        return Math.max(floor, Math.min(max, start));
     }
 
     public int current() { return cur; }
@@ -75,14 +86,14 @@ public class AdaptiveController {
     }
 
     private void markWall() {
-        int ceil = Math.max(MIN_KBPS, cur * 85 / 100);
+        int ceil = Math.max(floorKbps, cur * 85 / 100);
         if (ceil < failCeil) {
             failCeil = ceil;
             Log.i("DshScreen", "[adapt] 撞墙 ceil=" + failCeil);
         }
         downs++;
         fullTicks = 0;
-        apply(Math.max(MIN_KBPS, cur * 60 / 100));
+        apply(Math.max(floorKbps, cur * 60 / 100));
     }
 
     private void up() {
@@ -91,7 +102,7 @@ public class AdaptiveController {
     }
 
     private void apply(int kbps) {
-        int v = Math.max(MIN_KBPS, Math.min(MAX_KBPS, (kbps / 100) * 100));
+        int v = Math.max(floorKbps, Math.min(hardMax, (kbps / 100) * 100));
         if (v == cur) return;
         Log.i("DshScreen", "[adapt] " + cur + " -> " + v + " kbps (ups=" + ups + " downs=" + downs + ")");
         cur = v;

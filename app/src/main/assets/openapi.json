@@ -2,8 +2,8 @@
   "openapi": "3.0.3",
   "info": {
     "title": "屏幕推流器 内置接口",
-    "version": "3.2",
-    "description": "App 内置 HTTP 接口，无鉴权，局域网可直连。可远程启动/停止推流、读写配置与目标。录屏授权 token 需在手机上人工授权一次。"
+    "version": "4.4",
+    "description": "App 内置 HTTP 接口，无鉴权，局域网可直连。可远程启动/停止推流、读写配置与目标。录屏授权 token 需在手机上人工授权一次。v4.4 起：带 Origin 或非顶层导航 Sec-Fetch-Site 的浏览器请求返回 403；POST/PUT 带请求体必须 Content-Type: application/json（否则 415）；请求体上限 64KB（超限 413）；参数非法 400 bad_param；/fleet 远程写仅限本机回环（adb forward）。"
   },
   "servers": [
     {
@@ -54,7 +54,16 @@
             "description": "need_projection_consent（录屏未授权）或 need_foreground（摄像头源需前台操作）"
           },
           "400": {
-            "description": "参数错误"
+            "description": "参数错误（bad_param / invalid_json / need_projection_consent 之外的业务错误）"
+          },
+          "403": {
+            "description": "cross_site_blocked（浏览器来源）"
+          },
+          "413": {
+            "description": "payload_too_large（请求体超过 65536 字节）"
+          },
+          "415": {
+            "description": "unsupported_media_type（Content-Type 不是 application/json）"
           }
         }
       }
@@ -174,6 +183,61 @@
         "responses": {
           "200": {
             "description": "版本"
+          },
+          "405": {
+            "description": "method_not_allowed（仅支持 GET）"
+          }
+        }
+      }
+    },
+    "/api/v1/fleet": {
+      "get": {
+        "summary": "集群上报状态",
+        "responses": {
+          "200": {
+            "description": "状态（state / lastReportMs / lastError / deviceId / url / reportSec / region / hasToken / config / lastMetrics 等）"
+          }
+        }
+      },
+      "put": {
+        "summary": "配置集群地址/密钥/区域/上报间隔（默认仅限本机回环：adb forward 后访问 127.0.0.1）",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "url": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "region": {
+                    "type": "string"
+                  },
+                  "reportSec": {
+                    "type": "integer"
+                  },
+                  "resetToken": {
+                    "type": "boolean",
+                    "description": "true 时清空令牌并重新注册（401 不会自动重注册）"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "已保存"
+          },
+          "403": {
+            "description": "fleet_write_restricted（非本机回环来源）"
+          },
+          "415": {
+            "description": "unsupported_media_type"
           }
         }
       }
@@ -264,16 +328,23 @@
             "type": "integer",
             "enum": [
               720,
-              1080
-            ]
+              1080,
+              1440
+            ],
+            "description": "分辨率短边像素（长边按屏幕比例推算）"
           },
           "fps": {
             "type": "integer",
+            "minimum": 1,
+            "maximum": 60,
             "example": 30
           },
           "bitrate": {
             "type": "integer",
-            "example": 4500
+            "minimum": 100,
+            "maximum": 40000,
+            "example": 8000,
+            "description": "kbps；默认沿用当前目标配置（出厂 8000）"
           },
           "audio": {
             "type": "string",

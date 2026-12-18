@@ -3,6 +3,7 @@ ENV PYTHONUNBUFFERED=1 TZ=Asia/Shanghai DATA_DIR=/data PORT=8093
 WORKDIR /app
 COPY app.py ./
 COPY templates ./templates
+COPY vendor ./vendor
 RUN useradd -r -u 10001 fleet && mkdir -p /data && chown -R 10001:10001 /data /app
 USER 10001
 EXPOSE 8093

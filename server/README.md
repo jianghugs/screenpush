@@ -10,16 +10,20 @@
 ```
 server/
   app.py               # 全部服务端逻辑（路由/鉴权/数据库/页面渲染）
+  vendor/segno/        # 内置的纯 Python QR 生成库 segno 1.6.6（BSD-3-Clause，见 vendor/segno/LICENSE）
   Dockerfile           # python:3.12-slim，非 root uid 10001，HEALTHCHECK /healthz
   docker-compose.yml   # 8093:8093，数据卷 ./data（线上为 /opt/fleet/data）
-  templates/           # 登录/看板/设备/下发/分组/模板/用户/日志 页面 + app.css
+  .dockerignore        # 构建上下文（server/）排除 *.bak-* / __pycache__ / .agent_staging / data
+  templates/           # 页面模板 + app.css：login / dashboard / devices / device_detail / dispatch /
+                       #   groups / templates / audit / users / me / mcp / mobile（/m）/ dl（/dl）/
+                       #   confirm.html（破坏性操作的服务端确认页）、deny.html（403 无权限页）
 ```
 
 ## 部署
 
 ```bash
 # 1. 把本目录拷到目标机器
-mkdir -p /opt/fleet && cp -r server/* /opt/fleet/ && cd /opt/fleet
+mkdir -p /opt/fleet && cp -a server/. /opt/fleet/ && cd /opt/fleet
 
 # 2. 起服务（首次会自动建库并生成管理员）
 docker compose up -d --build
@@ -29,7 +33,7 @@ cat /opt/fleet/data/bootstrap-admin.txt
 ```
 
 首次启动会创建管理员 `admin`（用户名可用 `ADMIN_USER` 改），密码取 `ADMIN_PASSWORD`，未设置则随机生成并写入
-`data/bootstrap-admin.txt`（权限 0600）。该账号带 `must_change=1`，首次登录会被强制跳到 `/me` 改密码。
+`data/bootstrap-admin.txt`（权限 0600）。该账号带 `must_change=1`，首次登录会被强制跳到 `/me` 改密码；改密成功后该文件会自动删除。
 
 ### 环境变量
 
@@ -39,8 +43,9 @@ cat /opt/fleet/data/bootstrap-admin.txt
 | `PORT` | `8093` | 监听端口 |
 | `ADMIN_USER` | `admin` | 初始管理员用户名 |
 | `ADMIN_PASSWORD` | 随机 14 位 | 初始管理员密码；不设则随机并写文件 |
+| `TRUSTED_PROXIES` | 空（仅回环） | 逗号分隔的代理 IP/CIDR；只有来自这些地址的请求才采信 `CF-Connecting-IP` / `X-Forwarded-For`。当前 compose 配 `192.168.0.59,127.0.0.1,::1` |
 
-数据全部落在 `DATA_DIR` 下的 `fleet.db`，备份只需备份该目录。
+数据全部落在 `DATA_DIR` 下的 `fleet.db`；启动时会自动做一份 `DATA_DIR/backups/fleet-<时间>.db`（保留最近 7 份）。
 
 ## 公网入口
 
@@ -55,9 +60,10 @@ cat /opt/fleet/data/bootstrap-admin.txt
 | `operator` 运维 | 查看 / 下发 / 批准 / 操作日志 |
 | `viewer` 只读 | 查看 |
 
-- 密码 `scrypt`(n=32768,r=8,p=1) 加盐存储；会话 Cookie `__Host-fleet`（Secure + HttpOnly + SameSite=Lax），
+- 密码 `scrypt`(n=32768,r=8,p=1) 加盐存储；会话 Cookie：HTTPS 下用 `__Host-fleet`（Secure + HttpOnly + SameSite=Lax），
+  明文 HTTP（局域网直连）下浏览器会拒收 `__Host-` 前缀，自动回退为普通 Cookie `fleet`（HttpOnly + SameSite=Lax，无 Secure）；
   服务端只存 sid 的 sha256，默认 12 小时、勾「保持登录」7 天。
-- 每会话 CSRF token，所有 POST 表单校验；连续 5 次失败（按 IP 或用户名）锁定 15 分钟。
+- 每会话 CSRF token，所有 POST 表单校验；同一 IP + 同一账号 15 分钟内连续失败 5 次锁定 15 分钟。
 - 安全头：CSP(`script-src 'none'`)、HSTS、X-Frame-Options DENY、nosniff、Referrer-Policy、noindex。
 - 所有写操作进 `audit` 表（操作人 / 动作 / 对象 / 明细 / 结果 / IP），页面不可编辑不可删除。
 
@@ -66,19 +72,90 @@ cat /opt/fleet/data/bootstrap-admin.txt
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/login` `/healthz` | 登录页、健康检查 |
-| GET | `/` `/?g=<gid>` | 负载总览（按分组过滤） |
-| GET | `/devices` | 待认证 + 已认证设备，手填名称/序列号与分组 |
-| GET | `/dispatch` | 全局默认下发 + 按模板一键下发 |
+| GET | `/` `/?g=<gid>` | 负载总览（按分组过滤）；`?auto=30|60|120` 自动刷新；含按每台设备生效阈值（cpu_limit/temp_limit/battery_stop）计算的告警与「近 24h 集群趋势」。需关注每项有「确认 / 静默 1h / 静默 24h」（POST `/alerts/ack`）；卡片底部是告警 Webhook 设置（仅 token 权限可改，可发送测试） |
+| GET | `/devices` | 待认证 + 已认证设备，手填 ADB 序列号/备注与分组；已认证行操作列：保存（具备 `approve` 权限）；吊销 / 删除（仅具备 `token` 权限，POST `/devices/delete` 先出确认页）；机型下显示 APK 版本 / 重连；`?fver=old|latest` 筛 APK（以当前 APK 版本为准）；`?auto=30|60|120` 自动刷新（保留筛选/排序）。底部「安装包下载」卡含当前版本信息、版本列表、上传新版本表单（仅 `token`）、`/m` 与下载链接二维码；另有一张「APK 版本分布」小表（已认证设备按 `app_ver` 分组计数/占比/旧版合计，可点进 `/devices?fver=old`） |
+| GET | `/m` | 移动快捷页（登录 + `view` 即可；未登录跳 `/login`）：待认证设备卡片（最多 20，含设备号/机型/ADB 名称/备注 + 批准（可选分组）/拒绝）、需关注告警前 10 条（设备名/原因/数值/状态，链接设备详情）、顶部快捷入口（看板/设备/下发/APK 下载 `/dl`）；移动端 CSS（大按钮/安全区/主题变量），不依赖 JS |
+| GET | `/dl` | 凭下载码进入的 APK 下载页（手机友好；`?k=<下载码>` 校验通过后给出带码的 `/push.apk?k=` 链接；已登录且有 `approve`/`token` 权限直接给链接；错误下载码按 `/push.apk` 同款限速） |
+| GET | `/devices.csv` | 按当前筛选（含 `fver`）导出设备清单 CSV（UTF-8 BOM，最多 5000 行；含 APK 版本/重连/自适应列） |
+| GET | `/device?id=<device_id>` | 设备详情：指标、近 24h 趋势、当前生效配置及来源、配置层级、最近事件（需 audit 权限）；可清除单设备覆盖，也可直接编辑分组/ADB 序列号/备注，具备 `token` 权限时还有「删除设备」按钮；`?auto=30|60|120` 自动刷新 |
+| GET | `/dispatch` | 按模板下发：选模板后勾分组（批量）/ 勾单台或多台设备 |
 | GET | `/groups` `/templates` | 分组管理、配置模板管理 |
-| GET | `/audit` `/users` `/me` | 操作日志、用户管理、改密 |
-| GET | `/push.apk?k=<下载码>` | 客户端 APK 下载（下载码在设备页显示） |
+| GET | `/audit` `/users` `/me` | 操作日志（`?q=` 对操作人/动作/对象/内容/IP 模糊搜索）、用户管理、改密 |
+| GET | `/audit.csv` | 按当前筛选（含 `q` 关键词）导出操作日志 CSV（UTF-8 BOM，最多 5000 行） |
+| GET | `/theme?t=<主题>&next=<路径>` | 切换界面配色（`THEMES` 共 10 套：墨金 obsidian / 深海蓝 navy / 松石绿 forest / 暮光紫 plum / 玫瑰 rose / 极光 aurora / 石墨 graphite / 霞光 sunset / 晨雾 paper / 海盐 mist；默认 `mist`，Cookie 记住一年） |
+| GET | `/push.apk?k=<下载码>` | 客户端 APK 下载（下载码在设备页显示；登录会话或 `k` 二选一）。返回 `settings.dl_apk_current` 指向的当前版本；支持 Range / ETag / 304；下载成功写审计（动作「下载 APK」，记版本/大小/方式/来源 IP/UA，不记下载码明文） |
+| GET | `/mcp` | MCP 接入页（登录后可见）：`/mcp-rpc` 配置片段、工具说明（5 个工具）、典型用法、权限边界；token 权限管理员另有「轮换 MCP 令牌」按钮 |
+| GET | `/api/v1/config` | 设备拉取当前生效配置（`Authorization: Bearer <设备令牌>`） |
+| GET | `/api/v1/mcp/ping` `/api/v1/mcp/devices` | MCP 辅助只读接口（`Authorization: Bearer <mcp-token>`） |
 | POST | `/login` `/logout` | 登录 / 退出 |
-| POST | `/devices/approve` `/devices/batch-approve` `/devices/reject` `/devices/revoke` `/devices/group` | 设备批准、批量批准归组、拒绝、吊销令牌、改分组与名称 |
-| POST | `/dispatch` `/dispatch/apply` | 保存全局默认；按模板下发到某分组或全部设备 |
-| POST | `/groups/save` `/groups/apply` `/groups/delete` | 分组增改、设分组默认模板、删除 |
-| POST | `/templates/save` `/templates/delete` | 模板增改删 |
+| POST | `/devices/approve` `/devices/batch-approve` `/devices/reject` `/devices/revoke` `/devices/delete` `/devices/group` | 设备批准、批量批准（可选统一归入分组；`group_id` 缺省/0 保留各自原分组）、拒绝（删待认证记录）、吊销（清令牌并退回待认证）、删除（永久删设备记录 + 单设备配置 + 历史，仅 `token` 权限；入口是设备页已认证行「删除」与设备详情页「删除设备」，先经确认页）、改分组/ADB 序列号/备注（带 old_name/old_note 旧值守卫，冲突返回「已被他人修改，请刷新」；ADB 序列号 ≤32 字符、备注 ≤120 字符，超长或含控制字符直接报错，不再静默截断） |
+| POST | `/devices/bulk-group` | 批量修改已认证设备分组（已选设备一起改，cfg_version+1） |
+| POST | `/devices/bulk-revoke` | 批量吊销已认证设备令牌（清 token、approved=0、state=revoked，退回待认证；仅管理员） |
+| POST | `/devices/rotate-dlkey` | 更换 APK 下载码（16 位 hex，旧下载链接立即失效） |
+| POST | `/devices/apk/upload` | 上传新的 APK 版本（仅 `token` 权限 + CSRF；`multipart/form-data`：`apk` 文件、`version`（如 4.5）、可选 `ver_code`、可选 `notes`）。**该路由单独放开大 body（≤256MB）并走专用流式 multipart 解析**（不整包进内存、不影响其它路由的 256KB 上限）；校验 ZIP 魔数 `PK\x03\x04`；保存为 `DATA/dl/versions/push-v<version>.apk`，写 `versions.json` 元数据（版本/大小/sha256/上传人/时间/ver_code/备注），自动设为当前版本并同步 `push.apk` 兼容入口，写审计（不含下载码） |
+| POST | `/devices/apk/switch` | 把版本列表里的某个版本设为当前（仅 `token`，走确认页 + CSRF；`file=push-v<版本>.apk`）；切换后 `/push.apk` 与旧链接立即返回该版本，写审计 |
+| POST | `/devices/apk/delete` | 删除一个旧版本（仅 `token`，走确认页 + CSRF）；当前版本不可删（服务端校验）；删除 `versions/<file>` 与 `versions.json` 记录，写审计 |
+| POST | `/devices/clear-cfg` | 清除某台设备的单设备覆盖（回退到分组模板 / 全局默认） |
+| POST | `/dispatch/apply` | 按模板下发：`group_ids`（可多个，设为组默认模板）+ `device_ids`（可多个，写单设备覆盖） |
+| POST | `/groups/save` `/groups/apply` `/groups/delete` `/groups/move` | 分组增改、设分组默认模板、删除、上移/下移排序（写 groups.sort） |
+| POST | `/templates/save` `/templates/delete` `/templates/default` `/templates/duplicate` | 模板增改删、保存全局默认（device_base）、复制模板 |
 | POST | `/users/create` `/users/role` `/users/resetpw` `/users/toggle` `/me/password` | 用户管理 |
+| POST | `/sessions/kick` | 踢下线（`users` 权限 + 确认页）：删除 sessions 行，对应 cookie 立即失效；禁止踢当前会话 |
+| POST | `/mcp/token/rotate` | 轮换 MCP 令牌（`token` 权限 + 确认页）：新 `token_urlsafe(32)` 覆盖 `DATA/mcp-token`（0600），旧令牌立即 401 |
+| POST | `/alerts/webhook` `/alerts/webhook/test` | 设置（`token` 权限，仅 http/https 或空=关闭，写审计）/ 发送测试告警 Webhook |
+| POST | `/alerts/ack` | 需关注告警确认 / 静默（已登录 view 即可）：`device_id` + `kinds` + `mode=ack|1h|24h`，写 `alert_ack.until` 并审计；到期自动恢复 |
 | POST | `/register-key` | 轮换设备注册密钥 |
+| POST | `/api/v1/register` `/api/v1/report` | 设备注册（`X-Register-Key`）/ 心跳上报（`Authorization: Bearer <设备令牌>`），见「设备 API」 |
+| POST | `/api/v1/mcp/devices/name` `/api/v1/mcp/devices/note` `/api/v1/mcp/adb-sync` | MCP / ADB 缓存写接口（`Authorization: Bearer <mcp-token>`），见「MCP / ADB 序列号接口」 |
+| POST | `/mcp-rpc` | Streamable HTTP MCP（JSON-RPC 2.0，无状态；`Authorization: Bearer <mcp-token>`；GET 返回 405）。鉴权不走 CSRF（非浏览器表单接口） |
+
+> 破坏性写操作（删除设备、拒绝、吊销、清理已吊销、轮换下载码/注册密钥、清除单设备覆盖、分组/模板/下发应用、用户角色/状态/重置密码等）统一走服务端确认页 `confirm.html`：POST 未带 `confirm=1` 时只渲染影响说明，带 `confirm=1` 才写库；CSP 禁止 JS，无前端 `confirm()`。
+
+## APK 多版本管理
+
+- 目录：`DATA/dl/versions/push-v<版本>.apk` 存各版本文件；`DATA/dl/versions.json` 存元数据
+  （`version / file / size / sha256 / uploaded_by / uploaded_at / notes / ver_code`）；
+  `settings.dl_apk_current` 指向当前版本文件名；`DATA/dl/push.apk` 始终是当前版本的**硬链接**
+  （跨文件系统 / 硬链接失败时退回拷贝），旧下载链接与旧脚本照常可用；`DATA/dl/push.apk.version`
+  同步写成 `<版本> (<versionCode>)` 兼容旧读取方。启动时若发现旧部署只有 `push.apk`（无 `versions.json`），
+  会自动把它登记为版本库里的第一个版本（`apk_migrate_legacy`）。
+- 当前版本口径：`latest_apk_ver()` / `latest_apk_code()` 读版本库当前版本，回退旧 `.version` 文件；
+  设备页 `?fver=old|latest`、设备详情「可升级到 vX」、版本分布都以当前版本判定。
+- 上传（仅管理员 `token`）：设备页下载卡里的「上传新版本」表单（`enctype=multipart/form-data`）。
+  服务端在 `_do_POST` 里只对 `/devices/apk/upload` 绕过 256KB 上限，走 `_multipart_read_apk`
+  流式解析：文件边收边写 `versions/.upload-*.part` 临时文件（同时算 sha256 / 计数），超过 256MB 立即 413；
+  收完校验 CSRF、`version` 白名单（`[0-9A-Za-z._-]{1,20}`，去前导 v，拒绝 `..`）、`ver_code`（可选数字）、
+  `notes`（≤200）、ZIP 魔数后原子 `os.replace` 到 `push-v<version>.apk`；失败/越权会清理临时文件。
+  重复版本号拒绝（需先删除旧版本）。上传成功自动设为当前版本。
+- 切换 / 删除：版本列表里每个非当前版本有「设为当前」「删除」按钮（仅 `token` 可见），
+  都先走 `confirm.html` 确认页（`_CONFIRM_PATHS` 已登记 `/devices/apk/switch`、`/devices/apk/delete`，
+  影响说明在 `_confirm_spec`）；删除当前版本会被服务端拒绝。
+- 审计：`上传 APK 版本` / `切换 APK 当前版本` / `删除 APK 旧版本` / `下载 APK`；
+  下载审计记版本、文件、大小、方式（login/key）、来源 IP、UA，**不记录下载码明文**。
+- 版本分布：设备页「APK 版本分布」卡按已认证设备的 `app_ver` 分组（`未知` 单列），显示台数 / 占比 /
+  旧版合计，行链接指向 `/devices?q=<版本>` 或 `/devices?fver=old`。
+
+## 移动快捷页 `/m` 与二维码
+
+- `GET /m`：登录后 `view` 权限即可（未登录 303 → `/login`，强制改密时跳 `/me`）。页面自包含 CSS
+  （复用主题变量、`env(safe-area-inset-*)` 安全区、46px+ 大按钮、卡片布局），不依赖任何 JS；
+  桌面浏览器也正常显示（最大宽度 860px 居中）。
+- 待认证设备卡片最多 20 台：显示设备号 / 机型 / 当前 ADB 名称（`devices.name`）/ 备注；
+  「批准」是 `POST /devices/approve` 表单（`csrf` + `device_id` + `back=/m` + `old_name`/`old_note` 旧值守卫 +
+  可选 `group_id` 分组下拉，默认保持原分组）；「拒绝」是 `POST /devices/reject`（`back=/m`），
+  `reject` 按现有行为走确认页，确认后 303 回 `/m`（`do_devices` 的 back 白名单与 reject 的确认页 `_confirm_back`
+  已允许 `/m`）。已吊销设备只显示「已吊销」提示与拒绝按钮，不显示批准。只读角色看不到批准/拒绝表单。
+- 需关注告警前 10 条：与看板 / Webhook / MCP 共用 `_alert_scan` 口径，显示设备名、原因（高负载/过热/低电量/离线）、
+  数值（CPU%、温度°C、电量%）与在线状态，链接到 `/device?id=<device_id>`。
+- 顶部快捷入口：看板 `/`、设备 `/devices`、下发 `/dispatch`（有 `dispatch` 权限才显示）、APK 下载 `/dl`。
+  导航栏（`NAV_ITEMS`）新增「移动」页签指向 `/m`。
+- 二维码：`server/vendor/segno/` 内置 **segno 1.6.6**（纯 Python、无依赖、BSD-3-Clause，许可证原文见
+  `vendor/segno/LICENSE`；仅取 `__init__.py` / `consts.py` / `encoder.py` / `utils.py` / `writers.py`）。
+  `qr_svg(text)` 本地生成 SVG（不调用任何外部服务、不发外网）；设备页下载卡显示 `/m` 的二维码，
+  `approve`/`token` 角色另显示 `/push.apk?k=<下载码>` 的二维码（只读角色不显示含下载码的那张）。
+  SVG 路径见 `qr_svg`（`shape-rendering=crispEdges` + 白底 + 4 模块静区），测试用 zxing-cpp 解码验证过内容。
+  `Dockerfile` 已 `COPY vendor ./vendor`。若部署时漏拷 `vendor/`，`qr_svg` 会静默返回空串，页面自动不显示二维码，
+  其它功能不受影响。
 
 ## 设备 API
 
@@ -91,13 +168,13 @@ curl -s -X POST https://models.jianghugs.shop/api/v1/register \
   -H 'X-Register-Key: sk-reg-xxxxxxxxxxxxxxxx' \
   -d '{"device_id":"<设备ID>","model":"Xiaomi M2104K10AC","android":"Android 12 (SDK 31)"}'
 
-# 2) 在 Web「设备」页批准（可填名称/序列号、选分组）
+# 2) 在 Web「设备」页批准（可填 ADB 序列号、备注、选分组）
 
 # 3) 上报（建议 10 分钟一次）；未批准返回 403 pending_approval，令牌错返回 401
 curl -s -X POST https://models.jianghugs.shop/api/v1/report \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer <token>' \
-  -d '{"cpu":64,"mem":59,"disk":25,"temp":33,"battery":62,"rx":13905,"tx":8586,"uptime_s":88040,"state":"idle","bitrate_kbps":0}'
+  -d '{"cpu":64,"mem":59,"disk":25,"temp":33,"battery":62,"rx":13905,"tx":8586,"uptime_s":88040,"state":"idle","bitrate_kbps":0,"ver":"4.4","ver_code":20,"reconnect":true,"adaptive":false}'
 
 # 也可单独拉配置
 curl -s https://models.jianghugs.shop/api/v1/config -H 'Authorization: Bearer <token>'
@@ -109,13 +186,21 @@ curl -s https://models.jianghugs.shop/api/v1/config -H 'Authorization: Bearer <t
 {"code":0,"ts":1796600000,"config":{"rtmp":"rtmp://192.168.0.213:1935/{device_id}","width":1080,"height":2400,"fps":25,"bitrate_kbps":3500,"codec":"h264","gop":2,"auto_start":true,"reconnect":true,"screen_off":true,"report_sec":600,"cpu_limit":70,"temp_limit":45,"battery_stop":20}}
 ```
 
+> 推流地址里的 `{device_id}` 占位符：服务端下发前会优先替换成该设备在「设备」页手填的「ADB 序列号」（例如 `cd8660aa`）；没填 ADB 序列号时用 APK 设备号兜底替换，不会再留下字面 `{device_id}` / `{name}`。
+>
+> 安全说明：已批准的设备如果丢了令牌再次 `/api/v1/register`，不会直接换到新令牌继续跑 —— 会退回「待认证」，需要管理员在看板重新批准；`/api/v1/config` 对未批准设备返回 403。注册密钥/下载码只对运维、管理员显示，只读角色看到占位。
+
 ## 配置优先级
 
 ```
-settings.device_base（全局默认，/dispatch 保存）
-  └─ groups.template_id（分组的默认模板，/groups/apply 或 /dispatch/apply 选分组时设置）
-      └─ device_cfg（单设备覆盖，/dispatch/apply 选「全部已批准设备」时逐台写入）
+settings.device_base（全局默认，/templates 页底部「全局默认」保存）
+  └─ groups.template_id（分组的默认模板，/groups/save 合并保存、/groups/apply 或 /dispatch/apply 勾分组时设置）
+      └─ device_cfg（单设备覆盖，/dispatch/apply 勾选设备时逐台写入）
 ```
+
+设备详情页 `/device?id=<device_id>` 会逐字段展示最终生效值，并标出它来自「单设备覆盖 / 分组模板 / 全局默认」哪一层，也可在此页清除单设备覆盖。
+
+> 操作日志支持按结果（成功 / 失败）筛选，并可把当前筛选结果导出为 CSV；设备页支持把当前筛选结果导出为 CSV（均 UTF-8 BOM，Excel 可直接打开）。
 
 ## 数据库主要表
 
@@ -123,13 +208,31 @@ settings.device_base（全局默认，/dispatch 保存）
 | --- | --- |
 | `users` `sessions` `attempts` | 账号、会话、登录失败计数 |
 | `audit` | 操作日志（不可变） |
-| `devices` | 设备：device_id 主键、name 显示名、group_id、approved、token_hash、负载字段、cfg_version |
+| `devices` | 设备：device_id 主键、name 显示名、group_id、approved、token_hash、负载字段、cfg_version、app_ver/app_ver_code、reconnect、adaptive |
 | `groups` `templates` | 分组（含默认模板）、配置模板 |
 | `settings` | 注册密钥 `register_key`、下载码 `dl_key`、全局默认 `device_base` |
 | `device_cfg` | 单设备覆盖配置 |
+| `device_history` | 每次上报的 CPU/内存/存储/温度/电量/rx/tx 快照（保留 7 天，设备详情画近 24h 趋势；`devices.bitrate_kbps` 记录最近上报码率） |
+| `alert_ack` | 告警确认 / 静默：`(device_id, kind)` 主键 + `acked_by` + `until`；`until > now` 期间该告警从「需关注」与 Webhook 排除 |
+| `alert_sent` | 告警 Webhook 冷却去重：`(device_id, kind)` 主键 + `sent_at`（同设备+类型 30 分钟冷却；持久化，重启不重复推送） |
 
 ## 备注
 
 - `device_id` 由 APK 用 `ANDROID_ID` 派生（非 root 普通应用在 Android 10+ 拿不到 `ro.serialno`），
-  所以 Web 上的「名称/序列号」是手填的显示名，不影响主键与令牌。
+  所以 Web 上的「ADB 序列号」（devices.name）是手填的显示名，不影响主键与令牌。
 - APK 每次上报比对返回的 `config`，有变化即写回本地偏好并热重启推流。
+
+## MCP / ADB 序列号接口
+
+- 启动时自动生成 `DATA/mcp-token`（0600）；`/api/v1/mcp/*` 与 `/mcp-rpc` 要求 `Authorization: Bearer <token>`，令牌文件缺失/不可读时返回 `503`。鉴权失败按 IP 限速（15 分钟 20 次后 `429` + `Retry-After`）并写审计；401 响应带 `WWW-Authenticate: Bearer`。
+- `GET /mcp`：登录后的 MCP 接入页（配置片段 + 工具说明 / 典型用法 / 权限边界）。
+- `POST /mcp-rpc`：Streamable HTTP MCP（JSON-RPC 2.0，无状态；GET 返回 405；JSON-RPC 数组 batch 最多 20 条）。只暴露 5 个工具：`list_adb_devices`、`list_fleet_devices`、`match_adb_serials`、`fill_adb_serials`、`set_device_note`；`initialize` 的 `protocolVersion` 只回白名单版本（`2025-11-25` / `2025-06-18` / `2025-03-26` / `2024-11-05` / `2024-10-07`），否则回服务端最高支持版本。
+- 统一语义：`fleet.device_id` 是 APK Android ID（`apk_device_id`）；`fleet.name`（设备页「ADB 序列号」）只能写 `adb devices` 的 `adb_serial`（≤32 字符），不把 APK serial / androidId 写进名称；只操作 `approved=true` 设备；`note` ≤120 字符；超长/非法逐项返回原因，不截断。
+- `GET /api/v1/mcp/ping`
+- `GET /api/v1/mcp/devices`：返回设备列表（至少保证 device_id / name / note / approved，另有 model / online / app_ver 等）。
+- `POST /api/v1/mcp/devices/name`：`{"device_id":"...","name":"...","expected_name":"..."}`；写设备 `name`（设备页「ADB 序列号」，≤32 字符）。`expected_name` 是原子旧值守卫（`UPDATE ... WHERE COALESCE(name,'')=?`），不匹配返回 409；`device_id`/`name`/`expected_name` 必须为字符串；成功更新会 bump `cfg_version` 并写审计。响应带 `before_name` / `after_name`（成功、unchanged、409 均有，兼容旧字段）。
+- `POST /api/v1/mcp/devices/note`：`{"device_id":"...","note":"...","expected_note":"..."}`；写设备备注（≤120 字符、拒绝控制字符，空字符串清空），同样支持 `expected_note` 原子旧值守卫（不匹配 409，返回 `current_note`）；字段必须是字符串；响应带 `before_note` / `after_note`（成功、unchanged、409 均有）。
+- `POST /api/v1/mcp/adb-sync`：Windows 桥接上传 `{"host":"...","devices":[...]}`（最多 200 台）；按 `host` 分槽写入 `settings.adb_cache_hosts`（兼容旧 `settings.adb_cache` 单主机格式），多台 Windows 桥接互不覆盖；每主机独立 `ts` / `stale`（TTL 300 秒），读端聚合所有主机并在 `hosts` 里返回每台主机的 `age`/`stale`/`count`。
+- 匹配计划是 fleet 视角（按 `device_id` 排序）：`not_approved`（未批准，匹配到 ADB 也带 `adb_serial`）/ `not_in_adb`（已批准但 ADB 缓存里没有匹配 `apk_device_id`）/ `already`（`name == adb_serial`）/ `fill`（`name` 为空/纯空白 或 `name == device_id`）/ `conflict`（其他非空不同值，带 `overwritable:true`；`overwrite=true` 只影响 `after_name` 预测，action 仍是 conflict）。每项含 `device_id`、`adb_serial`、`before_name`、`after_name`、`action`、`reason`；`match_adb_serials` 永不写库。
+- 写入只针对已认证（`approved`）设备：`not_approved` / `not_in_adb` / `already` 不写；`conflict` 只有 `overwrite=true` 才写；`fill_adb_serials` 支持可选 `device_ids`（字符串数组，类型非法 `ok:false` + 明确 error）；`adb_serial` 超过 32 字符直接失败、不截断；写后重新读取 fleet 设备列表验证，name 不等于 `adb_serial` 记失败（`verify_failed`，`applied` 不增、`failed` 加）。缓存为空或 `stale` 时默认拒绝写入（`ok:false`），需显式 `allow_stale=true` 才放行；`fill_adb_serials` 返回 `ok`/`dry_run`/`counts`（五种 action）/`applied`/`failed`/`items`。
+- `../mcp/fleet_adb_mcp.py`：`--sync` / `--watch 15` 是接手机的 Windows 上运行的 ADB 缓存桥接（经 `adb forward` 读取 APK `/api/v1/status` 的 `serial` 作为 device_id，把 ADB 序列号写入设备 `name`，超长 >32 字符拒绝写入）。无参数时是仅本地调试用的 stdio MCP（工具集与公网版不同，已不用于 DSH 接入，DSH 接入请用 `POST /mcp-rpc`）。用法见 `../mcp/README.md`。

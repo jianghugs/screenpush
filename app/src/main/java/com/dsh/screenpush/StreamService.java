@@ -40,6 +40,10 @@ public class StreamService extends Service {
 
     private static final int NOTIF_ID = 2001;
     private static final String CHANNEL = "screenpush";
+    private static final int FG_TYPE_NONE = 0;
+    private static final int FG_TYPE_MEDIA_PROJECTION = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+    private static final int FG_TYPE_CAMERA = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+    private static final int FG_TYPE_SPECIAL_USE = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
 
     /** 接口层直接调用的实例引用（同进程） */
     public static volatile StreamService INSTANCE;
@@ -51,6 +55,39 @@ public class StreamService extends Service {
     private volatile boolean stopping = false;
     private int retries = 0;
     private String url = "";
+    private boolean foregroundStarted = false;
+
+    /** 最近一次起流参数：连接失败/断开后的自动重连复用同一组参数与录屏授权 */
+    private int lastRc = 0;
+    private Intent lastData;
+    private int lastRes = 720, lastBitrate = 8000, lastFps = 30, lastOrient = Prefs.ORIENT_PORTRAIT;
+    private String lastAudio = "internal";
+    /** 重连退避：第 1..5 次分别等 2s / 5s / 10s / 20s / 20s */
+    private static final long[] RETRY_DELAYS_MS = {2000L, 5000L, 10000L, 20000L};
+    private static final int MAX_RETRIES = 5;
+    private boolean retryScheduled = false;
+    private final Runnable retryTask = new Runnable() {
+        @Override public void run() {
+            retryScheduled = false;
+            if (!wantRun) return;
+            if (!Consent.reusable() || Status.projData == null) {
+                // 退避期间授权被清掉了：走「需重新授权」收尾，不再重试
+                scheduleRetryOnMain();
+                return;
+            }
+            startPipeline(lastRc, lastData, lastRes, lastBitrate, lastFps, lastAudio, lastOrient);
+        }
+    };
+    /** reconnect=false 的 800ms 收尾：必须可取消，避免用户在窗口内重新起流后被迟到的 stop 打断 */
+    private final Runnable reconnectOffStopTask = new Runnable() {
+        @Override public void run() {
+            if (wantRun) return;
+            stopStreamInternal();
+            Status.state = "已断开";
+            Status.lastError = "断流自动重连已关闭";
+            updateNotification();
+        }
+    };
 
     @Override public void onCreate() {
         super.onCreate();
@@ -64,14 +101,15 @@ public class StreamService extends Service {
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) {
             createChannel();
-            startForegroundCompat();
+            if (!startForegroundCompat(startId, FG_TYPE_NONE)) return START_NOT_STICKY;
             return START_STICKY;
         }
         String action = intent.getAction();
 
         if (ACTION_ARM.equals(action)) {
             createChannel();
-            startForegroundCompat();
+            // 待命：还没拿到 MediaProjection consent，不能带 mediaProjection 类型（Android 14+ 会 SecurityException）
+            if (!startForegroundCompat(startId, FG_TYPE_NONE)) return START_NOT_STICKY;
             if (!Status.running && "空闲".equals(Status.state)) Status.state = "待命";
             updateNotification();
             return START_STICKY;
@@ -79,7 +117,7 @@ public class StreamService extends Service {
 
         if (ACTION_AUTO_CAM.equals(action)) {
             createChannel();
-            startForegroundCompat();
+            if (!startForegroundCompat(startId, FG_TYPE_CAMERA)) return START_NOT_STICKY;
             Prefs.Target t = Prefs.autoStartTarget(this);
             if (t != null && t.isCamera()) startCamHeadless(t);
             updateNotification();
@@ -104,7 +142,10 @@ public class StreamService extends Service {
             if (audio == null) audio = "internal";
 
             createChannel();
-            startForegroundCompat();
+            // 只有真的拿到录屏授权结果（data != null）才声明 mediaProjection 类型
+            int fgType = source != Prefs.SRC_SCREEN ? FG_TYPE_CAMERA
+                    : (data != null ? FG_TYPE_MEDIA_PROJECTION : FG_TYPE_NONE);
+            if (!startForegroundCompat(startId, fgType)) return START_NOT_STICKY;
             if (source != Prefs.SRC_SCREEN) {
                 // 摄像头推流必须在前台由界面驱动（预览与编码共用摄像头），这里只如实报状态
                 Status.source = source;
@@ -114,6 +155,8 @@ public class StreamService extends Service {
                 updateNotification();
                 return START_STICKY;
             }
+            retries = 0;
+            Status.retry = 0;
             startPipeline(rc, data, res, bitrate, fps, audio, orient);
             return START_STICKY;
         }
@@ -128,7 +171,9 @@ public class StreamService extends Service {
             @Override public void run() {
                 url = urlIn;
                 createChannel();
-                startForegroundCompat();
+                if (!startForegroundCompat(0, data != null ? FG_TYPE_MEDIA_PROJECTION : FG_TYPE_NONE)) return;
+                retries = 0;
+                Status.retry = 0;
                 startPipeline(rc, data, res, bitrate, fps, audio, orient);
             }
         });
@@ -144,6 +189,7 @@ public class StreamService extends Service {
 
     /** 摄像头源：不需要界面也能推（CamPipeline 只喂编码器，预览 surface 可空） */
     private void startCamHeadless(Prefs.Target t) {
+        handler.removeCallbacks(reconnectOffStopTask);
         Status.source = t.source;
         Status.target = t.url;
         Status.state = "准备中";
@@ -181,16 +227,25 @@ public class StreamService extends Service {
     }
 
     private void startPipeline(int rc, Intent data, int res, int bitrate, int fps, String audio, int orient) {
-        stopping = false;
-        Status.target = url;
-        Status.state = "准备中";
-        Status.lastError = "";
-        Status.running = false;
+        lastRc = rc; lastData = data; lastRes = res; lastBitrate = bitrate; lastFps = fps;
+        lastAudio = audio; lastOrient = orient;
+        handler.removeCallbacks(retryTask);
+        handler.removeCallbacks(reconnectOffStopTask);
+        retryScheduled = false;
 
+        // 先屏蔽旧管线的收尾回调，再停旧管线，避免它的「已停止」盖掉新状态
+        stopping = true;
         if (pipeline != null) {
             try { pipeline.stop(); } catch (Throwable ignored) { }
             pipeline = null;
         }
+        stopping = false;
+
+        Status.target = url;
+        Status.state = "准备中";
+        Status.lastError = "";
+        Status.running = false;
+        Status.size = "";
 
         wantRun = true;
         pipeline = new P3Pipeline(this, new P3Pipeline.Listener() {
@@ -198,13 +253,15 @@ public class StreamService extends Service {
                 if (stopping) return;
                 Status.state = state;
                 if (error != null && !error.isEmpty()) Status.lastError = error;
-                if ("已停止".equals(state) || "启动异常".equals(state)) {
+                if ("已停止".equals(state) || "启动异常".equals(state) || "已断开".equals(state)) {
                     Status.running = false;
                     Status.size = "";
                 }
                 updateNotification();
                 if ("连接失败".equals(state)) {
                     if (adaptiveCtl != null) adaptiveCtl.onReconnect();
+                    scheduleRetry();
+                } else if ("已断开".equals(state)) {
                     scheduleRetry();
                 }
             }
@@ -234,7 +291,7 @@ public class StreamService extends Service {
         Prefs.Target ct0 = Prefs.current(this);
         boolean adaptOn = ct0 != null && ct0.adaptive;
         int bootKbps = adaptOn
-                ? Math.max(AdaptiveController.MIN_KBPS, bitrate * 60 / 100) : bitrate;
+                ? AdaptiveController.slowStartKbps(bitrate) : bitrate;
 
         try {
             pipeline.start(rc, data, url, res, bootKbps, fps, audio, orient);
@@ -252,16 +309,74 @@ public class StreamService extends Service {
     private final Runnable watchdog = new Runnable() {
         @Override public void run() {
             if (!wantRun) return;
-            if (pipeline == null || !pipeline.isRunning()) return;
-            if (adaptiveCtl != null) adaptiveCtl.onTick((int) Status.bitrateKbps, Status.retry);
+            // pipeline 暂时不在 running（等待重连）时跳过这一拍，但继续每 5s 重排，不能永久停摆
+            if (pipeline != null && pipeline.isRunning() && adaptiveCtl != null) {
+                adaptiveCtl.onTick((int) Status.bitrateKbps, Status.retry);
+            }
             handler.postDelayed(this, 5000);
         }
     };
 
+    /** 可由任意线程调用：统一切回主线程再做重试状态机 */
     private void scheduleRetry() {
-        if (!wantRun) return;
-        if (retries >= 5) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post(new Runnable() {
+                @Override public void run() { scheduleRetryOnMain(); }
+            });
+            return;
+        }
+        scheduleRetryOnMain();
+    }
+
+    private void scheduleRetryOnMain() {
+        if (!wantRun || retryScheduled) return;
+
+        // 服务端模板关了「断流自动重连」：不再重试，收掉当前管线，保留明确状态。
+        if (!Status.reconnect) {
+            retries = 0;
+            Status.retry = 0;
+            Status.running = false;
+            Status.state = "已断开";
+            Status.lastError = "断流自动重连已关闭";
+            wantRun = false;
+            handler.removeCallbacks(watchdog);
+            handler.removeCallbacks(retryTask);
+            handler.removeCallbacks(reconnectOffStopTask);
+            updateNotification();
+            handler.postDelayed(reconnectOffStopTask, 800);
+            return;
+        }
+
+        // 录屏授权 token 不可复用（Android 14+ 每次会话都要重新授权；或进程内 token 已清空）：
+        // 重试必然失败，不要盲目重连——给出明确状态让用户回 App 重新点开始推流。
+        if (!Consent.reusable() || Status.projData == null) {
+            retries = 0;
+            Status.retry = 0;
+            Status.running = false;
+            Status.state = "需重新授权";
+            Status.lastError = "录屏授权不可复用，请打开 App 重新点「开始推流」";
+            Status.adaptive = false;
+            Status.adaptKbps = 0;
+            adaptiveCtl = null;
+            wantRun = false;
+            handler.removeCallbacks(watchdog);
+            stopping = true;
+            if (pipeline != null) {
+                try { pipeline.stop(); } catch (Throwable ignored) { }
+                pipeline = null;
+            }
+            updateNotification();
+            handler.postDelayed(new Runnable() {
+                @Override public void run() { stopping = false; }
+            }, 800);
+            return;
+        }
+
+        if (retries >= MAX_RETRIES) {
             Status.state = "已放弃重连";
+            Status.lastError = "自动重连 " + retries + " 次仍失败";
+            wantRun = false;
+            updateNotification();
             handler.postDelayed(new Runnable() {
                 @Override public void run() { stopStreamInternal(); }
             }, 1500);
@@ -269,17 +384,21 @@ public class StreamService extends Service {
         }
         retries++;
         Status.retry = retries;
+        long delay = RETRY_DELAYS_MS[Math.min(retries - 1, RETRY_DELAYS_MS.length - 1)];
+        retryScheduled = true;
+        handler.postDelayed(retryTask, delay);
     }
 
     /** 停流但保留常驻服务（接口随时可再次 start） */
-    /** P2：按目标配置决定是否启用自适应（起跑 60%，上限 16000） */
+    /** P2：按目标配置决定是否启用自适应（起跑 60%，上限 = 目标码率，不超过 MAX_KBPS） */
     private void startAdaptive(int baseKbps) {
         adaptiveCtl = null;
         Status.adaptive = false;
         Status.adaptKbps = 0;
         Prefs.Target ct = Prefs.current(this);
         if (ct == null || !ct.adaptive) return;
-        adaptiveCtl = new AdaptiveController(baseKbps, AdaptiveController.MAX_KBPS,
+        adaptiveCtl = new AdaptiveController(baseKbps,
+                Math.max(500, Math.min(baseKbps, AdaptiveController.MAX_KBPS)),
                 new AdaptiveController.Sink() {
                     @Override public void retune(int kbps) {
                         Status.adaptKbps = kbps;
@@ -298,6 +417,10 @@ public class StreamService extends Service {
         wantRun = false;
         stopping = true;
         handler.removeCallbacks(watchdog);
+        handler.removeCallbacks(retryTask);
+        handler.removeCallbacks(reconnectOffStopTask);
+        retryScheduled = false;
+        retries = 0;
         if (pipeline != null) {
             try { pipeline.stop(); } catch (Throwable ignored) { }
             pipeline = null;
@@ -337,7 +460,7 @@ public class StreamService extends Service {
 
     private Notification buildNotification() {
         String text = Status.running || "推流中".equals(Status.state)
-                ? (Status.state + "  " + url)
+                ? (Status.state + "  " + maskUrlHost(url))
                 : ("待命中 · 接口 :" + ApiServer.PORT);
         return new Notification.Builder(this, CHANNEL)
                 .setContentTitle("屏幕推流")
@@ -347,28 +470,78 @@ public class StreamService extends Service {
                 .build();
     }
 
-    private void startForegroundCompat() {
-        Notification n = buildNotification();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            // 摄像头在后台被系统禁用的根因：前台服务类型里没有 camera。
-            // 按当前视频源选类型；拿不到该类授权时逐级退化，保证服务本身能起来。
-            boolean cam = false;
-            try {
-                Prefs.Target t = Prefs.current(this);
-                cam = t != null && t.isCamera();
-            } catch (Throwable ignored) { }
-            try {
-                startForeground(NOTIF_ID, n, cam
-                        ? ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-                        : ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
-                return;
-            } catch (Throwable ignored) { }
-            try {
-                startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
-                return;
-            } catch (Throwable ignored) { }
+    /** 通知栏/锁屏不暴露完整 RTMP URL（可能含密钥或私密路径），只留脱敏 host */
+    static String maskUrlHost(String u) {
+        if (u == null || u.isEmpty()) return "推流中";
+        try {
+            int i = u.indexOf("://");
+            String scheme = i > 0 ? u.substring(0, i + 3) : "";
+            String rest = i > 0 ? u.substring(i + 3) : u;
+            int slash = rest.indexOf('/');
+            String host = slash >= 0 ? rest.substring(0, slash) : rest;
+            int at = host.lastIndexOf('@');
+            if (at >= 0) host = host.substring(at + 1);
+            return scheme + host + (slash >= 0 ? "/…" : "");
+        } catch (Throwable t) {
+            return "推流中";
         }
-        try { startForeground(NOTIF_ID, n); } catch (Throwable ignored) { }
+    }
+
+    /**
+     * 按需要的类型启动前台服务：
+     * Android 14/15：待命/未授权时用 specialUse（不能用 mediaProjection，否则没有 consent 直接 SecurityException），
+     * 已拿到录屏授权才用 mediaProjection，摄像头源用 camera；失败逐级降级到 specialUse。
+     * 全部失败不静默吞掉：写明确状态并 stopSelf，避免系统 5 秒后报 ANR/崩溃。
+     */
+    private boolean startForegroundCompat(int startId, int wantedType) {
+        Notification n = buildNotification();
+        Throwable lastErr = null;
+        if (Build.VERSION.SDK_INT >= 34) {
+            int[] types;
+            if (wantedType == FG_TYPE_MEDIA_PROJECTION) {
+                types = new int[]{FG_TYPE_MEDIA_PROJECTION, FG_TYPE_SPECIAL_USE};
+            } else if (wantedType == FG_TYPE_CAMERA) {
+                types = new int[]{FG_TYPE_CAMERA, FG_TYPE_SPECIAL_USE};
+            } else {
+                types = new int[]{FG_TYPE_SPECIAL_USE};
+            }
+            for (int t : types) {
+                try {
+                    startForeground(NOTIF_ID, n, t);
+                    foregroundStarted = true;
+                    return true;
+                } catch (Throwable e) {
+                    lastErr = e;
+                }
+            }
+        } else {
+            try {
+                if (wantedType == FG_TYPE_NONE) startForeground(NOTIF_ID, n);
+                else startForeground(NOTIF_ID, n, wantedType);
+                foregroundStarted = true;
+                return true;
+            } catch (Throwable e) {
+                lastErr = e;
+                try {
+                    startForeground(NOTIF_ID, n);
+                    foregroundStarted = true;
+                    return true;
+                } catch (Throwable e2) {
+                    lastErr = e2;
+                }
+            }
+        }
+        foregroundStarted = false;
+        Status.state = "前台服务启动失败";
+        Status.running = false;
+        Status.lastError = "startForeground 被系统拒绝"
+                + (lastErr == null ? "" : "：" + lastErr.getClass().getSimpleName() + ": " + lastErr.getMessage());
+        android.util.Log.e("DshSvc", Status.lastError, lastErr);
+        updateNotification();
+        try {
+            if (startId > 0) stopSelfResult(startId); else stopSelf();
+        } catch (Throwable ignored) { }
+        return false;
     }
 
     private void updateNotification() {
@@ -385,6 +558,8 @@ public class StreamService extends Service {
             try { pipeline.stop(); } catch (Throwable ignored) { }
             pipeline = null;
         }
+        // 服务销毁后别让摄像头还开着（相机单例可能被界面/开机自启路径拉起来）
+        try { CameraStreamer.shared(this).stop(); } catch (Throwable ignored) { }
         Status.running = false;
         if ("推流中".equals(Status.state) || "已断开".equals(Status.state) || "待命".equals(Status.state)) {
             Status.state = "已停止";

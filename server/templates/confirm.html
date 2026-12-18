@@ -1,0 +1,44 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{TITLE}} · 手机集群</title><link rel="stylesheet" href="/static/app.css">
+<style>
+/* 危险操作确认页（无 JS：CSP script-src 'none'，纯服务端表单二次提交） */
+main.cfmain{max-width:820px}
+.cf-card{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.cf-head{display:flex;gap:12px;align-items:flex-start;padding:16px 18px 12px;border-bottom:1px solid var(--line2);background:color-mix(in srgb,var(--bad) 7%,var(--panel))}
+.cf-ico{flex:none;width:34px;height:34px;border-radius:9px;display:flex;align-items:center;justify-content:center;font:700 18px/1 var(--mono);color:var(--bad);border:1px solid color-mix(in srgb,var(--bad) 34%,var(--line));background:color-mix(in srgb,var(--bad) 10%,transparent)}
+.cf-ht{font-size:15px;font-weight:600;letter-spacing:.2px;margin:0}
+.cf-lead{margin-top:4px;font-size:12px;line-height:1.75;color:var(--dim)}
+.cf-imp{padding:6px 18px 4px}
+.cf-row{display:grid;grid-template-columns:110px minmax(0,1fr);gap:12px;padding:10px 0;border-bottom:1px dashed var(--line2)}
+.cf-row:last-child{border-bottom:0}
+.cf-k{font:11px var(--mono);color:var(--dim2);letter-spacing:.3px;padding-top:1px}
+.cf-v{font-size:12.5px;line-height:1.75;color:var(--fg);word-break:break-word}
+.cf-warn{margin:4px 18px 0;padding:9px 11px;border-radius:8px;font-size:12px;line-height:1.7;color:color-mix(in srgb,var(--bad) 68%,var(--fg));background:color-mix(in srgb,var(--bad) 9%,var(--panel));border:1px solid color-mix(in srgb,var(--bad) 26%,var(--line))}
+.cf-form{padding:14px 18px 16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.cf-btn{height:36px;padding:0 18px;font-weight:600;border-radius:8px}
+.cf-btn.bad{background:color-mix(in srgb,var(--bad) 22%,var(--bg));border-color:color-mix(in srgb,var(--bad) 46%,var(--bg));color:color-mix(in srgb,var(--bad) 55%,var(--fg))}
+.cf-btn.bad:hover{background:color-mix(in srgb,var(--bad) 32%,var(--bg));border-color:color-mix(in srgb,var(--bad) 58%,var(--bg))}
+.cf-cancel{display:inline-flex;align-items:center;height:36px;padding:0 14px;border:1px solid var(--line);border-radius:8px;background:var(--panel2);color:var(--dim);font-size:12.5px;text-decoration:none}
+.cf-cancel:hover{color:var(--fg);border-color:color-mix(in srgb,var(--acc) 40%,var(--bg))}
+.cf-cancel:focus-visible,.cf-btn:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+@media (max-width:600px){.cf-row{grid-template-columns:1fr;gap:2px}}
+</style></head><body>
+<header><h1>{{TITLE}}</h1>{{USERMENU}}</header>
+<div class="tabs">{{NAV}}</div>
+<main class="cfmain" aria-labelledby="cf-title">
+  <div class="cf-card">
+    <div class="cf-head">
+      <div class="cf-ico" aria-hidden="true">!</div>
+      <div><h2 class="cf-ht" id="cf-title">{{ACTION}}</h2><div class="cf-lead">{{LEAD}}</div></div>
+    </div>
+    <div class="cf-imp">{{IMPACTS}}</div>
+    <div class="cf-warn" role="alert">⚠ {{WARN}}</div>
+    <form class="cf-form" method="post" action="{{ACTION_URL}}">
+      {{FIELDS}}
+      <a class="cf-cancel" href="{{CANCEL_URL}}">取消并返回</a>
+      <button type="submit" class="cf-btn bad">{{CONFIRM_LABEL}}</button>
+    </form>
+  </div>
+</main>
+</body></html>

@@ -38,6 +38,10 @@ public class FleetReporter {
 
     private static ScheduledExecutorService ex;
     private static long prevTotal = -1, prevIdle = -1, prevRx = -1, prevTx = -1;
+    /** 本次采样读数：只有上报 200 成功后才 commit 到 prevRx/prevTx，失败不丢这一段增量 */
+    private static long pendingRx = -1, pendingTx = -1;
+    /** 下一次允许上报的时间点（毫秒）：成功按 report_sec 调度，失败按类型快速重试 */
+    private static volatile long nextTryAt = 0;
 
     public static synchronized void start(Context c) {
         if (ex != null) return;
@@ -58,7 +62,7 @@ public class FleetReporter {
         if (e == null) return;
         e.execute(new Runnable() {
             @Override public void run() {
-                try { lastMs = 0; tick(app); } catch (Throwable t) { lastErr = brief(t); }
+                try { nextTryAt = 0; tick(app); } catch (Throwable t) { lastErr = brief(t); }
             }
         });
     }
@@ -92,18 +96,22 @@ public class FleetReporter {
     private static void tick(Context c) {
         String base = Prefs.fleetUrl(c);
         String key = Prefs.fleetKey(c);
+        // 去掉尾部斜杠，避免拼出 //api/v1/...
+        while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
         if (base.isEmpty() || key.isEmpty()) { state = "未配置"; return; }
-        if (!base.startsWith("http")) { state = "未配置"; lastErr = "服务器地址需以 http 开头"; return; }
+        if (!base.regionMatches(true, 0, "http://", 0, 7)
+                && !base.regionMatches(true, 0, "https://", 0, 8)) {
+            state = "未配置"; lastErr = "服务器地址需以 http:// 或 https:// 开头"; return;
+        }
+
+        long now = System.currentTimeMillis();
+        if (now < nextTryAt) return;
 
         String tok = Prefs.fleetToken(c);
         if (tok.isEmpty()) {
             tok = register(c, base, key);
             if (tok == null || tok.isEmpty()) return;
         }
-
-        long now = System.currentTimeMillis();
-        long gap = "待批准".equals(state) ? 60000L : Math.max(60, Prefs.fleetSec(c)) * 1000L;
-        if (lastMs > 0 && now - lastMs < gap) return;
 
         JSONObject body = metrics(c);
         HttpURLConnection cn = null;
@@ -114,24 +122,32 @@ public class FleetReporter {
             int code = cn.getResponseCode();
             String txt = read(cn, code >= 400);
             if (code == 200) {
-                lastMs = System.currentTimeMillis();
+                long okAt = System.currentTimeMillis();
+                lastMs = okAt;
+                commitPendingMetrics();
                 state = "已连接"; lastErr = "";
                 JSONObject o = new JSONObject(txt);
                 JSONObject cfg = o.optJSONObject("config");
                 if (cfg != null) apply(c, cfg);
+                // apply() 里可能刚更新了 report_sec，这里按最新值排下一次
+                nextTryAt = okAt + Math.max(60, Prefs.fleetSec(c)) * 1000L;
             } else if (code == 403) {
-                lastMs = System.currentTimeMillis();
+                // 403 = 已注册但还没被 Web 批准（或已被移出批准列表）：保留 token 等批准，不重新注册
                 state = "待批准"; lastErr = "等 Web 批准";
+                nextTryAt = System.currentTimeMillis() + 60000L;
             } else if (code == 401) {
-                Prefs.setFleetToken(c, "");
-                state = "令牌失效"; lastErr = "重新注册";
+                // 401 不能立刻清 token 再自动 register：服务端把已批准设备重新注册会降级为 pending。
+                // 保留 token，明确告诉用户需要重新授权；只有显式 resetToken 才会清掉重注册。
+                state = "令牌失效，需重新授权";
+                lastErr = "令牌被服务端拒绝，请重新授权（resetToken）";
+                nextTryAt = System.currentTimeMillis() + 3600000L;
             } else {
-                lastMs = System.currentTimeMillis();
                 state = "上报失败"; lastErr = "HTTP " + code + " " + cut(txt);
+                nextTryAt = System.currentTimeMillis() + 30000L;
             }
         } catch (Throwable t) {
             state = "上报异常"; lastErr = brief(t);
-            lastMs = System.currentTimeMillis();
+            nextTryAt = System.currentTimeMillis() + 30000L;
         } finally {
             if (cn != null) cn.disconnect();
         }
@@ -154,7 +170,7 @@ public class FleetReporter {
             String txt = read(cn, code >= 400);
             if (code != 200) {
                 state = "注册失败"; lastErr = "HTTP " + code + " " + cut(txt);
-                lastMs = System.currentTimeMillis();
+                nextTryAt = System.currentTimeMillis() + 60000L;
                 return null;
             }
             JSONObject o = new JSONObject(txt);
@@ -164,14 +180,21 @@ public class FleetReporter {
             state = ok ? "已连接" : "待批准";
             lastErr = ok ? "" : "等 Web 批准";
             lastMs = 0;
+            nextTryAt = 0;
             return tok;
         } catch (Throwable t) {
             state = "注册异常"; lastErr = brief(t);
-            lastMs = System.currentTimeMillis();
+            nextTryAt = System.currentTimeMillis() + 60000L;
             return null;
         } finally {
             if (cn != null) cn.disconnect();
         }
+    }
+
+    /** 上报 200 成功后才把本次采样读数固化为基准，失败时下一次成功上报会合并多段流量增量 */
+    private static void commitPendingMetrics() {
+        if (pendingRx >= 0) prevRx = pendingRx;
+        if (pendingTx >= 0) prevTx = pendingTx;
     }
 
     // ---------- 采集 ----------
@@ -194,12 +217,16 @@ public class FleetReporter {
             long tx = TrafficStats.getTotalTxBytes();
             long drx = prevRx < 0 ? 0 : Math.max(0, rx - prevRx);
             long dtx = prevTx < 0 ? 0 : Math.max(0, tx - prevTx);
-            prevRx = rx; prevTx = tx;
+            pendingRx = rx; pendingTx = tx;
             o.put("rx", drx);
             o.put("tx", dtx);
             o.put("uptime_s", SystemClock.elapsedRealtime() / 1000);
             o.put("state", Status.running ? "running" : "idle");
             o.put("bitrate_kbps", Status.bitrateKbps);
+            o.put("ver", BuildConfig.VERSION_NAME);
+            o.put("ver_code", BuildConfig.VERSION_CODE);
+            o.put("reconnect", Status.reconnect);
+            o.put("adaptive", Status.adaptive);
         } catch (Exception ignored) { }
         return o;
     }
@@ -334,17 +361,26 @@ public class FleetReporter {
             Prefs.Target n = t.copy();
 
             String rtmp = cfg.optString("rtmp", "");
-            if (!rtmp.isEmpty()) n.url = rtmp.replace("{device_id}", deviceId(c));
+            if (!rtmp.isEmpty()) {
+                String did = deviceId(c);
+                n.url = rtmp.replace("{device_id}", did).replace("{name}", did);
+            }
             int w = cfg.optInt("width", 0), h = cfg.optInt("height", 0);
             if (w > 0 && h > 0) {
                 n.res = Math.min(w, h) >= 1080 ? 1080 : 720;
-                n.orient = h > w ? Prefs.ORIENT_PORTRAIT : Prefs.ORIENT_LANDSCAPE;
+                // 用户选了「跟随屏幕」时保留 FOLLOW，不被服务端宽高推断覆盖
+                if (n.orient != Prefs.ORIENT_FOLLOW) {
+                    n.orient = h > w ? Prefs.ORIENT_PORTRAIT : Prefs.ORIENT_LANDSCAPE;
+                }
             }
             int fps = cfg.optInt("fps", 0);
             if (fps > 0) n.fps = fps;
             int br = cfg.optInt("bitrate_kbps", 0);
             if (br > 0) n.bitrate = br;
             if (cfg.has("auto_start")) n.autoStart = cfg.optBoolean("auto_start", n.autoStart);
+            int gop = cfg.optInt("gop", 0);
+            if (gop > 0) Status.gop = Math.max(1, Math.min(60, gop));
+            if (cfg.has("reconnect")) Status.reconnect = cfg.optBoolean("reconnect", true);
 
             int rs = cfg.optInt("report_sec", 0);
             if (rs > 0) Prefs.setFleetSec(c, rs);
@@ -356,19 +392,34 @@ public class FleetReporter {
                     || n.bitrate != t.bitrate || n.orient != t.orient || n.autoStart != t.autoStart;
             if (changed) {
                 Prefs.upsert(c, n);
-                if (Status.running && n.source == Prefs.SRC_SCREEN
-                        && Status.projData != null && StreamService.INSTANCE != null) {
-                    StreamService.INSTANCE.beginStream(Status.projRc, Status.projData, n.url,
-                            n.res, n.bitrate, n.fps, audioStr(n.audio), n.orient);
+                if (Status.running && n.source == Prefs.SRC_SCREEN) {
+                    boolean canHotStart = StreamService.INSTANCE != null
+                            && Status.projData != null && Consent.reusable();
+                    if (canHotStart) {
+                        StreamService.INSTANCE.beginStream(Status.projRc, Status.projData, n.url,
+                                n.res, n.bitrate, n.fps, audioStr(n.audio), n.orient);
+                    } else {
+                        // Android 14+ 起流后录屏 token 已被系统回收/清空，无法热重启；
+                        // 配置已落盘，但不能假装已生效，给出明确提示等用户重新授权起流。
+                        Status.lastError = "配置已保存，需重新开始推流授权后生效";
+                    }
                 }
             }
 
             int bat = battery(c)[0];
             int stop = Prefs.fleetBatStop(c);
             if (stop > 0 && bat > 0 && bat <= stop && Status.running) {
-                Intent i = new Intent(c, StreamService.class);
-                i.setAction(StreamService.ACTION_STOP);
-                c.startService(i);
+                // 上报线程是后台线程：直接走进程内实例停流；实例不在才用显式 ACTION_STOP
+                StreamService svc = StreamService.INSTANCE;
+                if (svc != null) {
+                    svc.stopStream();
+                } else {
+                    try {
+                        Intent i = new Intent(c, StreamService.class);
+                        i.setAction(StreamService.ACTION_STOP);
+                        if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i); else c.startService(i);
+                    } catch (Throwable ignored) { }
+                }
             }
         } catch (Throwable t) {
             lastErr = brief(t);

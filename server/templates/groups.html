@@ -1,27 +1,106 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>分组 · 手机集群</title><link rel="stylesheet" href="/static/app.css"></head><body>
+<title>分组 · 手机集群</title><link rel="stylesheet" href="/static/app.css">
+<style>
+/* 分组页专属样式（app.css 不动）：分组卡片 + 字段网格 + 空态 */
+main.gmain{max-width:1760px}
+.lead{font-size:11.5px;color:var(--dim2);line-height:1.7;padding:0 2px 10px}
+.lead b{color:var(--dim);font-weight:600}
+.gsplit{grid-template-columns:minmax(0,1fr) 372px}
+.gcol{display:flex;flex-direction:column;gap:12px;min-width:0}
+.flash{display:flex;align-items:center;gap:8px;margin-bottom:10px;padding:8px 12px;border:1px solid color-mix(in srgb,var(--ok) 32%,var(--bg));border-left:3px solid var(--ok);border-radius:8px;background:color-mix(in srgb,var(--ok) 9%,var(--bg));color:var(--ok);font-size:12px}
+.flash.err{border-color:color-mix(in srgb,var(--bad) 38%,var(--bg));border-left-color:var(--bad);background:color-mix(in srgb,var(--bad) 10%,var(--bg));color:color-mix(in srgb,var(--bad) 72%,var(--fg))}
+.flash.ro{border-color:var(--line);border-left-color:var(--dim2);background:var(--panel2);color:var(--dim)}
+
+/* ---- 分组卡片网格 ---- */
+.glist{display:grid;grid-template-columns:repeat(auto-fill,minmax(520px,1fr));gap:10px;padding:12px}
+.gcard{min-width:0;background:var(--panel2);border:1px solid var(--line);border-radius:10px;overflow:hidden;transition:border-color .12s,box-shadow .12s}
+.gcard:hover{border-color:color-mix(in srgb,var(--acc) 39%,var(--bg));box-shadow:0 6px 18px rgba(0,0,0,.22)}
+.gc-form{display:block}
+.gc-head{display:grid;grid-template-columns:auto minmax(110px,1fr) minmax(140px,1.6fr) auto;gap:8px;align-items:end;padding:10px 12px 9px}
+.gc-no{flex:none;align-self:end;font:10.5px var(--mono);color:var(--dim2);border:1px solid var(--line);background:var(--panel2);border-radius:5px;padding:2px 6px;margin-bottom:4px}
+.gc-cnt{flex:none;display:inline-flex;align-items:center;gap:5px;height:30px;padding:0 10px;border:1px solid var(--line);border-radius:7px;background:color-mix(in srgb,var(--acc) 12%,var(--bg));font:11px var(--mono);color:var(--dim);white-space:nowrap}
+.gc-cnt b{font:600 14px/1 var(--mono);color:var(--fg)}
+.gc-cnt.zero b{color:var(--dim2)}
+.gc-ops{display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap;padding:9px 12px 11px;border-top:1px solid var(--line2);background:color-mix(in srgb,var(--acc) 10%,var(--bg))}
+.gc-tpl{flex:1 1 220px;min-width:150px;max-width:340px}
+.gc-hint{flex:1 1 200px;min-width:0;font:10.5px var(--mono);color:var(--dim2);line-height:1.55}
+.gc-hint b{color:var(--dim);font-weight:600}
+.gc-foot{display:flex;align-items:center;gap:9px;flex-wrap:wrap;padding:8px 12px;border-top:1px solid var(--line2)}
+.gc-del{flex:none}
+.gc-acts{display:flex;align-items:center;gap:6px;flex:none;flex-wrap:wrap;margin-right:auto}
+.gc-mv{flex:none}
+.gc-mv button.mini{height:30px;min-width:30px;padding:0 8px;display:inline-flex;align-items:center;justify-content:center;line-height:1}
+.gc-mv button.off{opacity:.3;cursor:not-allowed;pointer-events:none;background:var(--panel2);border-color:var(--line2);color:var(--dim2)}
+.gc-links{display:flex;gap:6px;flex:none;flex-wrap:wrap}
+.gc-links a{display:inline-flex;align-items:center;height:30px;padding:0 10px;border:1px solid var(--line);border-radius:7px;background:color-mix(in srgb,var(--acc) 11%,var(--bg));color:var(--dim);font-size:11.5px;text-decoration:none;white-space:nowrap}
+.gc-links a:hover{color:var(--fg);border-color:color-mix(in srgb,var(--acc) 42%,var(--bg));background:color-mix(in srgb,var(--acc) 18%,var(--bg))}
+
+/* ---- 字段 / 按钮 / 焦点 ---- */
+.f{min-width:0}
+.f>label{display:block;margin-bottom:4px;font:10.5px var(--mono);color:var(--dim2);letter-spacing:.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.f input[type=text],.f select{width:100%;min-width:0;height:30px;padding:0 7px;font-size:12px;border-radius:6px;background:color-mix(in srgb,var(--acc) 9%,var(--bg));border:1px solid var(--line)}
+.f input[type=text]:hover,.f select:hover{border-color:color-mix(in srgb,var(--acc) 39%,var(--bg))}
+.f input[type=text]:focus,.f select:focus{outline:none;border-color:color-mix(in srgb,var(--acc) 68%,var(--bg));box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 16%,transparent)}
+.f input[type=text]::placeholder{color:color-mix(in srgb,var(--acc) 51%,var(--bg))}
+.gc-ops button.mini,.gc-del button.mini{height:30px;padding:0 12px;display:inline-flex;align-items:center}
+button.primary:hover{background:color-mix(in srgb,var(--acc) 37%,var(--bg));border-color:color-mix(in srgb,var(--acc) 58%,var(--bg))}
+button.bad:hover{background:color-mix(in srgb,var(--bad) 18%,var(--bg));border-color:color-mix(in srgb,var(--bad) 40%,var(--bg));color:color-mix(in srgb,var(--bad) 60%,var(--fg))}
+.card button.primary.full{width:100%;height:34px;margin-top:3px}
+button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+
+/* ---- 空态 ---- */
+.empty{grid-column:1/-1;text-align:center;padding:36px 18px 38px}
+.empty .em-ico{width:42px;height:42px;margin:0 auto 12px;border:1px dashed color-mix(in srgb,var(--acc) 38%,var(--bg));border-radius:11px;display:flex;align-items:center;justify-content:center;color:var(--dim2)}
+.empty .em-b{font-size:14px;font-weight:600;color:var(--fg);letter-spacing:.2px}
+.empty p{max-width:540px;margin:6px auto 0;font-size:12px;line-height:1.8;color:var(--dim)}
+.empty p.dim2{color:var(--dim2);font-size:11.5px}
+.empty .em-act{margin-top:14px}
+.btnlink{display:inline-flex;align-items:center;height:30px;padding:0 13px;border:1px solid color-mix(in srgb,var(--acc) 42%,var(--bg));border-radius:7px;background:color-mix(in srgb,var(--acc) 25%,var(--bg));color:color-mix(in srgb,var(--acc) 24%,var(--fg));font-size:12px;text-decoration:none}
+.btnlink:hover{background:color-mix(in srgb,var(--acc) 33%,var(--bg));border-color:color-mix(in srgb,var(--acc) 58%,var(--bg));color:color-mix(in srgb,var(--acc) 12%,var(--fg))}
+
+/* ---- 规则 ---- */
+.rules ul{margin:0;padding-left:15px;font-size:11.5px;color:var(--dim2);line-height:1.8}
+.rules li{margin:3px 0}
+.rules b{color:var(--dim);font-weight:600}
+
+/* ---- 小屏 ---- */
+@media (max-width:1200px){
+ .gsplit{grid-template-columns:minmax(0,1fr)}
+ .glist{grid-template-columns:repeat(auto-fill,minmax(460px,1fr))}
+}
+@media (max-width:680px){
+ .glist{grid-template-columns:1fr;padding:10px}
+ .gc-head{grid-template-columns:1fr}
+ .gc-no{align-self:flex-start;margin-bottom:0}
+ .gc-cnt{justify-self:start}
+ .gc-tpl{max-width:none;flex-basis:100%}
+ .gc-ops button.mini{width:100%}
+ .gc-acts{margin-right:0}
+ .card>h2 .r{display:none}
+}
+</style></head><body>
 <header><h1>分组与默认模板</h1>
-<div class="chips"><span class="chip">分组数<b>{{GCOUNT}}</b></span><span class="chip">分组手动指定</span></div>
+<div class="chips"><span class="chip">分组数<b>{{GCOUNT}}</b></span><span class="chip">已认证已归组<b>{{DEV_GROUPED}}</b></span><span class="chip">已认证未分组<b>{{DEV_UNGROUPED}}</b></span></div>
 {{USERMENU}}</header>
 <div class="tabs">{{NAV}}</div>
-<main>
-<div class="split">
-<div class="card"><h2>分组列表<span class="r">改名 / 设默认模板 / 删除</span></h2>
-<table><thead><tr><th>分组（可改名、备注）</th><th class="num">设备数</th><th>默认模板</th><th>操作</th></tr></thead>
-<tbody>{{ROWS}}</tbody></table></div>
-<div>
-<div class="card" style="margin-bottom:12px"><h2>新建分组</h2><div class="pad">
-<form method="post" action="/groups/save"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="id" value="0">
-<div class="field"><label>分组名</label><input type="text" name="name" placeholder="例如：华东仓 / 货架区 / 门口"></div>
-<div class="field"><label>备注</label><input type="text" name="note" placeholder="可选"></div>
-<button class="primary" style="width:100%">创建分组</button></form>
-</div></div>
-<div class="card"><h2>规则</h2><div class="pad hint">
-· 分组<b style="color:#e6edf3">手动指定</b>：在「设备」页给每台设备选分组，待认证设备批准时可直接选。<br>
-· 每个分组可设一套<b style="color:#e6edf3">默认模板</b>，组内设备心跳时按模板下发；未设则沿用全局默认。<br>
-· 模板在「模板」页维护；删除分组时组内设备变为未分组，不会删设备。<br>
-· 所有改动都写操作日志。
-</div></div>
+<main class="gmain">
+{{BANNER}}
+<div class="lead">分组把设备按区域 / 班组归类，并给整组指定一套<b>默认模板</b>；未指定模板的组沿用全局默认。所有改动都写操作日志。</div>
+<div class="split gsplit">
+<div class="gcol">
+<div class="card"><h2>分组列表<span class="r">共 {{GCOUNT}} 个 · 改名 / 备注 / 默认模板 / 排序 / 删除</span></h2>
+<div class="glist">{{ROWS}}</div></div>
 </div>
-</div></main></body></html>
+<div class="gcol">
+{{NEWGROUP}}
+<div class="card"><h2>规则与优先级</h2><div class="pad rules"><ul>
+<li><b>手动指定</b>：在「设备」页给每台设备选分组；待认证设备批准时可直接选。</li>
+<li><b>默认模板</b>：每个分组可设一套，组内设备心跳时按模板下发；未设则沿用全局默认。卡片里的「保存」同时保存名称 / 备注 / 默认模板；<b>模板有变更时会先弹确认并清掉组内全部单设备覆盖</b>（与下发页一致，覆盖优先级更高，不清会盖住组模板）；模板未变不清。</li>
+<li><b>排序</b>：卡片上的 ▲ / ▼ 调整分组顺序；看板分组标签、概览与设备页都按这个顺序排列。</li>
+<li><b>模板</b>在「模板」页维护；删除分组时组内设备变为未分组，不会删设备。</li>
+<li><b>优先级</b>：全局默认 → 分组模板 → 单设备覆盖（「下发」页）。</li>
+</ul></div></div>
+</div>
+</div>
+</main></body></html>

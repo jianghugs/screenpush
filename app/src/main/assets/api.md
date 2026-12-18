@@ -1,6 +1,6 @@
 # 屏幕推流器 · 内置接口文档
 
-App 内置 HTTP 接口：**无鉴权**，同一局域网直接调用，可远程启动/停止推流、改配置、查状态。
+App 内置 HTTP 接口：**无鉴权**，同一局域网用 curl / adb 桥接直接调用，可远程启动/停止推流、改配置、查状态。
 接口随 App 进程存活；App 未运行时接口不可用。
 
 - 版本：API v1
@@ -8,6 +8,20 @@ App 内置 HTTP 接口：**无鉴权**，同一局域网直接调用，可远程
 - 基础地址：`http://<手机IP>:8866`
 - 鉴权：无（不需要任何 header / token）
 - 返回：JSON，UTF-8
+
+## 请求防护（v4.4 起）
+
+- **拒绝浏览器来源**：带 `Origin` 头，或 `Sec-Fetch-Site` 不是 `none`（顶层导航）的请求一律 **403** `cross_site_blocked`。
+  局域网里任意网页 / 本地页面不能再用 `fetch()` 驱动本机接口。curl、adb 桥接、Python `urllib` 不带这些头，不受影响。
+- **POST/PUT 带请求体必须 `Content-Type: application/json`**（或 `application/*+json`），否则 **415** `unsupported_media_type`。
+  无请求体的 `POST /api/v1/stop` 不受影响。
+- **请求体上限 64KB**：`Content-Length` 超过 65536 直接 **413** `payload_too_large`（不再截断）。
+- **参数校验**：`res` 只允许 `720/1080/1440`；`fps` `1..60`；`bitrate` `100..40000`；
+  `orient` 只允许 `portrait/landscape/follow`（或 `0/1/2`）；`audio` 只允许 `internal/mic/none`（或 `0/1/2`）；
+  `source` 只允许 `screen/back/front`（或 `0/1/2`）。非法返回 **400** `bad_param`。
+- **JSON 解析失败**（格式错误、类型不对）返回 **400** `invalid_json`。
+- **`/fleet` 远程写默认关闭**：`PUT/POST /api/v1/fleet` 只接受本机回环来源（`adb forward tcp:8866 tcp:8866` 后访问 `127.0.0.1:8866`），
+  从局域网 IP 直接写返回 **403** `fleet_write_restricted`；`GET /api/v1/fleet` 不受限。
 
 ---
 
@@ -96,8 +110,8 @@ curl http://<手机IP>:8866/api/v1/status
   "consentCached": false,
   "consentReusable": false,
   "serviceAlive": true,
-  "version": "3.2",
-  "versionCode": 8,
+  "version": "4.4",
+  "versionCode": 20,
   "port": 8866
 }
 ```
@@ -126,9 +140,9 @@ curl http://<手机IP>:8866/api/v1/status
 
 - `target` 目标 id，指定用哪个保存的目标
 - `url` 推流地址，如 `rtmp://192.168.0.213:1935/cam`
-- `res` 分辨率长边：`720` 或 `1080`
-- `fps` 帧率，默认 30
-- `bitrate` 码率 kbps，默认 4500
+- `res` 分辨率**短边**像素：`720` / `1080` / `1440`（长边按屏幕比例推算；非法返回 400 `bad_param`）
+- `fps` 帧率 `1..60`，默认 30
+- `bitrate` 码率 kbps `100..40000`，默认沿用当前目标的配置（出厂默认 8000）
 - `audio` 音频源：`internal`（内部声音）/ `mic`（麦克风）/ `none`
 - `orient` 方向：`portrait`（竖屏）/ `landscape`（横屏）/ `follow`（跟随屏幕旋转）
 - `save` 是否把这次参数写进当前目标，`true` / `false`，默认 `false`
@@ -161,6 +175,9 @@ curl http://<手机IP>:8866/api/v1/status
 
 `GET` 读取当前目标；`PUT` 修改并保存（只改你给的字段）。
 
+字段校验同 `/start`（`res` 短边 720/1080/1440、`fps` 1..60、`bitrate` 100..40000、`orient`/`audio`/`source` 白名单）；
+`autoStart=true` 会自动把其它目标的 `autoStart` 关掉（全局唯一）。
+
 ```
 curl http://<手机IP>:8866/api/v1/config
 
@@ -171,7 +188,7 @@ curl -X PUT http://<手机IP>:8866/api/v1/config -H 'Content-Type: application/j
 返回：
 
 ```json
-{"ok": true, "current": {"id": "t1", "name": "PC1080", "url": "rtmp://192.168.0.213:1935/cam", "res": 1080, "fps": 30, "bitrate": 4500, "orient": 0, "audio": 0}}
+{"ok": true, "current": {"id": "t1", "name": "PC1080", "url": "rtmp://192.168.0.213:1935/cam", "res": 1080, "fps": 30, "bitrate": 8000, "orient": 0, "audio": 0}}
 ```
 
 ---
@@ -187,11 +204,13 @@ curl http://<手机IP>:8866/api/v1/targets
 ```json
 {"ok": true, "currentId": "t1", "items": [
   {"id": "t1", "name": "PC1080", "url": "rtmp://192.168.0.213:1935/cam",
-   "orient": 2, "res": 1080, "fps": 30, "bitrate": 4500, "audio": 0}
+   "orient": 2, "res": 1080, "fps": 30, "bitrate": 8000, "audio": 0, "autoStart": false}
 ]}
 ```
 
 `orient`：0 竖屏 / 1 横屏 / 2 跟随屏幕；`audio`：0 内部 / 1 麦克风 / 2 静音。
+
+`autoStart` 全局唯一：任意目标（`POST /targets`、`PUT /config`、App 内编辑）设为 `true` 时，其它目标的 `autoStart` 自动变 `false`。
 
 新增或更新（带 `id` 即更新，未给的字段沿用原值）：
 
@@ -210,25 +229,54 @@ curl -X DELETE 'http://<手机IP>:8866/api/v1/targets?id=t2'
 
 ## 九、GET /api/v1/version
 
+只接受 `GET`，其它方法返回 **405** `method_not_allowed`。
+
 ```json
-{"ok": true, "app": "屏幕推流器", "package": "com.dsh.screenpush", "version": "3.1", "versionCode": 7, "apiVersion": "1", "port": 8866, "auth": "none"}
+{"ok": true, "app": "屏幕推流器", "package": "com.dsh.screenpush", "version": "4.4", "versionCode": 20, "apiVersion": "1", "port": 8866, "auth": "none"}
 ```
 
 ---
 
-## 十、错误码
+## 十、集群上报 /api/v1/fleet
+
+`GET` 查看集群上报状态（`state / lastReportMs / lastError / deviceId / url / reportSec / region / hasToken / config / lastMetrics` 等）。
+
+`PUT`（或 `POST`）配置集群地址 / 注册密钥 / 区域 / 上报间隔；`{"resetToken":true}` 会清空令牌并在下一轮重新注册。
+**默认只允许本机回环来源**（防局域网他人改地址/密钥把设备指到别处）：
+
+```
+adb forward tcp:8866 tcp:8866
+curl -X PUT http://127.0.0.1:8866/api/v1/fleet -H 'Content-Type: application/json' \
+  -d '{"url":"https://models.jianghugs.shop","key":"sk-reg-...","region":"sh","reportSec":600}'
+```
+
+从局域网 IP 直接 `PUT/POST /api/v1/fleet` 返回 **403** `fleet_write_restricted`。
+
+上报器行为：`401`（令牌失效）**不会**自动清令牌重注册（避免服务端把已批准设备降级为 pending），
+状态变为「令牌失效，需重新授权」并退避 1 小时；只有显式 `resetToken` 才清空令牌重新注册。`403` = 已注册但未获 Web 批准，保留令牌等批准（每分钟重试）。
+
+---
+
+## 十一、错误码
 
 - `need_projection_consent` (409) 屏幕源需要人工确认录屏授权（Android 14+ 每次起流都要确认；Android 13 及以下仅需首次确认），去手机点一次「开始推流」
+- `need_foreground` (409) 摄像头源需在手机上进入 App 操作
 - `no_url` (400) 没有推流地址
 - `target_not_found` (400) 指定的 target id 不存在
 - `empty_body` (400) 需要请求体但为空
+- `bad_param` (400) 参数不合法（res/fps/bitrate/orient/audio/source，见上）
+- `invalid_json` (400) 请求体 JSON 解析失败或字段类型不对
+- `cross_site_blocked` (403) 浏览器跨站 / 本地页面请求（带 Origin 或非顶层导航的 Sec-Fetch-Site）
+- `fleet_write_restricted` (403) `/fleet` 远程写默认关闭，仅限本机回环（adb forward）
 - `method_not_allowed` (405) 方法不对
+- `payload_too_large` (413) 请求体超过 65536 字节
+- `unsupported_media_type` (415) POST/PUT 带请求体时 Content-Type 不是 application/json
 - `not_found` (404) 路径不存在
 - `server_error` (500) 服务内部异常
 
 ---
 
-## 十一、排查
+## 十二、排查
 
 - 连不上：确认手机和电脑同一 Wi-Fi；确认 App 在运行（下拉通知里有「屏幕推流」常驻通知）。
 - `consentCached=false`：打开 App 点一次「开始推流」，弹框点「立即开始」。Android 13 及以下做完这一次，后续远程 `start` 就不必再弹框；Android 14+ 每次都要点。

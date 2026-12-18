@@ -1,38 +1,216 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>模板 · 手机集群</title><link rel="stylesheet" href="/static/app.css"></head><body>
+<title>模板 · 手机集群</title><link rel="stylesheet" href="/static/app.css">
+<style>
+/* 模板页专属样式（app.css 不动）：模板卡片 + 字段网格 + 开关 + 折叠面板 + 空态 */
+main.tmain{max-width:1760px}
+.lead{font-size:11.5px;color:var(--dim2);line-height:1.7;padding:0 2px 10px}
+.lead b{color:var(--dim);font-weight:600}
+.tsplit{grid-template-columns:minmax(0,1fr) 372px}
+.tcol{display:flex;flex-direction:column;gap:12px;min-width:0}
+.flash{display:flex;align-items:center;gap:8px;margin-bottom:10px;padding:8px 12px;border:1px solid color-mix(in srgb,var(--ok) 32%,var(--bg));border-left:3px solid var(--ok);border-radius:8px;background:color-mix(in srgb,var(--ok) 9%,var(--bg));color:var(--ok);font-size:12px}
+.flash.err{border-color:color-mix(in srgb,var(--bad) 38%,var(--bg));border-left-color:var(--bad);background:color-mix(in srgb,var(--bad) 10%,var(--bg));color:color-mix(in srgb,var(--bad) 72%,var(--fg))}
+.flash.ro{border-color:var(--line);border-left-color:var(--dim2);background:var(--panel2);color:var(--dim)}
+.inh{display:inline-block;margin-left:4px;padding:0 4px;border:1px solid var(--line2);border-radius:4px;font:10px var(--mono);color:var(--dim2);vertical-align:1px}
+
+/* ---- 模板卡片网格 ---- */
+.tgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(560px,1fr));gap:11px;padding:12px}
+.tcard{display:flex;flex-direction:column;min-width:0;background:var(--panel2);border:1px solid var(--line);border-radius:10px;overflow:hidden;transition:border-color .12s,box-shadow .12s}
+.tcard:hover{border-color:color-mix(in srgb,var(--acc) 39%,var(--bg));box-shadow:0 6px 18px rgba(0,0,0,.22)}
+.tc-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 12px;background:color-mix(in srgb,var(--acc) 12%,var(--bg));border-bottom:1px solid var(--line2)}
+.tc-no{flex:none;font:10.5px var(--mono);color:var(--dim2);border:1px solid var(--line);background:var(--panel2);border-radius:5px;padding:2px 6px}
+.tc-nmlb{flex:none;font:10.5px var(--mono);color:var(--dim2);letter-spacing:.2px}
+.tcard input.tc-nm{flex:1 1 140px;width:auto;min-width:110px;height:26px;padding:0 7px;margin:0;background:transparent;border:1px solid transparent;border-radius:6px;font-family:inherit;font-size:13.5px;font-weight:600;letter-spacing:.1px;color:var(--fg)}
+.tcard input.tc-nm:hover{border-color:var(--line);background:color-mix(in srgb,var(--acc) 9%,var(--bg))}
+.tcard input.tc-nm:focus{outline:none;border-color:color-mix(in srgb,var(--acc) 68%,var(--bg));background:color-mix(in srgb,var(--acc) 9%,var(--bg));box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 16%,transparent)}
+.tc-age{flex:none;font:10.5px var(--mono);color:var(--dim2);white-space:nowrap}
+.tc-del{flex:none;margin-left:auto}
+.tc-acts{display:flex;align-items:center;gap:6px;flex:none;margin-left:auto}
+.tc-acts .tc-del{margin-left:0}
+.tc-dup{flex:none}
+.tc-acts .hlink,.fold>summary .hlink{display:inline-flex;align-items:center;height:26px;padding:0 9px;border:1px solid color-mix(in srgb,var(--acc) 42%,var(--bg));border-radius:5px;background:color-mix(in srgb,var(--acc) 14%,var(--bg));color:color-mix(in srgb,var(--acc) 45%,var(--fg));font:11px var(--mono);white-space:nowrap;text-decoration:none}
+.tc-acts .hlink:hover,.fold>summary .hlink:hover{border-color:color-mix(in srgb,var(--acc) 62%,var(--bg));background:color-mix(in srgb,var(--acc) 24%,var(--bg));color:var(--fg)}
+.tc-use{display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:8px 12px 0;font-size:11px;color:var(--dim)}
+.tc-use .tc-use-n{font:10.5px var(--mono);color:var(--dim);white-space:nowrap}
+.tc-use .tc-use-g{display:inline-flex;align-items:center;font:10.5px/1.5 var(--mono);color:color-mix(in srgb,var(--acc) 49%,var(--fg));border:1px solid color-mix(in srgb,var(--acc) 42%,var(--bg));background:color-mix(in srgb,var(--acc) 14%,var(--bg));border-radius:5px;padding:2px 7px;white-space:nowrap}
+.tc-use.none{color:var(--dim2);font-size:11px}
+.tc-badges{display:flex;flex-wrap:wrap;align-items:center;gap:5px;padding:9px 12px 10px;border-bottom:1px solid var(--line2)}
+.bd{display:inline-flex;align-items:center;font:10.5px/1.5 var(--mono);color:var(--dim);border:1px solid var(--line2);background:color-mix(in srgb,var(--acc) 10%,var(--bg));border-radius:5px;padding:2px 7px;white-space:nowrap}
+.bd.hi{color:var(--fg);border-color:color-mix(in srgb,var(--acc) 38%,var(--bg));background:color-mix(in srgb,var(--acc) 17%,var(--bg))}
+.bd.acc{color:color-mix(in srgb,var(--acc) 49%,var(--fg));border-color:color-mix(in srgb,var(--acc) 42%,var(--bg));background:color-mix(in srgb,var(--acc) 14%,var(--bg))}
+.bd.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 32%,var(--bg));background:color-mix(in srgb,var(--ok) 10%,var(--bg))}
+.bd.off{color:var(--dim2);border-style:dashed;background:transparent}
+.bd.mut{color:var(--dim2)}
+.bd.uri{display:inline-block;max-width:min(320px,100%);overflow:hidden;text-overflow:ellipsis;vertical-align:bottom}
+
+/* ---- 编辑区字段网格 ---- */
+.tc-form{padding:11px 12px 12px}
+.fgrid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:9px 8px}
+.g2{grid-column:span 2}.g3{grid-column:span 3}.g4{grid-column:span 4}.g6{grid-column:span 6}.g12{grid-column:span 12}
+.f{min-width:0}
+.f>label,.flb{display:block;margin-bottom:4px;font:10.5px var(--mono);color:var(--dim2);letter-spacing:.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.f>label .lbh{color:color-mix(in srgb,var(--acc) 55%,var(--bg));font-weight:400;letter-spacing:0}
+.f input[type=text],.f select{width:100%;min-width:0;height:30px;padding:0 7px;font-size:12px;border-radius:6px;background:color-mix(in srgb,var(--acc) 9%,var(--bg));border:1px solid var(--line)}
+.f input[type=text]:hover,.f select:hover{border-color:color-mix(in srgb,var(--acc) 39%,var(--bg))}
+.f input[type=text]:focus,.f select:focus{outline:none;border-color:color-mix(in srgb,var(--acc) 68%,var(--bg));box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 16%,transparent)}
+.f input[type=text]::placeholder{color:color-mix(in srgb,var(--acc) 51%,var(--bg))}
+
+/* ---- 开关（checkbox 改 toggle 样式，name 不变） ---- */
+.swrow{display:flex;gap:7px;flex-wrap:wrap}
+.sw{display:inline-flex;align-items:center;gap:7px;height:30px;padding:0 10px;border:1px solid var(--line);border-radius:7px;background:color-mix(in srgb,var(--acc) 10%,var(--bg));font-size:11.5px;color:var(--dim);cursor:pointer;user-select:none;white-space:nowrap}
+.sw:hover{border-color:color-mix(in srgb,var(--acc) 44%,var(--bg));color:var(--fg)}
+.sw input{appearance:none;-webkit-appearance:none;flex:none;width:28px;height:16px;margin:0;border-radius:9px;background:color-mix(in srgb,var(--acc) 20%,var(--bg));border:1px solid color-mix(in srgb,var(--acc) 36%,var(--bg));position:relative;cursor:pointer;transition:background .15s,border-color .15s}
+.sw input::after{content:"";position:absolute;left:2px;top:2px;width:10px;height:10px;border-radius:50%;background:var(--dim2);transition:left .15s,background .15s}
+.sw input:checked{background:color-mix(in srgb,var(--acc) 25%,var(--bg));border-color:color-mix(in srgb,var(--acc) 42%,var(--bg))}
+.sw input:checked::after{left:14px;background:var(--acc)}
+.sw input:checked+.sw-t{color:var(--fg)}
+.sw input:focus{outline:none;box-shadow:none;border-color:color-mix(in srgb,var(--acc) 36%,var(--bg))}
+.sw input:checked:focus{border-color:color-mix(in srgb,var(--acc) 42%,var(--bg))}
+.sw input:focus-visible{box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 30%,transparent)}
+/* 三态开关（继承 / 开 / 关）：<select> 版，区别于 disabled 的 checkbox */
+.tri{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 8px 0 10px;border:1px solid var(--line);border-radius:7px;background:color-mix(in srgb,var(--acc) 10%,var(--bg));font-size:11.5px;color:var(--dim);white-space:nowrap}
+.tri:hover{border-color:color-mix(in srgb,var(--acc) 44%,var(--bg));color:var(--fg)}
+.tri>.tri-t{line-height:1}
+.f .tri select,.tri select{width:auto;min-width:0;height:24px;padding:0 4px;font-size:11.5px;border-radius:5px;background:var(--panel2);border:1px solid var(--line);color:var(--fg)}
+.f .tri select:hover,.tri select:hover{border-color:color-mix(in srgb,var(--acc) 44%,var(--bg))}
+/* 开关组语义分组：原先是 span.flb「开关」（读屏不会把它当组名）—— 改为 fieldset + legend（不引入 JS） */
+fieldset.swset{margin:0;padding:0;border:0;min-width:0}
+fieldset.swset>legend{padding:0;float:none}
+
+/* ---- 卡片底部 / 按钮 / 焦点 ---- */
+.tc-foot{display:flex;align-items:center;justify-content:flex-end;gap:10px;flex-wrap:wrap;margin-top:11px;padding-top:10px;border-top:1px dashed var(--line2)}
+.tc-foot .hint{flex:1 1 140px;min-width:0}
+.tcard button,.fold button{white-space:nowrap}
+button.primary:hover{background:color-mix(in srgb,var(--acc) 37%,var(--bg));border-color:color-mix(in srgb,var(--acc) 58%,var(--bg))}
+button.bad:hover{background:color-mix(in srgb,var(--bad) 18%,var(--bg));border-color:color-mix(in srgb,var(--bad) 40%,var(--bg));color:color-mix(in srgb,var(--bad) 60%,var(--fg))}
+.tc-foot button.primary{flex:none;height:32px;padding:0 16px;font-weight:500}
+.tc-del button.mini{height:26px;padding:0 9px;display:inline-flex;align-items:center}
+.tc-dup button.mini{height:26px;padding:0 9px;display:inline-flex;align-items:center}
+.card button.primary.full,.fold button.primary.full{width:100%;height:34px;margin-top:3px}
+button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+
+/* ---- 折叠面板（新建模板 / 全局默认） ---- */
+.fold{background:var(--panel);border:1px solid var(--line);border-radius:9px;overflow:hidden}
+.fold>summary{display:flex;align-items:center;gap:8px;padding:10px 13px;cursor:pointer;list-style:none;font-size:12.5px;color:var(--dim);user-select:none}
+.fold>summary::-webkit-details-marker{display:none}
+.fold>summary::before{content:"";flex:none;width:5px;height:5px;margin-right:1px;border-right:1.5px solid var(--dim2);border-bottom:1.5px solid var(--dim2);transform:rotate(-45deg);transition:transform .15s}
+.fold[open]>summary::before{transform:rotate(45deg)}
+.fold>summary:hover{color:var(--fg);background:color-mix(in srgb,var(--acc) 16%,var(--bg))}
+.fold>summary .fh{flex:none;font-weight:500;white-space:nowrap}
+.fold>summary .r{flex:1 1 auto;min-width:0;margin-left:auto;text-align:right;font:10.5px var(--mono);color:var(--dim2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fold[open]>summary{color:var(--fg);border-bottom:1px solid var(--line2)}
+.fold[open]>summary:hover{background:transparent}
+.fold .fgrid{gap:8px 7px}
+.fold .f>label{font-size:10px}
+
+/* ---- 空态 ---- */
+.empty{grid-column:1/-1;text-align:center;padding:36px 18px 38px}
+.empty .em-ico{width:42px;height:42px;margin:0 auto 12px;border:1px dashed color-mix(in srgb,var(--acc) 38%,var(--bg));border-radius:11px;display:flex;align-items:center;justify-content:center;color:var(--dim2)}
+.empty .em-b{font-size:14px;font-weight:600;color:var(--fg);letter-spacing:.2px}
+.empty p{max-width:540px;margin:6px auto 0;font-size:12px;line-height:1.8;color:var(--dim)}
+.empty p.dim2{color:var(--dim2);font-size:11.5px}
+.empty .em-act{margin-top:14px}
+.btnlink{display:inline-flex;align-items:center;height:30px;padding:0 13px;border:1px solid color-mix(in srgb,var(--acc) 42%,var(--bg));border-radius:7px;background:color-mix(in srgb,var(--acc) 25%,var(--bg));color:color-mix(in srgb,var(--acc) 24%,var(--fg));font-size:12px;text-decoration:none}
+.btnlink:hover{background:color-mix(in srgb,var(--acc) 33%,var(--bg));border-color:color-mix(in srgb,var(--acc) 58%,var(--bg));color:color-mix(in srgb,var(--acc) 12%,var(--fg))}
+
+/* ---- 规则 ---- */
+.rules ul{margin:0;padding-left:15px;font-size:11.5px;color:var(--dim2);line-height:1.8}
+.rules li{margin:3px 0}
+.rules b{color:var(--dim);font-weight:600}
+
+/* ---- 小屏 ---- */
+@media (max-width:1200px){
+ .tsplit{grid-template-columns:minmax(0,1fr)}
+ .tgrid{grid-template-columns:repeat(auto-fill,minmax(460px,1fr))}
+}
+@media (max-width:680px){
+ .tgrid{grid-template-columns:1fr;padding:10px}
+ .fgrid{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .fgrid .f{grid-column:auto}
+ .fgrid .f.g12{grid-column:1/-1}
+ .tc-head{gap:6px}
+ .card>h2 .r{display:none}
+}
+</style></head><body>
 <header><h1>配置模板库</h1>
-<div class="chips"><span class="chip">模板数<b>{{TCOUNT}}</b></span><span class="chip">分组可各自绑定</span></div>
+<div class="chips"><span class="chip">模板数<b>{{TCOUNT}}</b></span><span class="chip">已绑定分组<b>{{BOUND}}</b></span><span class="chip">自定义推流<b>{{RTMPCNT}}</b></span></div>
 {{USERMENU}}</header>
 <div class="tabs">{{NAV}}</div>
-<main>
-<div class="split">
-<div class="card"><h2>模板列表<span class="r">宽 高 帧率 码率 上报 CPU 温度 低电量</span></h2>
-<table><thead><tr><th>模板（可直接改后保存）</th><th>配置摘要</th><th>操作</th></tr></thead>
-<tbody>{{ROWS}}</tbody></table></div>
-<div>
-<div class="card" style="margin-bottom:12px"><h2>新建模板</h2><div class="pad">
-<form method="post" action="/templates/save"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="id" value="0">
-<div class="field"><label>模板名</label><input type="text" name="name" placeholder="例如：户外机 720p 1.5M"></div>
-<div class="field"><label>推流地址</label><input type="text" name="rtmp" value="{{D_RTMP}}"></div>
-<div class="row">
-<div class="field" style="flex:1 1 70px"><label>宽</label><input type="text" name="width" value="{{D_W}}"></div>
-<div class="field" style="flex:1 1 70px"><label>高</label><input type="text" name="height" value="{{D_H}}"></div>
-<div class="field" style="flex:1 1 60px"><label>帧率</label><input type="text" name="fps" value="{{D_FPS}}"></div>
-<div class="field" style="flex:1 1 90px"><label>码率</label><input type="text" name="bitrate_kbps" value="{{D_BR}}"></div>
+<main class="tmain">
+{{BANNER}}
+<div class="lead">模板是一套<b>推流地址 + 画质 + 负载保护</b>参数。分组绑定模板后，组内设备下次心跳即按模板下发；优先级：全局默认 → 分组模板 → 单设备覆盖（下发页）。</div>
+<div class="split tsplit">
+<div class="tcol">
+<div class="card"><h2>模板列表<span class="r">改字段 → 点「保存修改」· 复制不改分组绑定 · 删除只解绑分组，不删设备</span></h2>
+<div class="tgrid">{{ROWS}}</div></div>
 </div>
-<div class="row" style="margin-top:11px">
-<div class="field" style="flex:1 1 90px"><label>上报 s</label><input type="text" name="report_sec" value="{{D_REPORT}}"></div>
-<div class="field" style="flex:1 1 60px"><label>CPU%</label><input type="text" name="cpu_limit" value="{{D_CPU}}"></div>
-<div class="field" style="flex:1 1 60px"><label>温度</label><input type="text" name="temp_limit" value="{{D_TEMP}}"></div>
-<div class="field" style="flex:1 1 60px"><label>低电</label><input type="text" name="battery_stop" value="{{D_BAT}}"></div>
+<div class="tcol">
+<details class="fold" id="newtpl" open{{NEWTPL_HIDE}}>
+<summary><span class="fh">新建模板</span><span class="r">留空 = 继承全局默认（不写入模板 JSON）</span></summary>
+<div class="pad">
+<form method="post" action="/templates/save">
+<input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="id" value="0">
+<div class="fgrid">
+<div class="f g12"><label for="n-name">模板名</label><input id="n-name" type="text" name="name" placeholder="例如：户外机 720p 1.5M" maxlength="32" autocomplete="off"></div>
+<div class="f g12"><label for="n-rtmp">推流地址 <span class="lbh">支持 {device_id} / {name} 占位（优先替换成 ADB 序列号）· 留空沿用全局默认</span></label><input id="n-rtmp" type="text" name="rtmp" value="" placeholder="{{NPH_RTMP}}"></div>
+<div class="f g4"><label for="n-w">宽</label><input id="n-w" type="text" name="width" value="" placeholder="{{NPH_W}}" inputmode="numeric" pattern="[0-9]*" maxlength="8"></div>
+<div class="f g4"><label for="n-h">高</label><input id="n-h" type="text" name="height" value="" placeholder="{{NPH_H}}" inputmode="numeric" pattern="[0-9]*" maxlength="8"></div>
+<div class="f g4"><label for="n-fps">帧率 fps</label><input id="n-fps" type="text" name="fps" value="" placeholder="{{NPH_FPS}}" inputmode="numeric" pattern="[0-9]*" maxlength="8"></div>
+<div class="f g6"><label for="n-br">码率 kbps</label><input id="n-br" type="text" name="bitrate_kbps" value="" placeholder="{{NPH_BR}}" inputmode="numeric" pattern="[0-9]*" maxlength="8"></div>
+<div class="f g6"><label for="n-rep">上报间隔 秒</label><input id="n-rep" type="text" name="report_sec" value="" placeholder="{{NPH_REPORT}}" inputmode="numeric" pattern="[0-9]*" maxlength="8"></div>
+<div class="f g4"><label for="n-cpu">CPU 上限 % <span class="lbh">看板告警</span></label><input id="n-cpu" type="text" name="cpu_limit" value="" placeholder="{{NPH_CPU}}" inputmode="numeric" pattern="[0-9]*" maxlength="8"></div>
+<div class="f g4"><label for="n-temp">温度上限 °C <span class="lbh">看板告警</span></label><input id="n-temp" type="text" name="temp_limit" value="" placeholder="{{NPH_TEMP}}" inputmode="numeric" pattern="[0-9]*" maxlength="8"></div>
+<div class="f g4"><label for="n-bat">低电量停推 %</label><input id="n-bat" type="text" name="battery_stop" value="" placeholder="{{NPH_BAT}}" inputmode="numeric" pattern="[0-9]*" maxlength="8"></div>
+<div class="f g6"><label for="n-codec">编码</label><select id="n-codec" name="codec" aria-describedby="tpl-apk-hint-new"><option value="" selected>继承（全局默认：{{D_CODEC_NAME}}）</option><option value="h264">H.264</option><option value="h265" disabled>H.265（APK 暂不支持）</option></select></div>
+<div class="f g6"><label for="n-gop">关键帧间隔</label><input id="n-gop" type="text" name="gop" value="" placeholder="{{NPH_GOP}}" inputmode="numeric" pattern="[0-9]*" maxlength="8"></div>
+<fieldset class="f g12 swset"><legend class="flb">开关</legend>
+<div class="swrow">
+{{NAUTO}}
+{{NRECONN}}
+<label class="sw" title="APK 尚未读取该字段 —— 控件已禁用，仅保留记录值（不生效）"><input type="checkbox" name="screen_off" disabled aria-describedby="tpl-apk-hint-new"><span class="sw-t">息屏继续推流（APK 暂不支持）</span></label>
+</div></fieldset>
+<div class="hint" id="tpl-apk-hint-new" style="grid-column:1/-1">APK 4.4 实际读取：推流地址、宽/高（短边≥1080 取 1080，否则 720）、帧率、码率、关键帧间隔、上报间隔、开播自动起流、断流自动重连、低电量停推（屏幕源 / 摄像头源都支持断流重连）。<br>CPU/温度上限仅用于看板「高负载 / 过热」告警；H.265、息屏继续推流暂未在 APK 生效（已禁用）。</div>
 </div>
-<button class="primary" style="width:100%;margin-top:14px">创建模板</button></form>
-</div></div>
-<div class="card"><h2>规则</h2><div class="pad hint">
-· 模板是一套推流 + 负载参数，绑定到分组后对组内所有设备生效。<br>
-· 未填的项沿用全局默认（下发页维护）。<br>
-· 改模板后绑定它的分组下设备下次心跳即生效。
-</div></div>
+<button class="primary full">创建模板</button>
+</form>
 </div>
-</div></main></body></html>
+</details>
+<details class="fold" id="gdef"{{GDEF_HIDE}}>
+<summary><span class="fh">全局默认（兜底）</span><a class="hlink" href="/config-history?kind=global" title="查看全局默认的历史版本、字段差异，并可回滚到旧版本">历史</a><span class="r">{{DEFSUM}}</span></summary>
+<div class="pad">
+<form method="post" action="/templates/default">
+<input type="hidden" name="csrf" value="{{CSRF}}">
+<div class="fgrid">
+<div class="f g12"><label for="d-rtmp">推流地址 <span class="lbh">可用 {device_id} 或 {name} 占位；两者都优先替换成设备「ADB 序列号」（没填则用 APK 设备号）</span></label><input id="d-rtmp" type="text" name="rtmp" value="{{D_RTMP}}"></div>
+<div class="f g4"><label for="d-w">宽</label><input id="d-w" type="text" name="width" value="{{D_W}}" inputmode="numeric" pattern="[0-9]*" maxlength="8"></div>
+<div class="f g4"><label for="d-h">高</label><input id="d-h" type="text" name="height" value="{{D_H}}" inputmode="numeric" pattern="[0-9]*" maxlength="8"></div>
+<div class="f g4"><label for="d-fps">帧率 fps</label><input id="d-fps" type="text" name="fps" value="{{D_FPS}}" inputmode="numeric" pattern="[0-9]*" maxlength="8"></div>
+<div class="f g6"><label for="d-br">码率 kbps</label><input id="d-br" type="text" name="bitrate_kbps" value="{{D_BR}}" inputmode="numeric" pattern="[0-9]*" maxlength="8"></div>
+<div class="f g6"><label for="d-rep">上报间隔 秒</label><input id="d-rep" type="text" name="report_sec" value="{{D_REPORT}}" inputmode="numeric" pattern="[0-9]*" maxlength="8"></div>
+<div class="f g4"><label for="d-cpu">CPU 上限 % <span class="lbh">看板告警</span></label><input id="d-cpu" type="text" name="cpu_limit" value="{{D_CPU}}" inputmode="numeric" pattern="[0-9]*" maxlength="8"></div>
+<div class="f g4"><label for="d-temp">温度上限 °C <span class="lbh">看板告警</span></label><input id="d-temp" type="text" name="temp_limit" value="{{D_TEMP}}" inputmode="numeric" pattern="[0-9]*" maxlength="8"></div>
+<div class="f g4"><label for="d-bat">低电量停推 %</label><input id="d-bat" type="text" name="battery_stop" value="{{D_BAT}}" inputmode="numeric" pattern="[0-9]*" maxlength="8"></div>
+<div class="f g6"><label for="d-codec">编码</label><select id="d-codec" name="codec" aria-describedby="tpl-apk-hint-def"><option value="h264"{{D_C_H264}}>H.264</option><option value="h265" disabled{{D_C_H265}}>H.265（APK 暂不支持）</option></select></div>
+<div class="f g6"><label for="d-gop">关键帧间隔</label><input id="d-gop" type="text" name="gop" value="{{D_GOP}}" inputmode="numeric" pattern="[0-9]*" maxlength="8"></div>
+<fieldset class="f g12 swset"><legend class="flb">开关</legend>
+<div class="swrow">
+<label class="sw"><input type="checkbox" name="auto_start"{{D_AUTO}}><span class="sw-t">开播自动起流</span></label>
+<label class="sw"><input type="checkbox" name="reconnect"{{D_RECONN}}><span class="sw-t">断流自动重连</span></label>
+{{D_SCROFF_HIDDEN}}<label class="sw" title="APK 尚未读取该字段 —— 控件已禁用，仅保留记录值（不生效）"><input type="checkbox" name="screen_off"{{D_SCROFF}} disabled aria-describedby="tpl-apk-hint-def"><span class="sw-t">息屏继续推流（APK 暂不支持）</span></label>
+</div></fieldset>
+<div class="hint" id="tpl-apk-hint-def" style="grid-column:1/-1">APK 4.4 实际读取：推流地址、宽/高（短边≥1080 取 1080，否则 720）、帧率、码率、关键帧间隔、上报间隔、开播自动起流、断流自动重连、低电量停推（屏幕源 / 摄像头源都支持断流重连）。<br>CPU/温度上限仅用于看板「高负载 / 过热」告警；H.265、息屏继续推流暂未在 APK 生效（已禁用）。</div>
+</div>
+<button class="primary full">保存全局默认</button>
+<div class="hint" style="margin-top:8px">保存后，所有还在用全局默认的设备下次心跳即取到新配置。</div>
+</form>
+</div>
+</details>
+<div class="card"><h2>规则与优先级</h2><div class="pad rules"><ul>
+<li><b>模板</b>是一套推流 + 负载参数，绑定到分组后对组内所有设备生效。</li>
+<li><b>没填的项</b>继承全局默认（不写入模板 JSON）：模板里留空的字段回退到全局默认；开关可选「继承 / 开 / 关」。</li>
+<li><b>生效时机</b>：保存模板 / 全局默认后，相关设备下次心跳取到新配置。</li>
+<li><b>优先级</b>：全局默认 → 分组模板 → 单设备覆盖（「下发」页给单台设备发模板，优先级最高）。</li>
+</ul></div></div>
+</div>
+</div>
+</main></body></html>

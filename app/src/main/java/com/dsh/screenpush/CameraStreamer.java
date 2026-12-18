@@ -36,7 +36,7 @@ public class CameraStreamer {
     }
 
     private final Context ctx;
-    private Listener listener = new Listener() {
+    private static final Listener NOOP = new Listener() {
         @Override public void onState(String state, String error) { }
         @Override public void onConnected() { }
         @Override public void onBitrate(long bps) { }
@@ -44,6 +44,7 @@ public class CameraStreamer {
         @Override public void onAudioState(String text) { }
         @Override public void onRotation(int degrees) { }
     };
+    private Listener listener = NOOP;
     private final Handler h = new Handler(Looper.getMainLooper());
 
     private SurfaceView view;
@@ -59,6 +60,28 @@ public class CameraStreamer {
     private int previewRot;           // 画面旋转角（0/90/180/270），只影响预览摆正
     private DisplayManager dm;
     private DisplayManager.DisplayListener displayListener;
+    // 断流自动重连：与屏幕源同一套退避（2/5/10/20/20s，最多 5 次）
+    private static final long[] RETRY_DELAYS_MS = {2000L, 5000L, 10000L, 20000L};
+    private static final int MAX_RETRIES = 5;
+    private int retries = 0;
+    private boolean retryScheduled = false;
+    private boolean streamWanted = false;   // 用户要的是推流，不是纯预览
+    private boolean lastWithPreview = false;
+    private int gen = 0;                    // 管线代次：旧管线迟到回调直接丢弃
+    private final Runnable retryTask = new Runnable() {
+        @Override public void run() {
+            retryScheduled = false;
+            if (!streamWanted || lastT == null) return;
+            listener.onState("准备中", "");
+            if (lastPreviewMode) {
+                waitAndStart(lastT, lastW, lastH, 50, true);
+            } else if (lastWithPreview) {
+                waitAndStart(lastT, lastW, lastH, 50, false);
+            } else {
+                doStart(lastT, lastW, lastH, null, false);
+            }
+        }
+    };
 
     public CameraStreamer(Context c) {
         this.ctx = c.getApplicationContext();
@@ -66,6 +89,11 @@ public class CameraStreamer {
 
     public void setListener(Listener l) {
         if (l != null) this.listener = l;
+    }
+
+    /** 界面销毁时清掉回调，避免单例长期持有 Activity（匿名 Listener 常是内部类） */
+    public void clearListener() {
+        this.listener = NOOP;
     }
 
     /** 界面在前台/后台：只有前台才按屏幕方向重建，后台保持当前画面比例不变 */
@@ -147,6 +175,7 @@ public class CameraStreamer {
         lastT = t;
         lastW = w;
         lastH = h;
+        lastWithPreview = withPreview;
         followMode = t.orient == Prefs.ORIENT_FOLLOW;
         if (!withPreview) {
             doStart(t, w, h, null, false);
@@ -162,6 +191,7 @@ public class CameraStreamer {
         lastT = t;
         lastW = w;
         lastH = h;
+        lastWithPreview = true;
         followMode = false;
         waitAndStart(t, w, h, 50, true);
         return true;
@@ -211,6 +241,7 @@ public class CameraStreamer {
         lastT = t;
         lastW = w;
         lastH = h;
+        lastWithPreview = false;
         followMode = t.orient == Prefs.ORIENT_FOLLOW;
         doStart(t, w, h, null, false);
         return true;
@@ -238,17 +269,40 @@ public class CameraStreamer {
         try {
             previewOnly = previewMode;
             lastPreviewMode = previewMode;
+            streamWanted = !previewMode;
+            final int myGen = ++gen;
             pipe = new CamPipeline(ctx, new CamPipeline.Listener() {
                 @Override public void onState(String state, String error) {
+                    if (myGen != gen) return;
                     if ("已停止".equals(state)) running = false;
                     if ("推流中".equals(state) || "预览中".equals(state)) running = true;
+                    if ("推流中".equals(state)) { retries = 0; Status.retry = 0; }
                     listener.onState(state, error);
+                    if (!previewOnly && streamWanted
+                            && ("连接失败".equals(state) || "连接断开".equals(state))) {
+                        onPipelineLost(myGen, state, error);
+                    }
                 }
-                @Override public void onSize(int cw, int ch, int fps) { listener.onSize(cw, ch, fps); }
-                @Override public void onAudioState(String text) { listener.onAudioState(text); }
-                @Override public void onBitrate(long bps) { listener.onBitrate(bps); }
-                @Override public void onConnected() { listener.onConnected(); }
+                @Override public void onSize(int cw, int ch, int fps) {
+                    if (myGen != gen) return;
+                    listener.onSize(cw, ch, fps);
+                }
+                @Override public void onAudioState(String text) {
+                    if (myGen != gen) return;
+                    listener.onAudioState(text);
+                }
+                @Override public void onBitrate(long bps) {
+                    if (myGen != gen) return;
+                    listener.onBitrate(bps);
+                }
+                @Override public void onConnected() {
+                    if (myGen != gen) return;
+                    retries = 0;
+                    Status.retry = 0;
+                    listener.onConnected();
+                }
                 @Override public void onRotation(int deg) {
+                    if (myGen != gen) return;
                     applyPreviewRotation(deg);
                     listener.onRotation(deg);
                 }
@@ -264,7 +318,7 @@ public class CameraStreamer {
             if (!previewMode) {
                 watchDisplay();
                 this.h.removeCallbacks(angleWatch);
-                this.h.postDelayed(angleWatch, 700);
+                if (followMode) this.h.postDelayed(angleWatch, 700);
             }
             android.util.Log.i("DshCam", "start url=" + t.url + " " + w + "x" + h
                     + " facing=" + facing + " preview=" + (preview != null)
@@ -273,6 +327,48 @@ public class CameraStreamer {
             android.util.Log.e("DshCam", "start fail", e);
             running = false;
             listener.onState("启动异常", e.getClass().getSimpleName() + ": " + e.getMessage());
+        }
+    }
+
+    /** 推流连接失败/断开：按屏幕源同一套退避重连；reconnect=false 时直接收掉相机。 */
+    private void onPipelineLost(final int g, final String state, final String error) {
+        if (g != gen || previewOnly || !streamWanted || retryScheduled) return;
+        if (!Status.reconnect) {
+            retries = 0;
+            Status.retry = 0;
+            Status.running = false;
+            streamWanted = false;
+            haltPipelineForRetry();
+            listener.onState("已断开", "断流自动重连已关闭");
+            return;
+        }
+        if (retries >= MAX_RETRIES) {
+            final int n = retries;
+            Status.running = false;
+            streamWanted = false;
+            haltPipelineForRetry();
+            listener.onState("已放弃重连", "自动重连 " + n + " 次仍失败");
+            return;
+        }
+        retries++;
+        Status.retry = retries;
+        Status.running = false;
+        retryScheduled = true;
+        haltPipelineForRetry();
+        long delay = RETRY_DELAYS_MS[Math.min(retries - 1, RETRY_DELAYS_MS.length - 1)];
+        android.util.Log.i("DshCam", "publisher lost (" + state + "), retry #" + retries + " in " + delay + "ms");
+        h.postDelayed(retryTask, delay);
+    }
+
+    /** 丢掉当前管线但保留重连状态；gen++ 让旧管线的迟到回调全部失效。 */
+    private void haltPipelineForRetry() {
+        gen++;
+        running = false;
+        h.removeCallbacks(angleWatch);
+        CamPipeline p = pipe;
+        pipe = null;
+        if (p != null) {
+            try { p.stop(); } catch (Throwable ignored) { }
         }
     }
 
@@ -311,6 +407,7 @@ public class CameraStreamer {
      */
     private final Runnable angleWatch = new Runnable() {
         @Override public void run() {
+            if (!followMode) return;
             if (!running || pipe == null || previewOnly) return;
             if (uiForeground) {
                 int now = currentDisplayAngle();
@@ -344,6 +441,7 @@ public class CameraStreamer {
     private void watchDisplay() {
         if (!followMode) {
             unwatchDisplay();
+            lastAngle = currentDisplayAngle();
             return;
         }
         if (dm == null) dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
@@ -438,9 +536,15 @@ public class CameraStreamer {
     }
 
     public void stop() {
+        gen++;
         running = false;
         previewOnly = false;
+        streamWanted = false;
+        retryScheduled = false;
+        retries = 0;
+        Status.retry = 0;
         h.removeCallbacks(angleWatch);
+        h.removeCallbacks(retryTask);
         if (pipe != null) {
             try { pipe.stop(); } catch (Throwable ignored) { }
             pipe = null;

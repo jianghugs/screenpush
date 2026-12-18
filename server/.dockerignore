@@ -1,0 +1,13 @@
+# Docker build context 是 server/（见 docker-compose.yml `build: .` 与 Dockerfile `COPY templates`）
+# 本地备份、开发暂存与缓存不进镜像（本地文件保留，不删除）
+*.bak-*
+templates/*.bak-*
+**/__pycache__
+__pycache__/
+.agent_staging
+.agent_staging/**
+*.pyc
+data/
+*.db
+*.db-wal
+*.db-shm

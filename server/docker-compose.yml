@@ -10,6 +10,8 @@ services:
       - /opt/fleet/data:/data
     environment:
       TZ: Asia/Shanghai
+      # 只信任这个反代源地址发来的 CF-Connecting-IP / X-Forwarded-For
+      TRUSTED_PROXIES: "192.168.0.59,127.0.0.1,::1"
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8093/healthz',timeout=3)"]
       interval: 30s

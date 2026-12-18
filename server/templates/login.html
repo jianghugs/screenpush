@@ -1,87 +1,275 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>登录 · 手机集群看板</title><style>:root{--bg:#080a0c;--panel:#0e1216;--panel2:#0b0f13;--line:#1c232b;--line2:#151b21;--fg:#e6edf3;--dim:#7d8896;--dim2:#5a6472;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--acc:#4da3ff;--mono:ui-monospace,"SF Mono","Cascadia Mono",Consolas,monospace}
+<title>登录 · 手机集群看板</title>
+<style>
+:root{--bg:#edf2f4;--panel:#ffffff;--panel2:#e2eaee;--line:#c8d6de;--line2:#dce6ec;--fg:#1e2a31;--dim:#5c6b75;--dim2:#5e6a72;--ok:#2d7557;--warn:#8a611e;--bad:#af473d;--acc:#356f88;--mono:ui-monospace,"SF Mono","Cascadia Mono",Consolas,monospace}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.55 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+html{height:100%}
+body{margin:0;background:var(--bg);color:var(--fg);font:13.5px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
 a{color:var(--acc);text-decoration:none}
-header{display:flex;align-items:center;gap:14px;padding:13px 22px;border-bottom:1px solid var(--line);position:sticky;top:0;background:rgba(8,10,12,.96);backdrop-filter:blur(8px);z-index:9;flex-wrap:wrap}
-h1{font-size:15px;margin:0;font-weight:600;letter-spacing:.3px;white-space:nowrap}
-.chips{display:flex;gap:7px;margin-left:auto;flex-wrap:wrap}
-.chip{font:11px/1 var(--mono);color:var(--dim);border:1px solid var(--line);padding:6px 9px;border-radius:6px;background:var(--panel2);white-space:nowrap}
-.chip b{color:var(--fg);font-weight:600;margin-left:4px}
-.chip.warn{color:var(--warn);border-color:#3a2f14;background:#14110a}
-.chip.bad{color:var(--bad);border-color:#3d1d1c;background:#140d0d}
-.chip.ok{color:var(--ok);border-color:#173a22;background:#0a140d}
-.umenu{display:flex;align-items:center;gap:10px;font:11.5px var(--mono);color:var(--dim);border-left:1px solid var(--line);padding-left:12px;margin-left:10px}
-.umenu b{color:var(--fg);font-weight:600}
-.umenu a{color:var(--dim)}
-.umenu a:hover{color:var(--fg)}
-.umenu a.out{color:#ff8b84}
-.tabs{display:flex;gap:3px;padding:0 22px;border-bottom:1px solid var(--line);background:var(--bg);position:sticky;top:55px;z-index:8}
-.tab{font-size:12.5px;color:var(--dim);padding:9px 13px;border-bottom:2px solid transparent;text-decoration:none}
-.tab:hover{color:var(--fg)}
-.tab.on{color:var(--fg);border-bottom-color:var(--acc)}
-main{padding:16px 22px 40px;max-width:1720px;margin:0 auto}
-.kpis{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}
-.kpi{flex:1 1 150px;background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:11px 13px}
-.kpi .k{font-size:11.5px;color:var(--dim2);letter-spacing:.3px}
-.kpi .v{font:600 21px/1.25 var(--mono);margin-top:5px}
-.kpi .v small{font-size:11.5px;color:var(--dim2);font-weight:400;margin-left:3px}
-.split{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:12px;align-items:start}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:9px;overflow:hidden}
-.card>h2{font-size:12.5px;margin:0;padding:10px 13px;color:var(--dim);font-weight:500;border-bottom:1px solid var(--line2);display:flex;gap:8px;align-items:center}
-.card>h2 .r{margin-left:auto;font:11px var(--mono);color:var(--dim2)}
-table{width:100%;border-collapse:collapse}
-th{font:11px var(--mono);color:var(--dim2);text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);font-weight:500;white-space:nowrap;background:var(--panel2)}
-td{padding:8px 10px;border-bottom:1px solid var(--line2);vertical-align:middle}
-tr:hover td{background:#0c1116}
-td.num,th.num{font-family:var(--mono);font-size:11.5px;text-align:right;white-space:nowrap}
-td.dim{color:var(--dim)}
-td.nm{font-weight:500}
-.bar{height:4px;border-radius:3px;background:#1a2129;overflow:hidden;min-width:52px}
-.bar i{display:block;height:100%;background:var(--acc)}
-.bar.ok i{background:var(--ok)}.bar.warn i{background:var(--warn)}.bar.bad i{background:var(--bad)}
-.pill{font:11px var(--mono);padding:3px 7px;border-radius:5px;border:1px solid var(--line);color:var(--dim);white-space:nowrap}
-.pill.ok{color:var(--ok);border-color:#173a22;background:#0a140d}
-.pill.warn{color:var(--warn);border-color:#3a2f14;background:#14110a}
-.pill.bad{color:var(--bad);border-color:#3d1d1c;background:#140d0d}
-.pill.off{color:var(--dim2)}
-.field{margin-bottom:11px}
-.field label{display:block;font-size:11.5px;color:var(--dim);margin-bottom:5px}
-input[type=text],input[type=password],select{width:100%;background:#0a0e12;border:1px solid var(--line);color:var(--fg);border-radius:7px;padding:8px 10px;font:12.5px var(--mono);outline:none}
-input:focus,select:focus{border-color:#28425f;box-shadow:0 0 0 3px #0d1c2b}
-button{background:#16202b;color:var(--fg);border:1px solid #26323f;border-radius:7px;padding:8px 14px;font-size:12.5px;cursor:pointer}
-button:hover{background:#1b2733;border-color:#334457}
-button.primary{background:#12324f;border-color:#1e4d74;color:#cfe6ff}
-button.primary:hover{background:#164062}
-button.mini{padding:5px 9px;font-size:11.5px}
-button.bad{background:#2a1414;border-color:#4a2020;color:#ff9d94}
-.err{display:flex;gap:8px;align-items:center;background:#1a0f0f;border:1px solid #4a2020;color:#ff9d94;padding:9px 11px;border-radius:7px;font-size:12px;margin-bottom:12px}
-.hint{font-size:11.5px;color:var(--dim2);line-height:1.7}
-.pad{padding:13px}
-.flt{display:flex;gap:8px;padding:10px 13px;border-bottom:1px solid var(--line2);align-items:center;flex-wrap:wrap}
-.flt input,.flt select{width:auto;min-width:130px}
 .mono{font-family:var(--mono)}
-.wrap{max-width:430px;margin:0 auto;padding:0 20px}
-.loginwrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
-.login{width:100%;max-width:392px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:26px 24px}
-.login h1{font-size:17px;margin:0 0 4px}
-.login .sub{font-size:12px;color:var(--dim2);margin-bottom:20px}
-.login .foot{margin-top:16px;font-size:11px;color:var(--dim2);text-align:center;line-height:1.8}
-.brand{display:flex;align-items:center;gap:9px;margin-bottom:18px}
-.brand .dot{width:9px;height:9px;border-radius:50%;background:var(--acc);box-shadow:0 0 10px #4da3ff88}
-.chk{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--dim);margin:12px 0 16px}
-.chk input{accent-color:#4da3ff}</style></head><body>
-<div class="loginwrap"><div class="login">
-<div class="brand"><span class="dot"></span><span class="mono" style="font-size:11.5px;color:#5a6472">FLEET CONSOLE</span></div>
-<h1>手机集群 · 负载监控</h1>
-<div class="sub">models.jianghugs.shop</div>
-{{ERROR}}
-<form method="post" action="/login" autocomplete="off">
-<div class="field"><label>账号</label><input type="text" name="username" value="{{USERNAME}}" autofocus></div>
-<div class="field"><label>密码</label><input type="password" name="password"></div>
-<label class="chk"><input type="checkbox" name="remember" value="1">保持登录 7 天</label>
-<button class="primary" style="width:100%;padding:10px">登 录</button>
-</form>
-<div class="foot">登录失败 5 次将锁定 15 分钟{{LOCKED}}<br>所有登录与操作均记入审计日志</div>
-</div></div></body></html>
+.eb{font:600 10px/1 var(--mono);letter-spacing:.18em;text-transform:uppercase;color:color-mix(in srgb,var(--acc) 68%,var(--dim))}
+
+/* ---------- 布局：左品牌 / 右登录 ---------- */
+.auth{position:relative;isolation:isolate;min-height:100vh;display:grid;grid-template-columns:minmax(0,1.08fr) minmax(430px,.92fr)}
+.auth::before{content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;
+  background:
+    radial-gradient(760px 560px at 10% 12%, color-mix(in srgb,var(--acc) 13%, transparent), transparent 68%),
+    radial-gradient(680px 520px at 94% 92%, color-mix(in srgb,var(--acc) 9%, transparent), transparent 70%)}
+
+/* ---------- 左侧品牌区 ---------- */
+.hero{position:relative;overflow:hidden;min-width:0;display:flex;flex-direction:column;gap:26px;
+  padding:40px 56px 34px 64px;border-right:1px solid color-mix(in srgb,var(--fg) 7%, var(--line))}
+.hero::before{content:"";position:absolute;inset:0;pointer-events:none;
+  background-image:radial-gradient(color-mix(in srgb,var(--fg) 15%, transparent) 1px, transparent 1.2px);
+  background-size:26px 26px;opacity:.55;
+  -webkit-mask-image:radial-gradient(72% 72% at 42% 42%, #000 18%, transparent 78%);
+  mask-image:radial-gradient(72% 72% at 42% 42%, #000 18%, transparent 78%)}
+.wm{position:relative;z-index:1;display:inline-flex;align-items:center;gap:10px;font:600 12px/1 var(--mono);letter-spacing:.16em;color:var(--fg);white-space:nowrap}
+.wm svg{width:29px;height:29px;flex:none;color:var(--acc);filter:drop-shadow(0 0 12px color-mix(in srgb,var(--acc) 42%, transparent))}
+.wm b{font-weight:700}
+.wm span{color:var(--dim2);font-weight:500;letter-spacing:.14em}
+.hero-main{position:relative;z-index:1;margin-top:auto;max-width:580px}
+.hero-title{margin:14px 0 0;font-size:clamp(42px,4.7vw,66px);line-height:1.08;letter-spacing:-.02em;font-weight:700}
+.hero-title em{font-style:normal;background:linear-gradient(96deg,color-mix(in srgb,var(--acc) 76%,var(--fg)) 10%,var(--acc) 52%,color-mix(in srgb,var(--fg) 76%,var(--acc)) 100%);-webkit-background-clip:text;background-clip:text;color:transparent}
+.hero-lede{margin:18px 0 0;font-size:15px;line-height:1.85;color:var(--dim);max-width:46ch}
+.hero-lede b{color:var(--fg);font-weight:600}
+.caps{display:flex;flex-wrap:wrap;gap:8px;margin:26px 0 0;padding:0;list-style:none}
+.cap{display:inline-flex;align-items:center;gap:7px;padding:7px 12px;border-radius:999px;font-size:12px;letter-spacing:.02em;color:var(--fg);
+  border:1px solid color-mix(in srgb,var(--fg) 8%, var(--line));
+  background:linear-gradient(180deg,color-mix(in srgb,var(--fg) 4%, transparent),transparent),var(--panel2)}
+.cap i{width:5px;height:5px;flex:none;border-radius:50%;background:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 16%, transparent)}
+.hero-art{position:relative;z-index:0;width:100%;max-width:620px;margin-top:auto;pointer-events:none}
+.hero-art svg{display:block;width:100%;height:auto;overflow:visible}
+.art .ring{fill:none;stroke:color-mix(in srgb,var(--acc) 24%, transparent);stroke-width:1}
+.art .ring.dash{stroke:color-mix(in srgb,var(--acc) 36%, transparent);stroke-dasharray:2 7;transform-box:view-box;transform-origin:320px 150px;animation:spin 80s linear infinite}
+.art .link path{fill:none;stroke:color-mix(in srgb,var(--acc) 26%, transparent);stroke-width:1}
+.art .tile{fill:color-mix(in srgb,var(--panel) 88%, var(--acc) 12%);stroke:color-mix(in srgb,var(--fg) 12%, var(--line));stroke-width:1}
+.art .track{fill:color-mix(in srgb,var(--fg) 10%, transparent)}
+.art .f{fill:var(--acc)}.art .f.ok{fill:var(--ok)}.art .f.warn{fill:var(--warn)}.art .dot{fill:var(--ok)}
+.art .hub{fill:var(--panel);stroke:color-mix(in srgb,var(--acc) 58%, var(--line));stroke-width:1.2}
+.art .hubbar{fill:var(--acc)}
+.art .nodering{fill:none;stroke:color-mix(in srgb,var(--acc) 38%, transparent);stroke-width:1}
+.art .orb{fill:var(--acc);opacity:.7}
+.art .s-acc{stop-color:var(--acc)}
+.art .fl1{animation:floaty 8s ease-in-out infinite}
+.art .fl2{animation:floaty 10s ease-in-out -3s infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes floaty{0%,100%{transform:translateY(0)}50%{transform:translateY(-5px)}}
+.hero-foot{position:relative;z-index:1;display:flex;justify-content:space-between;gap:12px;padding-top:4px;font:11px var(--mono);letter-spacing:.02em;color:var(--dim2)}
+
+/* ---------- 右侧登录卡片 ---------- */
+.pane{display:flex;align-items:center;justify-content:center;min-width:0;padding:64px 48px 48px}
+.panel{position:relative;width:100%;max-width:408px;padding:32px 30px 22px;border-radius:18px;
+  border:1px solid color-mix(in srgb,var(--fg) 9%, var(--line));
+  background:linear-gradient(180deg,color-mix(in srgb,var(--fg) 4.5%, transparent),transparent 34%),var(--panel);
+  box-shadow:0 34px 72px -40px rgba(0,0,0,.7), inset 0 1px 0 color-mix(in srgb,var(--fg) 6%, transparent);
+  animation:rise .36s cubic-bezier(.22,.8,.32,1) both}
+.panel::before{content:"";position:absolute;left:24px;right:24px;top:0;height:1px;
+  background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--acc) 64%, transparent),transparent)}
+@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.p-head{margin-bottom:22px}
+.p-head .eb{display:block;margin-bottom:10px}
+.p-title{margin:0;font-size:22px;font-weight:650;letter-spacing:.01em;line-height:1.25}
+.p-sub{margin:7px 0 0;font-size:12.5px;color:var(--dim2)}
+
+.errwrap:empty{display:none}
+.err{display:flex;gap:9px;align-items:flex-start;margin-bottom:16px;padding:10px 12px;border-radius:10px;font-size:12.5px;line-height:1.55;
+  background:color-mix(in srgb,var(--bad) 11%, var(--panel2));
+  border:1px solid color-mix(in srgb,var(--bad) 44%, var(--line));
+  color:color-mix(in srgb,var(--bad) 74%, var(--fg))}
+.err>span:first-child{flex:none;color:var(--bad);font-size:13px;line-height:1.45}
+
+.field{position:relative;margin-bottom:14px}
+.field label{display:block;margin-bottom:7px;font-size:12px;font-weight:500;letter-spacing:.01em;color:var(--dim)}
+.inwrap{position:relative}
+.inwrap .ico{position:absolute;left:13px;top:50%;width:15px;height:15px;transform:translateY(-50%);color:var(--dim2);pointer-events:none}
+input[type=text],input[type=password]{width:100%;height:44px;padding:0 13px 0 38px;border-radius:10px;outline:none;
+  border:1px solid var(--line);background:color-mix(in srgb,var(--acc) 4%, var(--bg));color:var(--fg);
+  font:12.5px var(--mono);transition:border-color .15s,box-shadow .15s,background .15s}
+input[type=text]::placeholder,input[type=password]::placeholder{color:var(--dim2)}
+input[type=text]:focus-visible,input[type=password]:focus-visible{outline:none;
+  border-color:color-mix(in srgb,var(--acc) 62%, var(--line));
+  background:color-mix(in srgb,var(--acc) 6%, var(--bg));
+  box-shadow:0 0 0 4px color-mix(in srgb,var(--acc) 14%, transparent)}
+.chk{display:flex;align-items:center;gap:9px;width:fit-content;margin:16px 0 20px;font-size:12.5px;color:var(--dim);cursor:pointer;user-select:none}
+.chk input{width:16px;height:16px;margin:0;accent-color:var(--acc);cursor:pointer}
+.chk:hover{color:var(--fg)}
+
+button.btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;height:46px;padding:0 16px;cursor:pointer;
+  border-radius:11px;border:1px solid color-mix(in srgb,var(--acc) 72%, var(--fg));
+  font:600 13.5px/1 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;letter-spacing:.08em;
+  color:color-mix(in srgb,var(--bg) 88%, var(--fg));
+  background:linear-gradient(180deg,color-mix(in srgb,var(--acc) 94%, var(--fg) 6%),color-mix(in srgb,var(--acc) 82%, var(--bg)));
+  box-shadow:0 14px 30px -18px color-mix(in srgb,var(--acc) 85%, transparent), inset 0 1px 0 color-mix(in srgb,var(--fg) 30%, transparent);
+  transition:background .15s,box-shadow .15s,transform .12s}
+button.btn:hover{background:linear-gradient(180deg,color-mix(in srgb,var(--acc) 99%, var(--fg) 1%),color-mix(in srgb,var(--acc) 88%, var(--bg)));box-shadow:0 18px 34px -18px color-mix(in srgb,var(--acc) 92%, transparent)}
+button.btn:active{transform:translateY(1px)}
+button.btn .arr{font-family:var(--mono);font-weight:400;transition:transform .15s}
+button.btn:hover .arr{transform:translateX(3px)}
+
+.p-foot{margin-top:20px;padding-top:16px;border-top:1px solid color-mix(in srgb,var(--fg) 6%, var(--line2));
+  display:flex;flex-direction:column;gap:5px;text-align:center;font-size:11px;line-height:1.6;color:var(--dim2)}
+.p-foot b{margin-left:7px;font-weight:600;color:color-mix(in srgb,var(--warn) 72%, var(--dim))}
+/* {{LOCKED}} 只在被锁定时有值（mm:ss 倒计时）：空着不显示；有值时补「· 剩余」让文案读得通 */
+.p-foot b:not(:empty)::before{content:"· 剩余 ";margin-right:2px;font-weight:400;color:var(--dim2)}
+
+/* ---------- 响应式：≤820px 单列，品牌区精简 ---------- */
+@media (max-width:980px){
+  .auth{grid-template-columns:minmax(0,1fr)}
+  .hero{border-right:0;border-bottom:1px solid color-mix(in srgb,var(--fg) 7%, var(--line));padding:30px 28px 24px;gap:16px}
+  .hero-main{margin-top:0;max-width:none}
+  .hero-title{font-size:clamp(30px,5.6vw,40px)}
+  .hero-lede{margin-top:12px;font-size:13.5px;line-height:1.75}
+  .caps{margin-top:16px}
+  .hero-art{display:none}
+  .pane{padding:28px 20px 44px}
+  .panel{max-width:440px}
+}
+@media (max-width:820px){
+  .hero{padding:56px 20px 18px;gap:10px}
+  .hero-lede{display:none}
+  .hero-title{margin-top:10px;font-size:clamp(26px,7vw,32px)}
+  .caps{margin-top:12px;gap:6px}
+  .cap{padding:6px 10px;font-size:11.5px}
+  .hero-foot{display:none}
+  .pane{padding:18px 16px 36px}
+  .panel{padding:24px 20px 18px;border-radius:16px}
+  .p-title{font-size:20px}
+}
+/* iOS Safari 聚焦字号 <16px 的输入框会自动放大整页：窄屏统一 16px（本页不引入 app.css，单独补） */
+@media (max-width:640px){input[type=text],input[type=password],select,textarea{font-size:16px}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="auth">
+  <section class="hero">
+    <div class="wm">
+      <svg viewBox="0 0 32 32" aria-hidden="true" focusable="false"><rect x="1" y="1" width="30" height="30" rx="9" fill="none" stroke="currentColor" stroke-opacity=".32"/><rect x="6.5" y="17" width="4.5" height="9" rx="2" fill="currentColor"/><rect x="13.8" y="12" width="4.5" height="14" rx="2" fill="currentColor" opacity=".78"/><rect x="21" y="7" width="4.5" height="19" rx="2" fill="currentColor" opacity=".55"/></svg>
+      <span><b>FLEET</b> CONSOLE</span>
+    </div>
+    <div class="hero-main">
+      <div class="eb">{{BRAND}}</div>
+      <h1 class="hero-title">手机集群<br><em>负载监控</em></h1>
+      <p class="hero-lede">把整层机架的<b>负载、电量与在线状态</b>收进一块屏幕 —— 批量下发、模板值守、全程留痕。</p>
+      <ul class="caps">
+        <li class="cap"><i></i>实时负载</li>
+        <li class="cap"><i></i>批量下发</li>
+        <li class="cap"><i></i>模板值守</li>
+        <li class="cap"><i></i>审计留痕</li>
+      </ul>
+    </div>
+    <div class="hero-art" aria-hidden="true">
+      <svg class="art" viewBox="0 0 640 300" role="presentation" focusable="false">
+        <defs>
+          <radialGradient id="lgGlow" cx="50%" cy="50%" r="50%">
+            <stop class="s-acc" offset="0" stop-opacity=".2"/>
+            <stop class="s-acc" offset=".55" stop-opacity=".06"/>
+            <stop class="s-acc" offset="1" stop-opacity="0"/>
+          </radialGradient>
+        </defs>
+        <circle cx="320" cy="150" r="168" fill="url(#lgGlow)"/>
+        <ellipse class="ring" cx="320" cy="150" rx="272" ry="118"/>
+        <ellipse class="ring dash" cx="320" cy="150" rx="214" ry="90"/>
+        <ellipse class="ring" cx="320" cy="150" rx="150" ry="62"/>
+        <g class="link">
+          <path d="M320 150 L112 88"/>
+          <path d="M320 150 L204 232"/>
+          <path d="M320 150 L324 58"/>
+          <path d="M320 150 L530 86"/>
+          <path d="M320 150 L548 226"/>
+        </g>
+        <circle class="orb" cx="92" cy="150" r="2.5"/>
+        <circle class="orb" cx="548" cy="150" r="2"/>
+        <circle class="orb" cx="320" cy="32" r="2"/>
+        <circle class="orb" cx="170" cy="248" r="1.8" opacity=".5"/>
+        <circle class="orb" cx="500" cy="40" r="1.8" opacity=".5"/>
+        <circle class="nodering" cx="320" cy="150" r="44"/>
+        <rect class="hub" x="290" y="120" width="60" height="60" rx="17"/>
+        <rect class="hubbar" x="302" y="154" width="6" height="16" rx="3"/>
+        <rect class="hubbar" x="317" y="142" width="6" height="28" rx="3" opacity=".78"/>
+        <rect class="hubbar" x="332" y="130" width="6" height="40" rx="3" opacity=".56"/>
+        <g transform="translate(88,54)"><g class="fl1">
+          <rect class="tile" width="48" height="68" rx="12"/>
+          <circle class="dot" cx="12" cy="13" r="2.6"/>
+          <rect class="track" x="9" y="26" width="30" height="4" rx="2"/><rect class="f" x="9" y="26" width="22" height="4" rx="2"/>
+          <rect class="track" x="9" y="36" width="30" height="4" rx="2"/><rect class="f warn" x="9" y="36" width="14" height="4" rx="2"/>
+          <rect class="track" x="9" y="46" width="30" height="4" rx="2"/><rect class="f ok" x="9" y="46" width="26" height="4" rx="2"/>
+          <rect class="track" x="9" y="57" width="16" height="3" rx="1.5"/>
+        </g></g>
+        <g transform="translate(180,198)"><g class="fl2">
+          <rect class="tile" width="48" height="68" rx="12"/>
+          <circle class="dot" cx="12" cy="13" r="2.6"/>
+          <rect class="track" x="9" y="26" width="30" height="4" rx="2"/><rect class="f" x="9" y="26" width="12" height="4" rx="2"/>
+          <rect class="track" x="9" y="36" width="30" height="4" rx="2"/><rect class="f ok" x="9" y="36" width="24" height="4" rx="2"/>
+          <rect class="track" x="9" y="46" width="30" height="4" rx="2"/><rect class="f" x="9" y="46" width="18" height="4" rx="2"/>
+          <rect class="track" x="9" y="57" width="16" height="3" rx="1.5"/>
+        </g></g>
+        <g transform="translate(300,24)"><g class="fl2">
+          <rect class="tile" width="48" height="68" rx="12"/>
+          <circle class="dot" cx="12" cy="13" r="2.6"/>
+          <rect class="track" x="9" y="26" width="30" height="4" rx="2"/><rect class="f" x="9" y="26" width="26" height="4" rx="2"/>
+          <rect class="track" x="9" y="36" width="30" height="4" rx="2"/><rect class="f" x="9" y="36" width="20" height="4" rx="2"/>
+          <rect class="track" x="9" y="46" width="30" height="4" rx="2"/><rect class="f warn" x="9" y="46" width="10" height="4" rx="2"/>
+          <rect class="track" x="9" y="57" width="16" height="3" rx="1.5"/>
+        </g></g>
+        <g transform="translate(506,52)"><g class="fl1">
+          <rect class="tile" width="48" height="68" rx="12"/>
+          <circle class="dot" cx="12" cy="13" r="2.6"/>
+          <rect class="track" x="9" y="26" width="30" height="4" rx="2"/><rect class="f ok" x="9" y="26" width="28" height="4" rx="2"/>
+          <rect class="track" x="9" y="36" width="30" height="4" rx="2"/><rect class="f" x="9" y="36" width="16" height="4" rx="2"/>
+          <rect class="track" x="9" y="46" width="30" height="4" rx="2"/><rect class="f" x="9" y="46" width="22" height="4" rx="2"/>
+          <rect class="track" x="9" y="57" width="16" height="3" rx="1.5"/>
+        </g></g>
+        <g transform="translate(524,192)"><g class="fl2">
+          <rect class="tile" width="48" height="68" rx="12"/>
+          <circle class="dot" cx="12" cy="13" r="2.6"/>
+          <rect class="track" x="9" y="26" width="30" height="4" rx="2"/><rect class="f" x="9" y="26" width="18" height="4" rx="2"/>
+          <rect class="track" x="9" y="36" width="30" height="4" rx="2"/><rect class="f warn" x="9" y="36" width="26" height="4" rx="2"/>
+          <rect class="track" x="9" y="46" width="30" height="4" rx="2"/><rect class="f" x="9" y="46" width="14" height="4" rx="2"/>
+          <rect class="track" x="9" y="57" width="16" height="3" rx="1.5"/>
+        </g></g>
+      </svg>
+    </div>
+    <div class="hero-foot"><span>{{BRAND}}</span><span>内部运维入口 · 授权访问</span></div>
+  </section>
+  <section class="pane">
+    <div class="panel">
+      <div class="p-head">
+        <span class="eb">Sign in</span>
+        <h2 class="p-title">登录控制台</h2>
+        <p class="p-sub">使用运维账号进入集群</p>
+      </div>
+      <div class="errwrap" id="login-err" role="alert">{{ERROR}}</div>
+      <form method="post" action="/login">
+        <input type="hidden" name="lcsrf" value="{{LCSRF}}">
+        <div class="field">
+          <label for="username">账号</label>
+          <div class="inwrap">
+            <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M3 13.5c.6-2.6 2.6-4 5-4s4.4 1.4 5 4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            <input id="username" type="text" name="username" value="{{USERNAME}}" autofocus autocomplete="username" spellcheck="false" placeholder="输入账号" required maxlength="64" aria-describedby="login-err login-lock">
+          </div>
+        </div>
+        <div class="field">
+          <label for="password">密码</label>
+          <div class="inwrap">
+            <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3" y="7" width="10" height="6.5" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.2 7V5.4a2.8 2.8 0 0 1 5.6 0V7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            <input id="password" type="password" name="password" autocomplete="current-password" placeholder="输入密码" required maxlength="128" aria-describedby="login-err login-lock">
+          </div>
+        </div>
+        <label class="chk"><input type="checkbox" name="remember" value="1"><span>保持登录 7 天</span></label>
+        <button type="submit" class="btn">登 录 <span class="arr" aria-hidden="true">→</span></button>
+      </form>
+      <div class="p-foot">
+<span id="login-lock">同一 IP 同一账号 15 分钟内连续失败 5 次将锁定 15 分钟<b class="mono">{{LOCKED}}</b></span>
+        <span>所有登录与操作均记入审计日志</span>
+      </div>
+    </div>
+  </section>
+</div>
+</body>
+</html>

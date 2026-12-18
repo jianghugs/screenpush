@@ -1,0 +1,303 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+{{AUTO_META}}
+<title>{{TITLE}}</title><link rel="stylesheet" href="/static/app.css">
+<style>
+/* ===== 设备详情页 · 仅本页作用域（app.css 不动，全部用主题变量） ===== */
+.sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+.dd>:first-child{margin-top:0}
+.dd>.card{margin-bottom:12px}
+.dd .card:not(.hero)>h2{font-size:13px;color:var(--fg);font-weight:600;letter-spacing:.2px;padding:11px 15px;gap:8px;flex-wrap:wrap}
+.dd .card:not(.hero)>h2 .r{font-weight:400;color:var(--dim2)}
+.di-ico{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:none;border:1px solid var(--line);border-radius:6px;background:var(--panel2);color:var(--dim)}
+.di-ico svg{width:13px;height:13px;display:block}
+.nil{color:var(--dim2)}
+.mono{font-family:var(--mono)}
+.lnk{color:var(--acc);text-decoration:none}
+.lnk:hover{text-decoration:underline}
+.lnk.mut{color:var(--dim)}
+.wrapx{overflow-x:auto}
+
+/* 面包屑 + 顶部操作 */
+.crumb{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 12px;font-size:12px;color:var(--dim2)}
+.crumb a{color:var(--dim);text-decoration:none}
+.crumb a:hover{color:var(--fg)}
+.crumb .sep{color:var(--line)}
+.crumb .cur{color:var(--fg)}
+.crumb .co{margin-left:auto;display:flex;gap:6px;flex-wrap:wrap}
+.btnlink{display:inline-flex;align-items:center;height:30px;padding:0 11px;border:1px solid var(--line);border-radius:6px;background:var(--panel2);color:var(--dim);font-size:12px;white-space:nowrap;text-decoration:none}
+.btnlink:hover{color:var(--fg);border-color:color-mix(in srgb,var(--acc) 51%,var(--bg));background:color-mix(in srgb,var(--acc) 16%,var(--bg))}
+.crumb .co form{margin:0;display:flex}
+.btnlink.del{color:color-mix(in srgb,var(--bad) 65%,var(--fg));border-color:color-mix(in srgb,var(--bad) 34%,var(--line));background:color-mix(in srgb,var(--bad) 10%,var(--bg));cursor:pointer}
+.btnlink.del:hover{color:color-mix(in srgb,var(--bad) 70%,var(--fg));border-color:color-mix(in srgb,var(--bad) 50%,var(--bg));background:color-mix(in srgb,var(--bad) 20%,var(--bg))}
+
+/* 设备头卡 */
+.hero{padding:15px 16px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.hero .hh{min-width:0;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.dd .hero>h2{font-size:19px;line-height:1.3;font-weight:650;letter-spacing:.2px;margin:0;color:var(--fg);padding:0;border-bottom:0;background:none;display:block;overflow-wrap:anywhere}
+.hero .hmeta{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+.hero .hid{flex:1 0 100%;font:11.5px var(--mono);color:var(--dim2);overflow-wrap:anywhere;margin-top:2px}
+.st{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border:1px solid var(--line);border-radius:999px;font:600 11px var(--mono);white-space:nowrap;background:var(--panel2);color:var(--dim)}
+.st .dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
+.st.on{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 36%,var(--bg));background:color-mix(in srgb,var(--ok) 11%,var(--bg))}
+.st.off{color:var(--dim);border-color:var(--line2)}
+.st.off .dot{background:var(--dim2)}
+
+/* 设备信息内联编辑 */
+.editbox{margin:0 0 12px;border:1px solid var(--line);border-radius:12px;background:var(--panel);overflow:hidden}
+.editbox>summary{list-style:none;display:flex;align-items:center;gap:7px;padding:10px 15px;color:var(--dim);font-size:12.5px;cursor:pointer}
+.editbox>summary::-webkit-details-marker{display:none}
+.editbox>summary:hover{color:var(--fg)}
+.editbox>summary .eb-ico{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border:1px solid var(--line);border-radius:6px;background:var(--panel2);color:var(--dim);flex:none}
+.editbox>summary .eb-hint{margin-left:auto;font:10.5px var(--mono);color:var(--dim2)}
+.editbox[open]>summary{color:var(--fg);border-bottom:1px solid var(--line2);background:color-mix(in srgb,var(--acc) 6%,var(--panel2))}
+.editform{display:grid;grid-template-columns:1.1fr 1fr 1.5fr auto;gap:10px;align-items:end;padding:12px 15px 14px}
+.editform .field{margin:0;min-width:0}
+.editform .field label{display:block;margin-bottom:4px;font:10.5px var(--mono);color:var(--dim2)}
+.editform .field input,.editform .field select{width:100%;min-width:0;height:32px;padding:5px 8px;font-size:12px}
+.editform .save{height:32px;padding:0 16px;white-space:nowrap}
+@media (max-width:900px){.editform{grid-template-columns:1fr 1fr}.editform .field.note{grid-column:1/-1}.editform .save{grid-column:1/-1;width:100%}}
+@media (max-width:560px){.editform{grid-template-columns:1fr}.editform .field.note{grid-column:auto}.editbox>summary .eb-hint{display:none}}
+
+/* 实时指标条 */
+.metrics{display:grid;grid-template-columns:repeat(5,minmax(0,1fr))}
+.met{padding:12px 14px 13px;border-right:1px solid var(--line2);min-width:0}
+.met:last-child{border-right:0}
+.met-h{display:flex;align-items:baseline;gap:6px}
+.met-k{font-size:12px;color:var(--dim)}
+.met-e{font:10.5px var(--mono);color:var(--dim2)}
+.met-v{font:600 23px/1.25 var(--mono);margin:5px 0 7px}
+.met-v b{font-weight:600}
+.met-v small{font-size:11.5px;color:var(--dim2);font-weight:400;margin-left:3px}
+.met .bar{display:block;width:100%;height:5px;border-radius:3px;background:color-mix(in srgb,var(--acc) 20%,var(--bg));min-width:0}
+.met-s{font:10.5px var(--mono);color:var(--dim2);margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.met.none .met-v{color:var(--dim2)}
+
+/* 设备信息 dl */
+.dl{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:0}
+.dl .di{padding:9px 15px 10px;border-bottom:1px solid var(--line2);border-right:1px solid var(--line2);min-width:0}
+.dl .di:nth-child(3n){border-right:0}
+.dl .di.wide{grid-column:1/-1;border-right:0}
+.dl dt{font:10.5px var(--mono);color:var(--dim2);letter-spacing:.2px;margin-bottom:3px}
+.dl dd{margin:0;font-size:12.5px;color:var(--fg);overflow-wrap:anywhere;line-height:1.6}
+.dl dd .rel{display:block;color:var(--dim2);font:11px var(--mono);margin-top:1px}
+.dl dd.note{white-space:pre-wrap}
+.dl dd .unit{font:10.5px var(--mono);color:var(--dim2)}
+
+/* 当前生效配置表 */
+.cft{width:100%;border-collapse:collapse;table-layout:fixed}
+.cft th{font:11px var(--mono);color:var(--dim2);text-align:left;padding:8px 14px;border-bottom:1px solid var(--line);font-weight:500;background:var(--panel2)}
+.cft td{padding:8px 14px;border-bottom:1px solid var(--line2);vertical-align:top}
+.cft tr:last-child td{border-bottom:0}
+.cft .cf-f{width:26%}
+.cft .cf-v{width:48%}
+.cft .cf-s{width:26%}
+.cf-l{display:block;font-size:12.5px;color:var(--fg);font-weight:500}
+.cf-c{display:block;font:10.5px var(--mono);color:var(--dim2);margin-top:1px}
+.cf-v .unit{font:10.5px var(--mono);color:var(--dim2);margin-left:4px}
+.cf-rtmp{font-family:var(--mono);font-size:11.5px;color:var(--acc);overflow-wrap:anywhere}
+.cf-note{font-size:11px;color:var(--dim2);margin-top:3px;line-height:1.6}
+.cfhint{margin:0;padding:10px 15px 12px;border-top:1px solid var(--line2);font-size:11.5px;color:var(--dim2);line-height:1.75;background:var(--panel2)}
+.bool{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;border:1px solid var(--line);font:600 11px var(--mono)}
+.bool.on{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 36%,var(--bg));background:color-mix(in srgb,var(--ok) 11%,var(--bg))}
+.bool.off{color:var(--dim);border-color:var(--line2);background:var(--panel2)}
+.sb{display:inline-flex;align-items:center;font:10.5px var(--mono);padding:2px 8px;border-radius:999px;border:1px solid var(--line);white-space:nowrap}
+.sb.ov{color:var(--acc);border-color:color-mix(in srgb,var(--acc) 46%,var(--bg));background:color-mix(in srgb,var(--acc) 14%,var(--bg));font-weight:600}
+.sb.grp{color:var(--fg);border-color:color-mix(in srgb,var(--fg) 22%,var(--bg));background:color-mix(in srgb,var(--fg) 7%,var(--bg))}
+.sb.base{color:var(--dim);border-color:var(--line2);background:var(--panel2)}
+
+/* 配置层级快照 */
+.layers{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;padding:14px 15px 12px}
+.layer{border:1px solid var(--line2);border-radius:8px;background:var(--panel2);display:flex;flex-direction:column;min-width:0;overflow:hidden}
+.layer.ov{border-color:color-mix(in srgb,var(--acc) 40%,var(--line))}
+.ly-top{display:flex;align-items:center;gap:8px;padding:9px 12px;border-bottom:1px solid var(--line2);background:color-mix(in srgb,var(--acc) 6%,var(--panel2))}
+.ly-idx{width:18px;height:18px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font:600 10.5px var(--mono);border:1px solid var(--line);color:var(--dim);flex:none}
+.ly-t{font-weight:600;font-size:12.5px;white-space:nowrap}
+.ly-tag{margin-left:auto;font:10.5px var(--mono);color:var(--dim2);border:1px solid var(--line2);padding:2px 7px;border-radius:999px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ly-body{padding:11px 12px 12px;display:flex;flex-direction:column;gap:7px;flex:1;min-width:0}
+.ly-kv{display:flex;gap:8px;align-items:baseline;font-size:11.5px;min-width:0}
+.ly-k{font:10.5px var(--mono);color:var(--dim2);flex:0 0 46px}
+.ly-v{min-width:0;overflow-wrap:anywhere;line-height:1.65}
+.ly-v .mono{font-size:11.5px}
+.ly-empty{font-size:11.5px;color:var(--dim2);line-height:1.7}
+.ly-foot{margin-top:auto;padding-top:9px;border-top:1px dashed var(--line2);font:11px var(--mono);color:var(--dim2);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.ly-foot a{color:var(--dim);text-decoration:none}
+.ly-foot a:hover{color:var(--acc)}
+.dot-sep{color:var(--line)}
+.ly-clear{margin:2px 0 0}
+.ly-clear button{width:100%;padding:6px 10px;font-size:11.5px}
+.ly-note{margin:0;padding:0 15px 14px;font-size:11.5px;color:var(--dim2);line-height:1.75}
+.ly-note b{color:var(--dim);font-weight:600}
+
+/* 编辑单设备覆盖（折叠 JSON 表单） */
+.ovbox{margin:0 15px 12px}
+.ovform{display:flex;flex-direction:column;gap:8px;padding:12px 15px 14px}
+.ovform label{font:10.5px var(--mono);color:var(--dim2)}
+.ovform textarea{width:100%;min-height:140px;padding:8px 10px;border-radius:6px;background:color-mix(in srgb,var(--acc) 9%,var(--bg));border:1px solid var(--line);color:var(--fg);font:11.5px/1.6 var(--mono);resize:vertical;box-sizing:border-box;outline:none}
+.ovform textarea:focus{border-color:color-mix(in srgb,var(--acc) 59%,var(--bg));box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 16%,transparent)}
+.ovform .ovhint{font:10.5px var(--mono);color:var(--dim2);line-height:1.75}
+.ovform .save{align-self:flex-start;height:32px;padding:0 16px}
+
+/* 最近操作 / 事件 */
+.evt{width:100%;border-collapse:collapse}
+.evt th{font:11px var(--mono);color:var(--dim2);text-align:left;padding:8px 14px;border-bottom:1px solid var(--line);font-weight:500;white-space:nowrap;background:var(--panel2)}
+.evt td{padding:8px 14px;border-bottom:1px solid var(--line2);vertical-align:middle;font-size:12px}
+.evt tr:last-child td{border-bottom:0}
+.evt .ev-t{font:11px var(--mono);color:var(--dim);white-space:nowrap}
+.evt .ev-act{color:var(--fg);font-weight:500}
+.evt .ev-dt{color:var(--dim);overflow-wrap:anywhere}
+.evt .who{font:11px var(--mono);color:var(--fg)}
+.evt .who.sys{color:var(--dim2)}
+.evt tr.ev-empty td{padding:24px 15px;text-align:center;color:var(--dim2);font-size:12px}
+.ev-deny{padding:18px 15px;color:var(--dim2);font-size:12px;line-height:1.7}
+
+/* 当前码率条（实时指标卡底部） */
+.brline{display:flex;align-items:baseline;gap:7px;flex-wrap:wrap;padding:9px 15px 10px;border-top:1px solid var(--line2);background:var(--panel2)}
+.brline .br-v{font:600 15px var(--mono);color:var(--fg)}
+.brline .br-v small{font-size:10.5px;color:var(--dim2);font-weight:400;margin-left:3px}
+.brline .br-v.nil{color:var(--dim2)}
+.brline .br-note{font:10.5px var(--mono);color:var(--dim2);margin-left:auto}
+
+/* 近 24 小时趋势 */
+.tr-meta{display:flex;gap:7px;flex-wrap:wrap;align-items:center;padding:9px 15px;border-bottom:1px solid var(--line2);font:11px var(--mono);color:var(--dim2);background:var(--panel2)}
+.tr-meta b{color:var(--fg);font-weight:600}
+.tr-meta .mono{color:var(--dim)}
+.tr-cal{color:var(--dim2)}
+.trend{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:14px 15px 15px}
+.tr-card{border:1px solid var(--line2);border-radius:8px;background:var(--panel2);padding:11px 12px 10px;min-width:0;display:flex;flex-direction:column;gap:5px}
+.tr-top{display:flex;align-items:baseline;gap:6px}
+.tr-k{font-size:12.5px;color:var(--fg);font-weight:600}
+.tr-e{font:10.5px var(--mono);color:var(--dim2)}
+.tr-v{font:600 21px/1.2 var(--mono);color:var(--fg);display:flex;align-items:baseline;gap:3px}
+.tr-v b{font-weight:600}
+.tr-v small{font-size:11px;color:var(--dim2);font-weight:400}
+.tr-v b.ok{color:var(--ok)}
+.tr-v b.warn{color:var(--warn)}
+.tr-v b.bad{color:var(--bad)}
+.tr-stats{font:10.5px var(--mono);color:var(--dim2);line-height:1.65;overflow-wrap:anywhere}
+.tr-stats .mono{color:var(--dim)}
+.spark{display:block;width:100%;height:62px;margin:3px 0 1px;overflow:visible}
+.tr-empty{font-size:11.5px;color:var(--dim2);line-height:1.7;padding:14px 4px 16px;border-top:1px dashed var(--line2);margin-top:6px}
+.tr-card.empty .tr-v{color:var(--dim2)}
+.tr-overall{margin:14px 15px 15px;padding:20px 16px;border:1px dashed var(--line2);border-radius:8px;background:var(--panel2);text-align:center;display:flex;flex-direction:column;gap:6px}
+.tr-overall b{font-size:12.5px;color:var(--fg);font-weight:600}
+.tr-overall span{font-size:11.5px;color:var(--dim2);line-height:1.7}
+
+/* 顶部提示条 */
+.flash{display:flex;gap:8px;align-items:center;border:1px solid color-mix(in srgb,var(--acc) 42%,var(--bg));background:color-mix(in srgb,var(--acc) 12%,var(--bg));color:var(--fg);padding:9px 12px;border-radius:8px;font-size:12px;margin-bottom:12px;line-height:1.6}
+.flash.err{border-color:color-mix(in srgb,var(--bad) 40%,var(--bg));background:color-mix(in srgb,var(--bad) 12%,var(--bg));color:color-mix(in srgb,var(--bad) 72%,var(--fg))}
+
+/* 页脚 */
+.ddfoot{display:flex;gap:8px;flex-wrap:wrap;color:var(--dim2);font:10.5px var(--mono);padding:2px 2px 0}
+.ddfoot .sp{color:var(--line)}
+
+@media (max-width:1180px){
+  .layers{grid-template-columns:1fr}
+  .trend{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .dl{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .dl .di:nth-child(3n){border-right:1px solid var(--line2)}
+  .dl .di:nth-child(2n){border-right:0}
+  .dl .di.wide{border-right:0}
+}
+@media (max-width:760px){
+  .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .met{border-right:0;border-bottom:1px solid var(--line2)}
+  .trend{grid-template-columns:1fr}
+  .brline .br-note{margin-left:0}
+  .dl{grid-template-columns:1fr}
+  .dl .di{border-right:0!important}
+  .cft .cf-f{width:30%}
+  .cft .cf-v{width:44%}
+  .cft .cf-s{width:26%}
+}
+</style></head><body>
+<header><h1>设备详情</h1>
+<div class="chips"><span class="chip">配置版本<b>v{{CFG_VERSION}}</b></span></div>
+{{USERMENU}}</header>
+<div class="tabs">{{NAV}}</div>
+<main class="dd">
+{{FLASH}}
+<nav class="crumb" aria-label="面包屑与快捷操作">
+<a href="{{URL_DEVICES}}">设备</a><span class="sep">/</span><span class="cur">设备详情</span>
+<span class="co">
+<a class="btnlink" href="{{URL_DEVICES}}">去设备页</a>
+{{DISPATCH_LINK}}
+<a class="btnlink" href="{{URL_DASH}}">看板筛选</a>
+{{AUTO_HTML}}
+{{DELETE_HTML}}
+</span>
+</nav>
+
+<section class="card hero" aria-labelledby="h-dev">
+<h2 id="h-dev">{{HERO_NAME}}</h2>
+<span class="hmeta">{{STATUS_PILL}}{{AUTH_BADGE}}{{CFG_PILL}}</span>
+<div class="hid">APK 设备号 · {{DEV_ID}}</div>
+</section>
+
+{{EDIT_HTML}}
+
+<section class="card" aria-labelledby="h-metrics">
+<h2 id="h-metrics"><span class="di-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l5-5 4 3 5-7 4 4"/><path d="M3 21h18"/></svg></span>实时指标<span class="r">来自最近一次设备上报</span></h2>
+<div class="metrics">{{METRICS}}</div>
+{{BITRATE_HTML}}
+</section>
+
+<section class="card" aria-labelledby="h-trend">
+<h2 id="h-trend"><span class="di-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l5-5 4 3 5-7 4 4"/><path d="M3 21h18"/></svg></span>近 24 小时趋势<span class="r">device_history · 每次上报 1 条 · 保留 7 天</span></h2>
+{{TREND_META}}
+{{TREND_BODY}}
+</section>
+
+<section class="card" aria-labelledby="h-info">
+<h2 id="h-info"><span class="di-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8"/><path d="M8 12h8"/><path d="M8 16h5"/></svg></span>设备信息<span class="r">注册、上报与流量</span></h2>
+<dl class="dl">
+<div class="di"><dt>分组</dt><dd>{{GROUP_HTML}}</dd></div>
+<div class="di"><dt>ADB 序列号</dt><dd>{{ADB_SERIAL}}</dd></div>
+<div class="di"><dt>APK 设备号</dt><dd>{{APK_DEV_ID}}</dd></div>
+<div class="di"><dt>机型</dt><dd>{{MODEL}}</dd></div>
+<div class="di"><dt>Android</dt><dd>{{ANDROID}}</dd></div>
+<div class="di"><dt>APK 版本</dt><dd>{{APK_VER}}</dd></div>
+<div class="di"><dt>上报状态：断流重连 / 运行自适应</dt><dd>{{APK_BEHAVIOR}}</dd></div>
+<div class="di"><dt>区域 region</dt><dd>{{REGION}}</dd></div>
+<div class="di"><dt>来源 IP</dt><dd>{{LAST_IP}}</dd></div>
+<div class="di"><dt>运行状态</dt><dd>{{STATE_TXT}}</dd></div>
+<div class="di"><dt>首次注册</dt><dd>{{CREATED_AT}}<span class="rel">{{CREATED_REL}}</span></dd></div>
+<div class="di"><dt>上次上报</dt><dd>{{LAST_SEEN_REL}}<span class="rel">{{LAST_SEEN_ABS}}</span></dd></div>
+<div class="di"><dt>本次开机时长 uptime</dt><dd>{{UPTIME}}</dd></div>
+<div class="di"><dt>配置版本 / 状态</dt><dd><span class="mono">v{{CFG_VERSION}}</span><span class="rel">{{CFG_STATE_TXT}}</span></dd></div>
+<div class="di wide"><dt>本间隔流量 rx / tx（自上次上报）</dt><dd>{{TRAFFIC_HTML}}</dd></div>
+<div class="di wide"><dt>备注</dt><dd class="note">{{NOTE}}</dd></div>
+</dl>
+</section>
+
+<section class="card cfg" aria-labelledby="h-cfg">
+<h2 id="h-cfg"><span class="di-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10"/><path d="M18 7h2"/><circle cx="16" cy="7" r="2"/><path d="M4 17h4"/><path d="M12 17h8"/><circle cx="10" cy="17" r="2"/></svg></span>当前生效配置<span class="r">优先级：单设备覆盖 › 分组模板 › 全局默认</span></h2>
+<div class="wrapx">
+<table class="cft">
+<caption class="sr">当前生效配置逐字段来源</caption>
+<thead><tr><th scope="col">字段</th><th scope="col">生效值</th><th scope="col">来源</th></tr></thead>
+<tbody>{{CFG_ROWS}}</tbody>
+</table>
+</div>
+<p class="cfhint">「生效值」= 设备下次心跳将拿到的 <span class="mono">cfg_for(device_id)</span> 结果；rtmp 里的 <span class="mono">{device_id}</span> / <span class="mono">{name}</span> 占位符替换为 ADB 序列号，未填 ADB 序列号时为 APK 设备号。</p>
+</section>
+
+<section class="card" aria-labelledby="h-layers">
+<h2 id="h-layers"><span class="di-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 4.5-9 4.5-9-4.5L12 3z"/><path d="M3 12l9 4.5 9-4.5"/><path d="M3 16.5L12 21l9-4.5"/></svg></span>配置层级快照<span class="r">全局默认 → 分组模板 → 单设备覆盖</span></h2>
+<div class="layers">{{LAYER_BASE}}{{LAYER_GROUP}}{{LAYER_OVERRIDE}}</div>
+{{OVERRIDE_EDIT}}
+<p class="ly-note">优先级：<b>单设备覆盖</b> › <b>分组模板</b> › <b>全局默认</b>。上层没设置（或为空）的字段由下层补齐；「清除单设备覆盖」只删除这台设备的独立配置，分组模板与全局默认不受影响。</p>
+</section>
+
+<section class="card" aria-labelledby="h-events">
+<h2 id="h-events"><span class="di-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg></span>最近操作 / 事件{{EVENTS_R}}</h2>
+{{EVENTS}}
+</section>
+
+<div class="ddfoot">
+<span>device_id <span class="mono">{{DEV_ID}}</span></span><span class="sp">·</span>
+<span>页面更新于 {{GENERATED_AT}}</span><span class="sp">·</span>
+<span>设备详情 /device?id={{DEV_ID}}</span>
+</div>
+</main>
+</body></html>
