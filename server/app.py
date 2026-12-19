@@ -7805,7 +7805,7 @@ class H(BaseHTTPRequestHandler):
                 gcell = '<span title="%s">%s</span>' % (html.escape(d["gname"]), html.escape(d["gname"]))
             else:
                 gcell = '<span class="dim">未分组</span>'
-            live = _device_online(d.get("approved", 1), d["last_seen"], d["online_win"])
+            live = _device_online(d["approved"] if "approved" in d.keys() else 1, d["last_seen"], d["online_win"])
             if d["last_seen"]:
                 sec = max(0, now() - d["last_seen"])
                 if sec < 60:
