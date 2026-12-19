@@ -286,7 +286,7 @@ def _tool_fill_adb_serials(args):
             if dry_run:
                 it["result"] = "would_fill"
             else:
-                it["result"] = "pending"
+                it["result"] = "queued"
                 writable.append(it)
             continue
         it["action"] = "conflict"
@@ -297,7 +297,7 @@ def _tool_fill_adb_serials(args):
             if dry_run:
                 it["result"] = "would_overwrite"
             else:
-                it["result"] = "pending"
+                it["result"] = "queued"
                 it["overwritten"] = False
                 writable.append(it)
         else:
@@ -326,7 +326,7 @@ def _tool_fill_adb_serials(args):
         if st == 200 and obj.get("code") == 0:
             if obj.get("changed"):
                 it["after_name"] = str(obj.get("after_name") if obj.get("after_name") is not None else nm)
-                it["result"] = "pending"
+                it["result"] = "queued"
                 pending_verify.append(it)
             else:
                 it["result"] = "unchanged"

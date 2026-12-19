@@ -74,16 +74,16 @@ cat /opt/fleet/data/bootstrap-admin.txt
 | GET | `/login` `/healthz` | 登录页、健康检查 |
 | GET | `/` `/?g=<gid>` | 负载总览（按分组过滤）；`?auto=30|60|120` 自动刷新；含按每台设备生效阈值计算的告警与「近 24h 集群趋势」。需关注默认前 10 条；`?watch=all` 展示 `_alert_scan` 全部告警（包含离线，最多 500 条），余量链接保留当前分组与自动刷新参数。告警操作按钮仅 `approve` 角色可见（POST `/alerts/ack`：`viewer` 403）；Webhook 设置地址与表单仅 `token` 权限可见。表格 `alert=hot|temp|low|offline|any` 可筛选（`offline`/`any` 与 `_alert_scan` 同口径，排除已确认/静默命中，`any` 也含离线；旧三值仍只筛在线命中） |
 | GET | `/devices` | 待认证 + 已认证设备，手填 ADB 序列号/备注与分组；已认证行操作列：保存（具备 `approve` 权限）；吊销 / 删除（仅具备 `token` 权限，POST `/devices/delete` 先出确认页）；机型下显示 APK 版本 / 重连；`?fver=old|latest` 筛 APK（以当前 APK 版本为准）；`?fcfg=pending` 筛配置待生效，计数跟随当前 `q`/`fgroup`/`fver`，复用 `_devices_where(..., include_state=False)` 口径；`?auto=30|60|120` 自动刷新（保留筛选/排序）。底部「安装包下载」卡含当前版本信息、版本列表、上传新版本表单（仅 `token`）、`/m` 与下载链接二维码；另有一张「APK 版本分布」小表（已认证设备按 `app_ver` 分组计数/占比/旧版合计，可点进 `/devices?fver=old`） |
-| GET | `/m` | 移动快捷页（登录 + `view` 即可；未登录跳 `/login`）：待认证设备卡片（最多 20，含设备号/机型/ADB 名称/备注 + 批准（可选分组）/拒绝）、需关注告警前 10 条（设备名/原因/数值/状态，链接设备详情）、顶部快捷入口（看板/设备/下发/APK 下载 `/dl`）；移动端 CSS（大按钮/安全区/主题变量），不依赖 JS |
+| GET | `/m` | 移动快捷页（登录 + `view` 即可；未登录跳 `/login`）：待认证设备卡片（最多 20，含设备号/机型/ADB 名称/备注 + 批准（可选分组）/拒绝）、需关注告警前 10 条（设备名/原因/数值/状态，链接设备详情）、顶部快捷入口（看板/设备/下发/APK 下载 `/dl`）；移动端 CSS（大按钮 ≥46px/安全区/主题变量）、退出登录触控目标 ≥44px，不依赖 JS |
 | GET | `/dl` | 凭下载码进入的 APK 下载页（手机友好；`?k=<下载码>` 校验通过后给出带码的 `/push.apk?k=` 链接；已登录且有 `approve`/`token` 权限直接给链接；错误下载码按 `/push.apk` 同款限速） |
-| GET | `/devices.csv` | 按当前筛选（含 `fver`）导出设备清单 CSV（UTF-8 BOM，最多 5000 行；含 APK 版本/重连/自适应列） |
+| GET | `/devices.csv` | 按当前筛选导出设备清单 CSV（UTF-8 BOM，最多 5000 行；含 APK 版本/重连/自适应列）。与 `/devices` 共用 `_devices_where`，保留 `q`/`fgroup`/`st`/`fver`/`fcfg`/`alert`/`sort`/`dir`；`alert=hot/temp/low/offline/any` 与页面同一告警语义（`hot`/`temp`/`low`=在线且对应 kind 未确认；`offline`=离线未确认；`any`=全部未确认） |
 | GET | `/device?id=<device_id>` | 设备详情：指标、近 24h 趋势、当前生效配置及来源、配置层级、最近事件（需 audit 权限）；可用 JSON 编辑/清除单设备覆盖，也可直接编辑分组/ADB 序列号/备注，具备 `token` 权限时还有「删除设备」按钮；`?auto=30|60|120` 自动刷新 |
 | GET | `/dispatch` | 按模板下发：选模板后勾分组（批量）/ 勾单台或多台设备 |
-| GET | `/config-history?kind=template&id=<tid>` | 配置历史与字段差异：模板（`kind=template` 必须指定 `id`）或全局默认（`kind=global`），最近 200 条供查看；当前时间取全局 `config_history WHERE kind='global'` 的 `MAX(ts)`，无记录为 `0` 展示「—」。仅 `dispatch` 角色可走回滚表单 |
+| GET | `/config-history?kind=template&id=<tid>` | 配置历史与字段差异：模板（`kind=template` 必须指定 `id`）或全局默认（`kind=global`），最近 200 条供查看；当前时间取全局 `config_history WHERE kind='global'` 的 `MAX(ts)`，无记录为 `0` 展示「—」。展示/确认/回滚/去重统一归一（`_cfg_norm_dict`：空键、`null`、空串等于缺省键，键序无关；`_cfg_diff` 与 `_cfg_json_clean` 同规范，显示「一致」即回滚判定「无需回滚」）。仅 `dispatch` 角色可走回滚表单 |
 | GET | `/groups` `/templates` | 分组管理、配置模板管理 |
 | GET | `/audit` `/users` `/me` | 操作日志（`?q=` 对操作人/动作/对象/内容/IP 模糊搜索）、用户管理、改密 |
 | GET | `/audit.csv` | 按当前筛选（含 `q` 关键词）导出操作日志 CSV（UTF-8 BOM，最多 5000 行） |
-| GET | `/theme?t=<主题>&next=<路径>` | 切换界面配色（`THEMES` 共 10 套：墨金 obsidian / 深海蓝 navy / 松石绿 forest / 暮光紫 plum / 玫瑰 rose / 极光 aurora / 石墨 graphite / 霞光 sunset / 晨雾 paper / 海盐 mist；默认 `mist`，Cookie 记住一年） |
+| GET | `/theme?t=<主题>&next=<路径>` | 切换界面配色（`THEMES` 共 10 套：墨金 obsidian / 深海蓝 navy / 松石绿 forest / 暮光紫 plum / 玫瑰 rose / 极光 aurora / 石墨 graphite / 霞光 sunset / 晨雾 paper / 海盐 mist；默认 `mist`，Cookie 记住一年）。`_send` 对所有 HTML（含未登录 `/login`）统一注入当前主题变量与配色选择器（登录页为右上角浮动），切深色后登录页同步变化 |
 | GET | `/push.apk?k=<下载码>` | 客户端 APK 下载（下载码在设备页显示；登录会话或 `k` 二选一）。返回 `settings.dl_apk_current` 指向的当前版本；支持 Range / ETag / 304；下载成功写审计（动作「下载 APK」，记版本/大小/方式/来源 IP/UA，不记下载码明文） |
 | GET | `/mcp` | MCP 接入页（登录后可见）：`/mcp-rpc` 配置片段、工具说明（3 个工具：`list_fleet_devices` / `fill_adb_serials` / `set_device_note`）、典型用法、权限边界；token 权限管理员另有「轮换 MCP 令牌」按钮 |
 | GET | `/api/v1/config` | 设备拉取当前生效配置（`Authorization: Bearer <设备令牌>`） |
@@ -91,18 +91,18 @@ cat /opt/fleet/data/bootstrap-admin.txt
 | POST | `/login` `/logout` | 登录 / 退出 |
 | POST | `/devices/approve` `/devices/batch-approve` `/devices/reject` `/devices/revoke` `/devices/delete` `/devices/group` | 设备批准、批量批准（可选统一归入分组；`group_id` 缺省/0 保留各自原分组）、拒绝（删待认证记录）、吊销（清令牌并退回待认证）、删除（永久删设备记录 + 单设备配置 + 历史，仅 `token` 权限；入口是设备页已认证行「删除」与设备详情页「删除设备」，先经确认页）、改分组/ADB 序列号/备注（带 old_name/old_note 旧值守卫，冲突返回「已被他人修改，请刷新」；ADB 序列号 ≤32 字符、备注 ≤120 字符，超长或含控制字符直接报错，不再静默截断） |
 | POST | `/devices/bulk-group` | 批量修改已认证设备分组（已选设备一起改，cfg_version+1） |
-| POST | `/device/override` | 设备详情保存单设备覆盖 JSON（`dispatch`，字段 `device_id`、`json`）；只接受白名单键和范围内的值，JSON ≤16KB，保存后 bump `cfg_version` 并写审计 |
-| POST | `/devices/bulk-note` | 批量设置/清空已认证设备备注（`approve`；只写 note 不 bump cfg_version，不触发配置待生效）；成功后写审计 |
+| POST | `/device/override` | 设备详情保存单设备覆盖 JSON（`dispatch`，字段 `device_id`、`json`）；只接受白名单键和范围内的值，JSON ≤16KB；仅 `approved=1`，事务内二次校验并写审计；保存后 bump `cfg_version` |
+| POST | `/devices/bulk-note` | 批量设置/清空已认证设备备注（`approve`）；只写 `note`，不改配置版本、不触发配置待生效；成功后写审计 |
 | POST | `/devices/purge-revoked` | 清理已吊销的待认证设备（`approve`，走确认页）；已吊销设备需重新注册后才能批准 |
 | POST | `/devices/bulk-delete` | 勾选或全选筛选结果批量删除设备及其单设备覆盖、历史（`token`，走确认页；含待认证的设备记录） |
-| POST | `/devices/bulk-clear-cfg` | 批量清除已认证设备的单设备覆盖，回退分组模板 / 全局默认（`dispatch`，走确认页） |
+| POST | `/devices/bulk-clear-cfg` | 批量清除已认证设备的单设备覆盖，回退分组模板 / 全局默认（`dispatch`，走确认页）；事务内重新只处理 `approved=1` 且仍有覆盖的设备，未认证/已吊销/无覆盖写审计跳过，不 bump 版本 |
 | POST | `/devices/bulk-revoke` | 批量吊销已认证设备令牌（清 token、approved=0、state=revoked，退回待认证；仅管理员） |
 | POST | `/devices/rotate-dlkey` | 更换 APK 下载码（16 位 hex，旧下载链接立即失效） |
 | POST | `/devices/apk/upload` | 上传新的 APK 版本（仅 `token` 权限 + CSRF；`multipart/form-data`：`apk` 文件、`version`（如 4.5）、可选 `ver_code`、可选 `notes`）。**该路由单独放开大 body（≤256MB）并走专用流式 multipart 解析**（不整包进内存、不影响其它路由的 256KB 上限）；校验 ZIP 魔数 `PK\x03\x04`；保存为 `DATA/dl/versions/push-v<version>.apk`，写 `versions.json` 元数据（版本/大小/sha256/上传人/时间/ver_code/备注），自动设为当前版本并同步 `push.apk` 兼容入口，写审计（不含下载码） |
 | POST | `/devices/apk/switch` | 把版本列表里的某个版本设为当前（仅 `token`，走确认页 + CSRF；`file=push-v<版本>.apk`）；切换后 `/push.apk` 与旧链接立即返回该版本，写审计 |
 | POST | `/devices/apk/delete` | 删除一个旧版本（仅 `token`，走确认页 + CSRF）；当前版本不可删（服务端校验）；删除 `versions/<file>` 与 `versions.json` 记录，写审计 |
-| POST | `/devices/clear-cfg` | 清除某台设备的单设备覆盖（回退到分组模板 / 全局默认） |
-| POST | `/dispatch/apply` | 按模板下发：`group_ids`（可多个，设为组默认模板）+ `device_ids`（可多个，写单设备覆盖） |
+| POST | `/devices/clear-cfg` | 清除某台设备的单设备覆盖（回退到分组模板 / 全局默认）；仅 `approved=1`，事务内二次校验并写审计；未认证/已吊销明确错误、不 bump `cfg_version` |
+| POST | `/dispatch/apply` | 按模板下发：`group_ids`（可多个，设为组默认模板）+ `device_ids`（可多个，写单设备覆盖）。同一次同时选分组 G 和显式设备 D（D∈G）时**显式设备优先**：分组清覆盖排除本次显式选中的设备，随后为 D 整体写入本次模板覆盖（不保留 D 旧独有字段）；分组清覆盖与 bump 只针对 `approved=1`，未认证/已吊销的覆盖不动。确认页「将清除」计数/文案与最终一致 |
 | POST | `/groups/save` `/groups/apply` `/groups/delete` `/groups/move` | 分组增改、设分组默认模板、删除、上移/下移排序（写 groups.sort） |
 | POST | `/templates/save` `/templates/delete` `/templates/default` `/templates/duplicate` | 模板增改删、保存全局默认（device_base）、复制模板 |
 | POST | `/users/create` `/users/role` `/users/resetpw` `/users/toggle` `/me/password` | 用户管理 |
@@ -216,13 +216,14 @@ settings.device_base（全局默认，/templates 页底部「全局默认」保�
 ## 批量操作与下发生效回执
 
 - 设备页勾选本页行或「全选筛选结果」按当前筛选展开（上限 20,000）；批量设分组、批量改备注、批量吊销、批量清覆盖、批量删除和清理已吊销均由服务端校验权限、当前命中集合和 CSRF，破坏性动作进确认页。分片事务只清理已吊销待认证设备的对应记录。
-- 下发页可批量应用模板、清单设备覆盖；设备下一次心跳若已领取新 `cfg_version`（`cfg_changed_at` 不大于 `last_seen`），设备页「配置待生效」筛选和详情状态随之完成，不误把仅改备注算作待回执。
+- 配置待生效统一口径（设备页筛选/计数、CSV、详情徽标、下发后统计共用 `cfg_pending_sql`/`_cfg_pending_row`）：新版 APK 在 `/api/v1/report` 响应里收到 `cfg_version`，下次上报回传 `cfg_version`（应用成功的版本）记入 `devices.cfg_applied_version`；仅当当前 `cfg_version > cfg_applied_version` 才算待生效（按版本号比较，同秒/心跳先后不再误判）。当前已发布 APK 尚未回传该字段时走保守规则：只有 `last_seen < cfg_changed_at`（最后一次心跳严格早于变更）才算待生效，同秒或随后上报不标待生效。备注只改 `note`、不 bump 版本、不触发配置待生效。
 
 ## 登录会话、令牌与推送
 
+- 登录页 `/login` 无 header：主题变量由 `_send` 在最终 HTML 的 `</head>` 前注入 `id="theme-def"`（沿用 `THEMES` 安全过滤），`/theme` 切换深色主题后未登录页颜色同步变化；配色选择器浮动右上角。
 - `/users` 显示登录会话，`POST /sessions/kick`（`users` + 确认页）删除会话后旧 cookie 立即失效；当前登录会话不可踢。改密会轮换当前会话并使其他会话失效。
 - `/mcp` 的「轮换 MCP 令牌」走 `POST /mcp/token/rotate`（`token` + 确认页），旧令牌立即 401，需复制 `/mcp` 新配置并重启 DSH。
-- 告警确认/静默后立即从看板「需关注」与后台 Webhook 排除，到期自动恢复；`viewer` 只能读告警。`/alerts/webhook` 保存审计明细只记 `scheme://host[:port]`，看板仅 `token` 可读回完整地址；`/audit` 展示时统一脱敏旧「修改告警 Webhook」行，防查询串、令牌、路径泄露。测试告警的错误以 HTTP 状态或通用失败提示记录，不回显原始请求 URL。发送成功冷却 30 分钟、失败冷却 15 分钟；持久化在 `alert_sent`，失败/成功均保留冷却，避免每分钟重试 (5 秒/条串行)。同轮最多 4 个并发请求、每条 2 秒超时。
+- 告警确认/静默后立即从看板「需关注」与后台 Webhook 排除，到期自动恢复；`viewer` 只能读告警。`/alerts/webhook` 保存审计明细只记 `scheme://host[:port]`，看板仅 `token` 可读回完整地址；`/audit` 展示时统一脱敏旧「修改告警 Webhook」行，防查询串、令牌、路径泄露。测试告警的错误以 HTTP 状态或通用失败提示记录，不回显原始请求 URL。Webhook 发送状态机持久化在 `alert_sent`：`status=ok` 成功后冷却 30 分钟（`next_attempt_at=成功时刻+1800`）；`status=fail` 失败后冷却 10 分钟；`status=sending` 为发送中（20 秒租约，崩溃后过期可回收）。后台线程 / 并发 / 手动触发通过原子 `UPDATE ... WHERE next_attempt_at<=now AND status<>'sending'` 认领，同轮只发一次；成功/失败分别落 `status` 与各自到期时间，互不覆盖。企业微信/钉钉 HTTP 200 但 JSON `errcode != 0` 视为失败并记 10 分钟冷却；错误文案只留 errcode 与脱敏后的短 errmsg（不含 URL/token）。清理按实际当前时间。同轮最多 4 个并发、每条 2 秒超时。
 
 > 操作日志支持按结果（成功 / 失败）筛选，并可把当前筛选结果导出为 CSV；设备页支持把当前筛选结果导出为 CSV（均 UTF-8 BOM，Excel 可直接打开）。
 
@@ -232,14 +233,14 @@ settings.device_base（全局默认，/templates 页底部「全局默认」保�
 | --- | --- |
 | `users` `sessions` `attempts` | 账号、会话、登录失败计数 |
 | `audit` | 操作日志（不可变） |
-| `devices` | 设备：device_id 主键、name 显示名、group_id、approved、token_hash、负载字段、cfg_version、app_ver/app_ver_code、reconnect、adaptive |
+| `devices` | 设备：device_id 主键、name 显示名、group_id、approved、token_hash、负载字段、cfg_version、cfg_changed_at、cfg_applied_version/cfg_acked_at（新版 APK 回传的已应用版本与回执时间）、app_ver/app_ver_code、reconnect、adaptive |
 | `groups` `templates` | 分组（含默认模板）、配置模板 |
 | `settings` | 注册密钥 `register_key`、下载码 `dl_key`、全局默认 `device_base` |
 | `device_cfg` | 单设备覆盖配置 |
 | `config_history` | 模板 / 全局默认配置快照（`kind`、`ref_id`、`name`、`json`、`actor`、`ts`，每种保留最近 50 条）；`/config-history` 查最近 200 条 |
-| `device_history` | 每次上报的 CPU/内存/存储/温度/电量/rx/tx 快照（保留 7 天，设备详情画近 24h 趋势；`devices.bitrate_kbps` 记录最近上报码率） |
+| `device_history` | 每次上报的 CPU/内存/存储/温度/电量/rx/tx 快照（保留 7 天，设备详情画近 24h 趋势；`devices.bitrate_kbps` 记录最近上报码率）。清理/过期会话/过期告警静默行由后台维护线程 `fleet-maint` 每 60 秒到点检查（`_purge_history` 每小时真正 DELETE 一次），上报请求路径不再触发；每日备份同样由维护线程到点触发（成功 24h 节流，失败下一分钟重试） |
 | `alert_ack` | 告警确认 / 静默：`(device_id, kind)` 主键 + `acked_by` + `until`；`until > now` 期间该告警从「需关注」与 Webhook 排除 |
-| `alert_sent` | 告警 Webhook 冷却去重：`(device_id, kind)` 主键 + `sent_at`（成功 30 分钟、失败 15 分钟冷却；持久化，重启不重复推送）。后台每轮最多 4 并发、单条超时 2 秒；30 条离线告警不按串行 5 秒阻塞 |
+| `alert_sent` | 告警 Webhook 冷却去重状态：`(device_id, kind)` 主键 + `sent_at` + `status`(ok/fail/sending) + `next_attempt_at`（成功 30 分钟 / 失败 10 分钟）+ `lease_until`（发送租约 20 秒）+ `attempts` + `last_ok_at` + `last_err` + `updated_at`；旧库启动时 `ALTER TABLE` 自动加列并回填（旧行按 `sent_at+30m`）。持久化，重启不重复推送 |
 
 ## 备注
 

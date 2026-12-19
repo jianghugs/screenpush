@@ -345,6 +345,12 @@ _TREND_CACHE_MAX = 8
 _LAST_BACKUP = [0]
 _BACKUP_LOCK = threading.Lock()   # _LAST_BACKUP 的判断/占位/成功时间都在这把锁内
 _BACKUP_BUSY = [False]
+_MAINT_STARTED = {"on": False}
+_MAINT_TLOCK = threading.Lock()
+_MAINT_STATE = {"last": 0, "ticks": 0}
+MAINT_TICK = 60                      # 维护线程轮询间隔（秒）；只做到期判断
+HISTORY_KEEP_DAYS = 7                # device_history 保留期（由维护线程检查）
+AUDIT_KEEP_DAYS = 180
 
 def _once_put(kind, username, role_label, pwd):
     """一次性密码展示 token：只把随机 token 放 URL，密码短暂留在服务端内存。"""
@@ -522,18 +528,88 @@ def _remove_bootstrap_file_if_for(username):
         pass
 
 def _purge_history_if_due():
-    t = now()
-    if t - _HIST_PURGE_LAST[0] < 600:
-        return
+    """兼容旧调用名：只转交 _purge_history(tnow)；后台维护线程调用它，上报路径不再触发。"""
+    return _purge_history(None)
+
+
+def _purge_history(tnow=None, force=False):
+    """设备指标历史清理：保留 HISTORY_KEEP_DAYS 天。后台维护线程每 MAINT_TICK 检查一次、超过 1 小时才清；
+    上报请求路径不再触发删除。返回删除行数（未到期返回 0）。"""
+    t = now() if tnow is None else int(tnow)
     with _HIST_PURGE_LOCK:
-        t = now()
-        if t - _HIST_PURGE_LAST[0] < 600:
-            return
+        if (not force) and t - _HIST_PURGE_LAST[0] < 3600:
+            return 0
         _HIST_PURGE_LAST[0] = t
+    try:
+        return int(qx("DELETE FROM device_history WHERE ts<?", (t - HISTORY_KEEP_DAYS * 86400,)) or 0)
+    except Exception:
+        return 0
+
+
+def _maintenance_once():
+    """每分钟一次的轻维护（与请求无关）：过期会话 / 设备指标历史 / 过期告警静默行。返回是否执行了指标历史清理。"""
+    t = now()
+    _MAINT_STATE["last"] = t
+    _MAINT_STATE["ticks"] = int(_MAINT_STATE.get("ticks") or 0) + 1
+    did_hist = False
+    try:
+        did_hist = bool(_purge_history(t))
+    except Exception:
+        pass
+    try:
+        qx("DELETE FROM sessions WHERE expires_at<?", (t,))
+    except Exception:
+        pass
+    try:
+        qx("DELETE FROM alert_ack WHERE until<=?", (t,))
+    except Exception:
+        pass
+    return did_hist
+
+
+def _maint_loop():
+    # 启动后稍等再跑；daemon 线程，异常不退出
+    try:
+        time.sleep(5)
+    except Exception:
+        pass
+    while True:
         try:
-            q("DELETE FROM device_history WHERE ts<?", (t - 7 * 86400,))
+            _maintenance_once()
+        except Exception as e:
+            try:
+                print("[fleet] maintenance tick failed: %s" % e, flush=True)
+            except Exception:
+                pass
+        # 每日备份：同样由维护线程到点触发（不再只在有审计写入时顺手判断），失败下分钟重试
+        try:
+            _maybe_backup_async()
         except Exception:
             pass
+        try:
+            time.sleep(MAINT_TICK)
+        except Exception:
+            time.sleep(MAINT_TICK)
+
+
+def start_maintenance_thread():
+    """启动后台维护线程（幂等）。"""
+    with _MAINT_TLOCK:
+        if _MAINT_STARTED.get("on"):
+            return False
+        _MAINT_STARTED["on"] = True
+    try:
+        threading.Thread(target=_maint_loop, name="fleet-maint", daemon=True).start()
+        return True
+    except Exception as e:
+        with _MAINT_TLOCK:
+            _MAINT_STARTED["on"] = False
+        try:
+            print("[fleet] maintenance thread start failed: %s" % e, flush=True)
+        except Exception:
+            pass
+        return False
+
 
 def now():
     return int(time.time())
@@ -553,6 +629,38 @@ def _is_live(last_seen, online_win, tnow=None):
     if tnow is None:
         tnow = now()
     return (tnow - last_seen) < w
+
+def cfg_pending_sql(alias="d"):
+    """配置待生效统一口径（设备页筛选/计数/CSV/详情/确认/下发回执通用）。
+    1) 新协议：设备上报回传 cfg_applied_version（已拿到并应用的 cfg_version）→
+       仅当设备当前版本 > 已应用版本时才算待生效（回执按版本号比较；同秒/心跳先后不误判；备注/心跳不会 bump 版本）。
+       cfg_acked_at 记录回执到达时间，仅用于展示/审计，不参与待生效判定（避免已追平的版本被时间比较误报）。
+    2) 旧 APK（cfg_applied_version 永远 0）：保守判定 —— 只有最后一次心跳严格早于配置变更时间
+       （last_seen < cfg_changed_at）才确定尚未领取；last_seen >= cfg_changed_at（含同秒、随后上报）不标待生效，
+       因为该 APK 不回报版本，无法区分是否已应用。"""
+    a = (alias + ".") if alias else ""
+    return ("((COALESCE({a}cfg_applied_version,0)>0 AND COALESCE({a}cfg_version,0)>COALESCE({a}cfg_applied_version,0)) "
+            "OR (COALESCE({a}cfg_applied_version,0)=0 AND COALESCE({a}cfg_changed_at,0)>0 "
+            "AND COALESCE({a}last_seen,0)<COALESCE({a}cfg_changed_at,0)))").format(a=a)
+
+
+def _cfg_pending_row(row):
+    """行级同一口径（设备详情 / 下发后统计）。row 需含 cfg_* 与 last_seen；approved 由调用方判断。"""
+    try:
+        keys = set(row.keys())
+    except Exception:
+        keys = set()
+    def g(k):
+        try:
+            return int(row[k] or 0) if k in keys else 0
+        except Exception:
+            return 0
+    ver, appv, ack, chg, seen = g("cfg_version"), g("cfg_applied_version"), g("cfg_acked_at"), g("cfg_changed_at"), g("last_seen")
+    if appv > 0:
+        # 新协议：以版本号为准；回执时间只在版本数相同的情况下辅助（服务端先回 v+1 后 cfg_version 又变更而同号比较不适用）
+        return ver > appv
+    return chg > 0 and seen < chg
+
 
 # ---------- APK 版本库（多版本上传 / 切换 / 兼容旧 push.apk） ----------
 # 目录：DATA/dl/versions/push-v<版本>.apk + DATA/dl/versions.json；DATA/dl/push.apk 始终是当前版本的
@@ -1173,7 +1281,7 @@ MCP_RPC_TOOLS = [
                         "before_note and after_note (plus device_id, note, changed). Optional expected_note is "
                         "an atomic old-value guard (UPDATE ... WHERE COALESCE(note,'')=?); mismatch returns "
                         "ok:false, error \"note changed\", before_note/after_note/current_note = current note. "
-                        "Bumps cfg_version and writes audit."),
+                        "Writes audit only: changes note, does NOT bump cfg_version and does NOT trigger pending config."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1455,6 +1563,9 @@ def init_db():
         "ALTER TABLE devices ADD COLUMN adaptive INTEGER",
         "ALTER TABLE devices ADD COLUMN online_win INTEGER",
         "ALTER TABLE devices ADD COLUMN cfg_changed_at INTEGER NOT NULL DEFAULT 0",
+        # 配置回执：新版 APK 在 /api/v1/report 里回传 cfg_version（已拿到并应用的版本）
+        "ALTER TABLE devices ADD COLUMN cfg_applied_version INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE devices ADD COLUMN cfg_acked_at INTEGER NOT NULL DEFAULT 0",
     ):
         try:
             con.execute(ddl)
@@ -1514,7 +1625,44 @@ def init_db():
       WHERE device_id = NEW.device_id;
     END;
     """)
-    con.commit()
+    try:
+        con.execute("CREATE INDEX IF NOT EXISTS idx_alert_sent_next ON alert_sent(next_attempt_at)")
+    except Exception:
+        pass
+    # alert_sent 状态列（表在上面的 executescript 中才创建）：旧库逐列 ALTER；新库缺列补齐
+    for ddl in (
+        "ALTER TABLE alert_sent ADD COLUMN status TEXT NOT NULL DEFAULT 'ok'",
+        "ALTER TABLE alert_sent ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE alert_sent ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE alert_sent ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE alert_sent ADD COLUMN last_ok_at INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE alert_sent ADD COLUMN last_err TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE alert_sent ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
+    ):
+        try:
+            con.execute(ddl)
+            con.commit()
+        except sqlite3.OperationalError as e:
+            if "duplicate column" not in str(e).lower():
+                con.close()
+                raise
+    # 旧库 alert_sent 迁移：升级前的行没有状态列，按历史语义（sent_at 起成功冷却 30 分钟）补齐；
+    # 新列默认 status='ok' 不代表最近成功，next_attempt_at 由 sent_at 回填。
+    try:
+        con.execute("UPDATE alert_sent SET status='ok', next_attempt_at=COALESCE(sent_at,0)+?, "
+                    "updated_at=COALESCE(sent_at,0) WHERE COALESCE(updated_at,0)=0", (ALERT_COOLDOWN,))
+        con.commit()
+    except Exception:
+        pass
+    # 配置回执触发器：任何 cfg_version 变化的 UPDATE 都把已应用回执作废（cfg_applied_version 仅由 /api/v1/report 按实回传更新），
+    # 同时刷新 cfg_changed_at；引入触发器不改旧行为（cfg_changed_at 由同一语句写入，兼容旧库）。
+    try:
+        con.execute("CREATE TRIGGER IF NOT EXISTS trg_devices_cfg_ack_v2 AFTER UPDATE OF cfg_version ON devices "
+                    "WHEN NEW.cfg_version IS NOT OLD.cfg_version BEGIN "
+                    "UPDATE devices SET cfg_acked_at=0 WHERE device_id=NEW.device_id AND cfg_acked_at>0 AND cfg_acked_at < NEW.cfg_changed_at; END")
+        con.commit()
+    except Exception:
+        pass
     if not con.execute("SELECT 1 FROM settings WHERE k='register_key'").fetchone():
         con.execute("INSERT INTO settings(k,v) VALUES(?,?)", ("register_key", "sk-reg-" + secrets.token_hex(8)))
     if not con.execute("SELECT 1 FROM settings WHERE k='dl_key'").fetchone():
@@ -1856,16 +2004,89 @@ def _alert_webhook_post(url, body, timeout=5):
                      "User-Agent": "fleet-web-alert/1.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             st = int(getattr(resp, "status", 0) or 0)
-            if 200 <= st < 300:
-                return True, ""
-            return False, "http %s" % st
+            if not (200 <= st < 300):
+                return False, "http %s" % st
+            raw = b""
+            try:
+                raw = resp.read(8192) or b""
+            except Exception:
+                raw = b""
+            if raw.lstrip()[:1] == b"{":
+                try:
+                    j = json.loads(raw.decode("utf-8", "replace"))
+                except Exception:
+                    j = None
+                if isinstance(j, dict):
+                    code = j.get("errcode")
+                    if code not in (None, 0, "0"):
+                        # 企业微信 / 钉钉机器人 HTTP 200 但业务失败：只保留 code + 清洗后的短 errmsg，不含 URL/token
+                        msg = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"']+", "(url)", str(j.get("errmsg") or ""))
+                        msg = re.sub(r"[\x00-\x1f\x7f]+", " ", msg)[:80]
+                        return False, ("errcode %s: %s" % (str(code)[:16], msg)).strip(": ")
+                    if j.get("errmsg") not in (None, "") and j.get("success") is False:
+                        return False, "api rejected"
+        return True, ""
+    except urllib.error.HTTPError as e:
+        return False, "http %s" % (getattr(e, "code", 0) or 0)
     except Exception as e:
-        return False, (str(e) or e.__class__.__name__)[:300]
+        # 错误文案不回显完整请求 URL（可能含 token / key）
+        s = str(e) or e.__class__.__name__
+        s = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s]+", "(url)", s)
+        return False, s[:160]
+
+
+# 告警 Webhook 状态机（alert_sent 一行一个 (device_id, kind)）：
+#   status='sending' + lease_until：已被某次 scan 原子认领、正在投递；其它并发/重复 scan 直接跳过。
+#   status='ok'  + next_attempt_at=成功时刻+30 分钟；status='fail' + next_attempt_at=失败时刻+10 分钟。
+#   崩溃留下的 sending 行：租约过期后可被重新认领（attempts 自增，不会永久占坑）。
+ALERT_WEBHOOK_LEASE = 20
+
+
+def _alert_real_now(tnow):
+    """实际当前时间（清理/落账用）；测试传入的模拟 tnow<=0 时沿用它，避免和真实 epoch 混算。"""
+    if tnow is None:
+        return int(time.time())
+    try:
+        tn = int(tnow)
+    except Exception:
+        return int(time.time())
+    if tn <= 0:
+        return tn
+    return max(int(time.time()), tn)
+
+
+def _alert_claim(key, tstamp):
+    """原子认领 (device_id, kind)：只有到期且非 sending 的行才可被抢到；返回 bool。"""
+    did, kind = key
+    t = int(tstamp)
+    try:
+        nr = qx("UPDATE alert_sent SET status='sending', lease_until=?, next_attempt_at=?, "
+                "attempts=COALESCE(attempts,0)+1, updated_at=? WHERE device_id=? AND kind=? "
+                "AND COALESCE(next_attempt_at,0)<=? AND (COALESCE(status,'ok')<>'sending' OR COALESCE(lease_until,0)<=?)",
+                (t + ALERT_WEBHOOK_LEASE, t + ALERT_WEBHOOK_LEASE, t, did, kind, t, t))
+        return nr == 1
+    except Exception:
+        return False
+
+
+def _alert_finish(key, tstamp, ok, err=""):
+    """写入投递结果：成功 next=now+30m；失败 next=now+10m；清 lease。"""
+    did, kind = key
+    t = int(tstamp)
+    try:
+        if ok:
+            qx("UPDATE alert_sent SET status='ok', sent_at=?, last_ok_at=?, next_attempt_at=?, lease_until=0, "
+               "last_err='', updated_at=? WHERE device_id=? AND kind=?", (t, t, t + ALERT_COOLDOWN, t, did, kind))
+        else:
+            qx("UPDATE alert_sent SET status='fail', next_attempt_at=?, lease_until=0, last_err=?, updated_at=? "
+               "WHERE device_id=? AND kind=?", (t + ALERT_WEBHOOK_FAIL_COOLDOWN, str(err or "")[:160], t, did, kind))
+    except Exception:
+        pass
+
 
 def alert_webhook_scan(tnow=None):
-    """扫描一次「需关注」，把新告警 POST 到 settings.alert_webhook；返回成功发送条数。
-    同一 device_id+kind 冷却 ALERT_COOLDOWN 秒（alert_sent 表持久化 → 重启不重复轰炸）；
-    已确认/静默中的 device_id+kind 由 _alert_scan 排除；失败只打印日志，不抛给线程外。"""
+    """扫描一次「需关注」，把到期的新告警 POST 到 settings.alert_webhook；返回成功发送条数。
+    去重持久化在 alert_sent（原子 claim → 成功冷却 30 分钟 / 失败冷却 10 分钟）；并发/重复/重启安全。"""
     tnow = now() if tnow is None else tnow
     url = _webhook_url_valid(db_setting("alert_webhook") or "")
     if not url:
@@ -1873,20 +2094,12 @@ def alert_webhook_scan(tnow=None):
     scan = _alert_scan(tnow=tnow)
     if not scan["items"]:
         return 0
-    sent = {}
-    try:
-        for r in q("SELECT device_id, kind, sent_at FROM alert_sent WHERE sent_at>?", (tnow - ALERT_WEBHOOK_FAIL_COOLDOWN,)):
-            sent[(r["device_id"], r["kind"])] = int(r["sent_at"] or 0)
-    except Exception:
-        sent = {}
+    stamp = int(tnow)
     jobs = []
     for it in scan["items"]:
         did = it["device_id"]
         for rs in it["reasons"]:
             key = (did, rs["kind"])
-            # 成功冷却 30 分钟；失败长期冷却 10 分钟（后继的 10–30 分钟内仍按历史成功处理）。
-            if key in sent and tnow - sent[key] < (ALERT_COOLDOWN if tnow - sent[key] >= ALERT_WEBHOOK_FAIL_COOLDOWN else ALERT_WEBHOOK_FAIL_COOLDOWN):
-                continue
             text = _alert_webhook_text(it, rs, tnow)
             payload = {
                 "type": "fleet_alert",
@@ -1908,27 +2121,40 @@ def alert_webhook_scan(tnow=None):
             jobs.append((key, did, rs, _alert_webhook_body(url, payload, text)))
     if not jobs:
         return 0
-    n = 0
+    claimed = []
+    for job in jobs:
+        key = job[0]
+        # 新 key 先插入占位（active 状态、冷却未到期），随后用带条件的原子 UPDATE 抢成 sending
+        try:
+            row = q("SELECT 1 AS x FROM alert_sent WHERE device_id=? AND kind=?", key, one=True)
+            if row is None:
+                # 占位：next_attempt_at=stamp（本轮已到期），status 临时 fail 使不处于 sending；随后 _alert_claim 原子抢成 sending。
+                # 若在 INSERT 与 claim 之间另一 scan 抢到，则本 scan 的 claim 条件不满足而跳过（只发一次）。
+                qx("INSERT OR IGNORE INTO alert_sent(device_id, kind, sent_at, status, next_attempt_at, lease_until, attempts, updated_at) "
+                   "VALUES(?,?,0,'fail',?,0,0,?)", (key[0], key[1], stamp, stamp))
+        except Exception:
+            pass
+        if _alert_claim(key, stamp):
+            claimed.append(job)
+    if not claimed:
+        return 0
     from concurrent.futures import ThreadPoolExecutor, as_completed
+
     def _deliver(job):
         key, did, rs, body = job
-        # 每次发送最多 2 秒；线程只做 HTTP，SQLite 持久化回到单线程按完成写，避免并发锁。
         ok, err = _alert_webhook_post(url, body, timeout=min(2, ALERT_WEBHOOK_TIMEOUT))
         return key, did, rs, ok, err
-    _stamp = max(int(tnow), int(time.time())) if tnow is None else int(tnow)
+
+    n = 0
+    real_stamp = _alert_real_now(tnow)
     with ThreadPoolExecutor(max_workers=ALERT_WEBHOOK_WORKERS, thread_name_prefix="fleet-alert-http") as pool:
-        futures = [pool.submit(_deliver, job) for job in jobs]
+        futures = [pool.submit(_deliver, job) for job in claimed]
         for future in as_completed(futures):
             try:
                 key, did, rs, ok, err = future.result()
             except Exception:
                 continue
-            try:
-                # 用每批实际开始/发送时间，而不是峰值 tnow（worker 内近乎相同）；状态根据成功/失败持久保存。
-                qx("INSERT INTO alert_sent(device_id, kind, sent_at) VALUES(?,?,?) "
-                   "ON CONFLICT(device_id,kind) DO UPDATE SET sent_at=excluded.sent_at", (did, rs["kind"], _stamp))
-            except Exception:
-                pass
+            _alert_finish(key, real_stamp, ok, err)
             if ok:
                 n += 1
                 try:
@@ -1937,15 +2163,18 @@ def alert_webhook_scan(tnow=None):
                     pass
             else:
                 try:
-                    print("[fleet] alert webhook failed: %s %s (HTTP 请求失败，冷却 %d 秒)" %
-                          (did, rs["kind"], ALERT_WEBHOOK_FAIL_COOLDOWN), flush=True)
+                    print("[fleet] alert webhook failed: %s %s (%s，冷却 %d 秒)" %
+                          (did, rs["kind"], (err or "HTTP 请求失败")[:80], ALERT_WEBHOOK_FAIL_COOLDOWN), flush=True)
                 except Exception:
                     pass
     try:
-        qx("DELETE FROM alert_sent WHERE sent_at<?", (tnow - 7 * 86400,))
+        # 清理用实际当前时间，而不是本轮 tnow
+        qx("DELETE FROM alert_sent WHERE COALESCE(next_attempt_at, sent_at)<? AND COALESCE(status,'ok')<>'sending'",
+           (_alert_real_now(tnow) - 7 * 86400,))
     except Exception:
         pass
     return n
+
 
 _ALERT_WEBHOOK_THREAD = {"started": False}
 _ALERT_WEBHOOK_TLOCK = threading.Lock()
@@ -2071,16 +2300,23 @@ def parse_override_json(text):
     return out, ""
 
 def _cfg_json_clean(obj):
-    """用于比较两份配置是否等价：空串 / None 不算设置，键序无关。"""
+    """用于比较两份配置是否等价（与 _cfg_diff 同一规范 _cfg_norm_dict）：空串 / None 不算设置，键序无关。"""
+    return json.dumps(_cfg_norm_dict(obj), ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+
+def _cfg_norm_dict(obj):
+    """配置归一（展示 / 确认 / 回滚 / 去重 / diff 共用同一规范）：
+    - 只保留 dict；值为 None 或空串 '' 视为「未设置」删除（等同缺省键）；
+    - 值按 JSON 语义原样比较（不过度做类型转换，避免 True 与 1 混同）；键序无关。"""
     if not isinstance(obj, dict):
-        return "{}"
-    return json.dumps({k: v for k, v in obj.items() if v not in ("", None)},
-                      ensure_ascii=False, sort_keys=True)
+        return {}
+    return {str(k): v for k, v in obj.items() if v not in ("", None)}
+
 
 def _cfg_diff(snap, cur):
-    """字段级差异：snap = 历史快照 dict，cur = 当前配置 dict；返回 [(key, 快照值, 当前值)]（缺键用 _CFG_MISSING）。"""
-    a = snap if isinstance(snap, dict) else {}
-    b = cur if isinstance(cur, dict) else {}
+    """字段级差异（归一后）：snap = 历史快照 dict，cur = 当前配置 dict；返回 [(key, 快照值, 当前值)]（缺键用 _CFG_MISSING）。
+    归一规则与 _cfg_json_clean / 回滚「无需回滚」判定完全一致：空键、null/空串、键序都不产生差异。"""
+    a = _cfg_norm_dict(snap)
+    b = _cfg_norm_dict(cur)
     ks = [k for k in _CFG_DIFF_KEYS if k in a or k in b]
     ks += sorted(k for k in (set(a) | set(b)) if k not in ks)
     out = []
@@ -2215,10 +2451,21 @@ class H(BaseHTTPRequestHandler):
             # POST 渲染的 HTML（确认页 / 错误页）不能把 POST-only 的 self.path 当 next（GET 会 404）：
             # 确认页用 spec 的 back，其它 POST 页面用同源 Referer 的 path，最后兜底 "/"
             if self.command in ("GET", "HEAD"):
-                tpath = self.path
+                tp_raw = self.path
             else:
-                tpath = getattr(self, "_theme_next", "") or self._referer_theme_path() or "/"
-            body = theme_apply(body, theme_id_from_cookie(self.headers.get("Cookie")), tpath)
+                tp_raw = getattr(self, "_theme_next", "") or self._referer_theme_path() or "/"
+            # next 只取 path+query（安全过滤在 theme_apply 内）；禁止指回 /theme 自身
+            try:
+                _tu = urlparse(tp_raw or "/")
+                tpath = (_tu.path or "/") + (("?" + _tu.query) if _tu.query else "")
+                if tpath.split("?", 1)[0] in ("/theme", "/theme/"):
+                    tpath = "/"
+                if not tpath.startswith("/") or tpath.startswith("//"):
+                    tpath = "/"
+            except Exception:
+                tpath = "/"
+            if "<html" in body.lower() and 'id="theme-def"' not in body:
+                body = theme_apply(body, theme_id_from_cookie(self.headers.get("Cookie")), tpath)
         data = body.encode("utf-8") if isinstance(body, str) else body
         extra = list(extra or [])
         self.send_response(code)
@@ -2575,16 +2822,42 @@ class H(BaseHTTPRequestHandler):
 
     # ---- 设备页批量操作目标解析（手勾 ids / 全选筛选结果 select_all=1 共用） ----
     def _dev_filter_form(self, form):
-        """批量表单携带的当前筛选参数（h_q/h_fgroup/h_st/h_fver/h_fcfg）→ (q, fgroup, st, fver, fcfg)。"""
+        """批量表单携带的当前筛选参数（h_q/h_fgroup/h_st/h_fver/h_fcfg/h_alert）→ (q, fgroup, st, fver, fcfg, alert)。"""
         def _g(name):
             v = (form.get(name) or [""])[0]
             return ("" if v is None else str(v)).strip()
-        return (_g("h_q")[:64], _g("h_fgroup"), _g("h_st"), _g("h_fver"), _g("h_fcfg"))
+        al = _g("h_alert").lower()
+        if al not in ("hot", "temp", "low", "offline", "any"):
+            al = ""
+        return (_g("h_q")[:64], _g("h_fgroup"), _g("h_st"), _g("h_fver"), _g("h_fcfg"), al)
 
-    def _devices_where(self, kw, fgroup, st, fver, fcfg, include_state=True):
-        """设备页已认证设备筛选唯一口径：page_devices / 批量全选筛选结果 / 确认页共用同一段 SQL。
+    @staticmethod
+    def _alert_filter_ok(it, alert):
+        """告警筛选统一语义（与 _alert_scan 唯一来源）：hot/temp/low 只保留在线且该 kind 的未确认项；
+        offline 只保留离线未确认项；any 全部未确认项。"""
+        rs = it.get("reasons") or []
+        if not rs:
+            return False
+        if alert == "any":
+            return True
+        if alert == "offline":
+            return any(r.get("kind") == "offline" for r in rs)
+        want = {"hot": "cpu", "temp": "temp", "low": "battery"}.get(alert or "")
+        if not want:
+            return False
+        return bool(it.get("online")) and any(r.get("kind") == want for r in rs)
+
+    def _alert_filter_ids(self, alert, tnow=None):
+        """基于 _alert_scan(tnow) 的未确认项，按统一语义返回设备 id 列表；alert 为空返回 None。"""
+        if alert not in ("hot", "temp", "low", "offline", "any"):
+            return None
+        return [it["device_id"] for it in _alert_scan(tnow=tnow)["items"] if self._alert_filter_ok(it, alert)]
+
+    def _devices_where(self, kw, fgroup, st, fver, fcfg, include_state=True, alert=None, tnow=None):
+        """设备页已认证设备筛选唯一口径：page_devices / 批量全选筛选结果 / 确认页 / CSV 共用同一段 SQL。
         参数归一化与 page_devices 一致；返回 (wsql, args)。
-        include_state=False 时忽略 st / fcfg（供 page_devices 的 cnt_all / cnt_on 统计口径用）。"""
+        include_state=False 时忽略 st / fcfg / alert（供 page_devices 的 cnt_all / cnt_on 统计口径用）。
+        alert: hot|temp|low|offline|any 采用 _alert_scan 同一来源（未确认项）。"""
         kw = (kw or "").strip()[:64]
         try:
             fgroup = int(fgroup or 0)
@@ -2639,7 +2912,15 @@ class H(BaseHTTPRequestHandler):
                 where.append("(d.last_seen IS NULL OR d.last_seen <= ? - COALESCE(CASE WHEN d.online_win>0 THEN d.online_win END,1800))")
                 args.append(cut)
             if fcfg == "pending":
-                where.append("(d.cfg_changed_at > 0 AND COALESCE(d.last_seen,0) < d.cfg_changed_at)")
+                where.append(cfg_pending_sql("d"))
+            if alert in ("hot", "temp", "low", "offline", "any"):
+                _cut = now() if tnow is None else tnow
+                _aids = self._alert_filter_ids(alert, _cut)
+                if _aids:
+                    where.append("d.device_id IN (" + ",".join("?" for _ in _aids) + ")")
+                    args += _aids
+                else:
+                    where.append("0")
         return " AND ".join(where), args
 
     def _devices_bulk_ids(self, form, max_n=20000):
@@ -2655,8 +2936,8 @@ class H(BaseHTTPRequestHandler):
                     break
         selall = (form.get("select_all") or [""])[0] == "1"
         if selall:
-            kw, fg, st, fver, fcfg = self._dev_filter_form(form)
-            wsql, wargs = self._devices_where(kw, fg, st, fver, fcfg)
+            kw, fg, st, fver, fcfg, al = self._dev_filter_form(form)
+            wsql, wargs = self._devices_where(kw, fg, st, fver, fcfg, alert=al)
             for r in q("SELECT d.device_id FROM devices d WHERE " + wsql + " ORDER BY d.device_id", tuple(wargs)):
                 if r["device_id"] not in seen:
                     seen.add(r["device_id"])
@@ -2985,9 +3266,11 @@ class H(BaseHTTPRequestHandler):
             did2 = (((form.get("id") or form.get("device_id") or [""])[0]) or "").strip()[:128]
             if not did2:
                 return None
-            d = q("SELECT name FROM devices WHERE device_id=?", (did2,), one=True)
+            d = q("SELECT name, approved FROM devices WHERE device_id=?", (did2,), one=True)
             if not d:
                 return None  # 原 handler 返回 404
+            if not d["approved"]:
+                return None  # 未认证/已吊销不提供确认页，原 handler 直接拒绝并写审计
             orow = q("SELECT json FROM device_cfg WHERE device_id=?", (did2,), one=True)
             if orow is None:
                 return None  # 没有单设备覆盖：原 handler 直接提示「没有单设备覆盖」
@@ -3217,7 +3500,7 @@ class H(BaseHTTPRequestHandler):
                 target_line = "全局默认（兜底配置）"
                 cur_json = self.setting("device_base") or "{}"
                 n = q("SELECT COUNT(*) c FROM devices WHERE approved=1", one=True)["c"]
-            hs = _cfg_json_obj(h["json"])
+            hs = _cfg_norm_dict(_cfg_json_obj(h["json"]))
             ds = _cfg_diff(hs, _cfg_json_obj(cur_json))
             parts = []
             for k, va, vb in ds[:12]:
@@ -3310,13 +3593,26 @@ class H(BaseHTTPRequestHandler):
                         c = cmap.get(gid, 0)
                         gdev += c
                         glines.append("「%s」（#%d，%d 台已认证设备）" % (gmap[gid], gid, c))
-                ncfg = q("SELECT COUNT(*) c FROM device_cfg WHERE device_id IN "
-                         "(SELECT device_id FROM devices WHERE group_id IN (" + ph + "))", tuple(gids), one=True)["c"]
+                # 将清除的覆盖：仅组内已认证设备、且不是本次显式选中的设备（最终集合「显式设备优先」）
+                clear_total = 0
+                for gid in gids:
+                    if gid not in gmap:
+                        continue
+                    if vd:
+                        phd = ",".join("?" for _ in vd)
+                        ncfg_g = q("SELECT COUNT(*) c FROM device_cfg WHERE device_id IN ("
+                                   "SELECT d.device_id FROM devices d WHERE d.approved=1 AND d.group_id=? AND d.device_id NOT IN ("
+                                   + phd + "))", tuple([gid] + vd), one=True)["c"]
+                    else:
+                        ncfg_g = q("SELECT COUNT(*) c FROM device_cfg WHERE device_id IN ("
+                                   "SELECT d.device_id FROM devices d WHERE d.approved=1 AND d.group_id=?)", (gid,), one=True)["c"]
+                    clear_total += int(ncfg_g or 0)
                 glist = "、".join(glines[:8]) + ((" … 等共 %d 个分组" % len(glines)) if len(glines) > 8 else "")
                 impacts += [("目标分组", glist),
-                            ("将清除", "组内单设备配置覆盖 %d 条（不可恢复）" % ncfg),
-                            ("生效方式", "分组内已认证设备共 %d 台，下次心跳生效" % gdev)]
-                lead = "把模板设为所选分组的默认模板，会同时清除组内所有单设备配置覆盖（覆盖优先级更高，不清会盖住组模板），此清除不可恢复。"
+                            ("将清除", "组内已认证设备的单设备配置覆盖 %d 条（不可恢复；本次显式选中的设备除外）" % clear_total),
+                            ("生效方式", "分组内已认证设备共 %d 台%s，下次心跳生效" % (gdev, "（另有 %d 台显式选中设备保留并写入覆盖）" % len(vd) if vd else ""))]
+                lead = ("把模板设为所选分组的默认模板，会清除组内已认证设备的单设备配置覆盖（覆盖优先级更高，不清会盖住组模板），不可恢复；"
+                        "同一次显式选中的设备优先，不被分组清空，而是写入本次模板的单设备覆盖（即使模板不含它原覆盖的字段，也会整体替换为该模板）。")
             if vd:
                 _ph2 = ",".join("?" for _ in vd)
                 ncov = q("SELECT COUNT(*) c FROM device_cfg WHERE device_id IN (" + _ph2 + ")", tuple(vd), one=True)["c"]
@@ -4696,7 +4992,7 @@ class H(BaseHTTPRequestHandler):
                 if dry_run:
                     it["result"] = "would_fill"
                 else:
-                    it["result"] = "pending"
+                    it["result"] = "queued"
                     writable.append(it)
                 continue
             it["action"] = "conflict"
@@ -4704,11 +5000,11 @@ class H(BaseHTTPRequestHandler):
             it["reason"] = "name differs from adb_serial (pass overwrite=true to replace)"
             if overwrite:
                 it["after_name"] = nm
+                it["overwritten"] = False
                 if dry_run:
                     it["result"] = "would_overwrite"
                 else:
-                    it["result"] = "pending"
-                    it["overwritten"] = False
+                    it["result"] = "queued"
                     writable.append(it)
             else:
                 it["result"] = "conflict"
@@ -5190,6 +5486,11 @@ class H(BaseHTTPRequestHandler):
             ver_code_v = _num(data.get("ver_code"), 0, 100000000) or 0
             rec_v = _opt_bool(data.get("reconnect"))
             ada_v = _opt_bool(data.get("adaptive"))
+            # 配置回执（可选）：新版 APK 在上报里回传已应用到本机的 cfg_version；旧 APK 不发则保持原值
+            ack_ver = _num(data.get("cfg_version"), 0, 10 ** 9)
+            if ack_ver is None:
+                ack_ver = _num(data.get("applied_version"), 0, 10 ** 9)
+            _report_t = now()
             # per-device 在线窗口：按该设备生效的 report_sec 算 win = max(1800, report_sec*2 + 300) 写回 devices.online_win
             _cfg = self.cfg_for(dev["device_id"])
             try:
@@ -5197,18 +5498,27 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 _rsec = 0
             _owin = max(1800, _rsec * 2 + 300) if _rsec > 0 else 1800
-            q("UPDATE devices SET model=?,android=?,cpu=?,mem=?,disk=?,temp=?,battery=?,rx=?,tx=?,uptime_s=?,state=?,region=?,last_seen=?,last_ip=?,bitrate_kbps=?,app_ver=?,app_ver_code=?,reconnect=?,adaptive=?,online_win=? WHERE device_id=?",
-              (model_v, android_v, cpu_v, mem_v, disk_v, temp_v, bat_v, rx_v, tx_v, up_v,
-               state_v, region_v, now(), ip, br_v,
-               ver_v or "", ver_code_v, rec_v, ada_v, _owin, dev["device_id"]))
+            _rep_ver = int(dev["cfg_version"] or 0)
+            if ack_ver is not None and int(ack_ver) > 0:
+                q("UPDATE devices SET model=?,android=?,cpu=?,mem=?,disk=?,temp=?,battery=?,rx=?,tx=?,uptime_s=?,state=?,region=?,last_seen=?,last_ip=?,bitrate_kbps=?,app_ver=?,app_ver_code=?,reconnect=?,adaptive=?,online_win=?,"
+                  "cfg_applied_version=?, cfg_acked_at=CASE WHEN ?<=COALESCE(cfg_version,0) THEN ? ELSE cfg_acked_at END WHERE device_id=?",
+                  (model_v, android_v, cpu_v, mem_v, disk_v, temp_v, bat_v, rx_v, tx_v, up_v,
+                   state_v, region_v, _report_t, ip, br_v,
+                   ver_v or "", ver_code_v, rec_v, ada_v, _owin, int(ack_ver), int(ack_ver), _report_t, dev["device_id"]))
+            else:
+                q("UPDATE devices SET model=?,android=?,cpu=?,mem=?,disk=?,temp=?,battery=?,rx=?,tx=?,uptime_s=?,state=?,region=?,last_seen=?,last_ip=?,bitrate_kbps=?,app_ver=?,app_ver_code=?,reconnect=?,adaptive=?,online_win=? WHERE device_id=?",
+                  (model_v, android_v, cpu_v, mem_v, disk_v, temp_v, bat_v, rx_v, tx_v, up_v,
+                   state_v, region_v, _report_t, ip, br_v,
+                   ver_v or "", ver_code_v, rec_v, ada_v, _owin, dev["device_id"]))
             # 指标历史（仅供设备详情页绘制近 24h 趋势）；每次上报记一条，保留 7 天
             try:
                 q("INSERT INTO device_history(device_id,ts,cpu,mem,disk,temp,battery,rx,tx) VALUES(?,?,?,?,?,?,?,?,?)",
-                  (dev["device_id"], now(), cpu_v, mem_v, disk_v, temp_v, bat_v, rx_v, tx_v))
-                _purge_history_if_due()
+                  (dev["device_id"], _report_t, cpu_v, mem_v, disk_v, temp_v, bat_v, rx_v, tx_v))
             except Exception:
                 pass
-            return self.send_json(200, {"code": 0, "ts": now(), "config": _cfg})
+            # 响应里带回 cfg_version（当前版本号）供新版 APK 在“已成功应用 config”后于下一次上报回传；
+            # 旧 APK 忽略该字段，继续走服务端保守判定。
+            return self.send_json(200, {"code": 0, "ts": _report_t, "cfg_version": _rep_ver, "config": _cfg})
         return self.send_json(404, {"code": 404, "msg": "not found"})
 
     def api_config(self):
@@ -6057,7 +6367,7 @@ class H(BaseHTTPRequestHandler):
                                       + '<a href="/?%s#alerts">返回前 10 条</a>' % html.escape(urlencode(
                                           [(k, v) for k, v in (("g", gid), ("auto", auto)) if v]))))
                 else:
-                    watch_html += ('<div class="wt-more">共 %d 条，仅显示前 10 条 <span class="sep">·</span> ' + _more_link + '</div>' % watch_total)
+                    watch_html += ('<div class="wt-more">共 %d 条，仅显示前 10 条 <span class="sep">·</span> %s</div>' % (watch_total, _more_link))
             elif watch_all:
                 watch_html += '<div class="wt-more" id="watch-all">已显示全部 %d 条 · <a href="/?%s#alerts">返回前 10 条</a></div>' % (
                     watch_total, html.escape(urlencode([(k, v) for k, v in (("g", gid), ("auto", auto)) if v])))
@@ -6374,7 +6684,7 @@ class H(BaseHTTPRequestHandler):
 
         # 导出 CSV：保留当前筛选 / 排序（参数与 page_devices 的 q/fgroup/st/sort/dir 完全一致）
         csv_pairs = [("q", kw), ("fgroup", str(fgroup) if fgroup else ""), ("st", st), ("fver", fver),
-                     ("fcfg", fcfg),
+                     ("fcfg", fcfg), ("alert", alert),
                      ("sort", sort), ("dir", dr)]
         csv_url = "/devices.csv" + ("?" + urlencode([(k, v) for k, v in csv_pairs if v])
                                     if any(v for _, v in csv_pairs) else "")
@@ -6419,31 +6729,16 @@ class H(BaseHTTPRequestHandler):
         bw, base_a = self._devices_where(kw, fgroup, "", fver, "", include_state=False)
         base_w = [bw]
         sc = q("SELECT COUNT(*) c, COALESCE(SUM(CASE WHEN d.last_seen IS NOT NULL AND d.last_seen > ? - COALESCE(CASE WHEN d.online_win>0 THEN d.online_win END,1800) THEN 1 ELSE 0 END),0) on_c, "
-               "COALESCE(SUM(CASE WHEN d.cfg_changed_at > 0 AND COALESCE(d.last_seen,0) < d.cfg_changed_at THEN 1 ELSE 0 END),0) pending_c "
+               "COALESCE(SUM(CASE WHEN " + cfg_pending_sql("d") + " THEN 1 ELSE 0 END),0) pending_c "
                "FROM devices d WHERE " + bw, tuple([cut] + base_a), one=True)
         cnt_all = sc["c"] if sc else 0
         cnt_on = sc["on_c"] if sc else 0
         cnt_off = cnt_all - cnt_on
         # 「配置待生效」N 与 q/fgroup/fver 同范围（忽略 st）；共用当前范围内 SQL 条件
         cnt_cfg_pending = sc["pending_c"] if sc else 0
-        wsql, a = self._devices_where(kw, fgroup, st, fver, fcfg)
-        # Same _alert_scan criteria for effective limits, online window, ack/mute and group.
-        if alert in ("hot", "temp", "low", "offline", "any"):
-            _want = {"hot": "cpu", "temp": "temp", "low": "battery", "offline": "offline", "any": None}[alert]
-            _scan_filter = []
-            for _it in _alert_scan(tnow=cut)["items"]:
-                _gid = _it["group_id"]
-                if (fgroup > 0 and _gid != fgroup) or (fgroup == -1 and _gid != 0):
-                    continue
-                _kinds = {r["kind"] for r in _it["reasons"]}
-                if ((_want and _it["online"] and _want in _kinds) or (alert == "offline" and "offline" in _kinds)
-                        or (alert == "any" and _kinds)):
-                    _scan_filter.append(_it["device_id"])
-            if _scan_filter:
-                wsql += " AND d.device_id IN (" + ",".join("?" for _ in _scan_filter) + ")"
-                a += _scan_filter
-            else:
-                wsql += " AND 0"
+        # 告警筛选（alert=hot|temp|low|offline|any）统一由 _devices_where → _alert_filter_ids → _alert_scan 唯一来源：
+        # hot/temp/low 只保留在线对应 kind 且未确认（ack/mute 期内 _alert_scan 不返回）；offline 只保留离线未确认；any 全部未确认项。
+        wsql, a = self._devices_where(kw, fgroup, st, fver, fcfg, alert=alert, tnow=cut)
         total = q("SELECT COUNT(*) c FROM devices d WHERE " + wsql, tuple(a), one=True)["c"]
         pages = max(1, (total + per - 1) // per)
         try:
@@ -6666,7 +6961,7 @@ class H(BaseHTTPRequestHandler):
                 + a_ops + '</div></td></tr>'
             )
         if not act:
-            if kw or fgroup or st or fver or fcfg:
+            if kw or fgroup or st or fver or fcfg or alert:
                 act.append('<tr><td colspan="13" class="emptycell"><div class="empty">' + ICO_EMPTY
                            + '<div><b>没有符合条件的已认证设备</b><span>当前筛选没有命中任何设备。'
                            + '<a href="/devices">清除筛选</a></span></div></div></td></tr>')
@@ -8126,7 +8421,7 @@ class H(BaseHTTPRequestHandler):
 
         hrows = []
         for h in hist:
-            hs = _cfg_json_obj(h["json"])
+            hs = _cfg_norm_dict(_cfg_json_obj(h["json"]))
             ds = _cfg_diff(hs, cur_obj)
             hts = int(h["ts"] or 0)
             tstr = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(hts)) if hts else "—"
@@ -8207,6 +8502,7 @@ class H(BaseHTTPRequestHandler):
             json.loads(h["json"] or "{}")
         except Exception:
             return self.redirect("/templates?err=" + quote("历史快照内容不是合法 JSON"))
+        hobj = _cfg_norm_dict(hobj)
         hjs = json.dumps(hobj, ensure_ascii=False)
         hback = "/config-history?" + urlencode([("kind", kind)] + ([("id", ref)] if kind == "template" else []))
         back = self._confirm_back(form, hback, ("/config-history", "/templates", "/"))
@@ -8752,8 +9048,10 @@ class H(BaseHTTPRequestHandler):
             old = q("SELECT name, note, group_id FROM devices WHERE device_id=?", (did,), one=True)
             if not old:
                 return self.redirect(_with_flash(back, "err", "设备不存在（可能已被删除），未保存"))
-            oldnm = ((old["name"] if old else "") or "").strip()
-            oldnote = ((old["note"] if old else "") or "").strip()
+            oldnm_raw = ((old["name"] if old else "") or "")
+            oldnote_raw = ((old["note"] if old else "") or "")
+            oldnm = oldnm_raw.strip()
+            oldnote = oldnote_raw.strip()
             oldgid = int(old["group_id"] or 0)
             if "group_id" not in form:
                 # 表单缺 group_id（老页面 / 字段被裁掉）：保留库中原分组，绝不静默移出分组（与 /devices/approve 一致）
@@ -8766,11 +9064,25 @@ class H(BaseHTTPRequestHandler):
             # 老页面缺字段时保留库中原值，绝不用空串覆盖
             new_nm = nm if "name" in form else oldnm
             new_note = note if "note" in form else oldnote
-            exp_nm = (form.get("old_name") or [""])[0].strip() if "old_name" in form else oldnm
-            exp_note = (form.get("old_note") or [""])[0].strip() if "old_note" in form else oldnote
+            # 兼容旧页面/测试里把 old_name、old_note 留空的情况：空旧值只在数据库当前值也为空时匹配；
+            # 若库中已是非空值，空 old_name 不覆盖原值、old_note 空时按当前备注值处理（防假冲突/假变更）。
+            if "old_name" in form:
+                _on = (form.get("old_name") or [""])[0].strip()
+                exp_nm = _on if (_on or not oldnm) else oldnm
+            else:
+                exp_nm = oldnm_raw
+            if "old_note" in form:
+                _ot = (form.get("old_note") or [""])[0].strip()
+                exp_note = _ot if (_ot or not oldnote) else oldnote
+            else:
+                exp_note = oldnote_raw
             if new_nm == oldnm and new_note == oldnote and gid == oldgid:
                 return self.redirect(_with_flash(back, "info", "没有修改（ADB 序列号 / 分组 / 备注均未变化）"))
-            _cfg_changed = oldnm != new_nm or oldgid != gid
+            # 旧值为空的兼容请求按“不改名称/备注”处理，只改备注时不推进配置版本；
+            # 只有真实名称/分组变化才 bump cfg_version。
+            oldnm_cmp = oldnm if ("old_name" not in form or (form.get("old_name") or [""])[0].strip()) else new_nm
+            oldnote_cmp = oldnote if ("old_note" not in form or (form.get("old_note") or [""])[0].strip()) else new_note
+            _cfg_changed = oldnm_cmp != new_nm or oldgid != gid
             _bump = ", cfg_version=cfg_version+1" if _cfg_changed else ""
             n = qx("UPDATE devices SET group_id=?, name=?, note=?" + _bump +
                    " WHERE device_id=? AND COALESCE(name,'')=? AND COALESCE(note,'')=?",
@@ -9126,14 +9438,8 @@ class H(BaseHTTPRequestHandler):
                     if gid in gmap:
                         vgids.append(gid)
                         gnames.append(gmap[gid])
-            if vgids:
-                # 按分组：设为该组默认模板，并清掉组内单设备覆盖（语义不变）
-                con.executemany("UPDATE groups SET template_id=? WHERE id=?", [(tid, g) for g in vgids])
-                for g in vgids:
-                    cleared += con.execute(
-                        "DELETE FROM device_cfg WHERE device_id IN (SELECT device_id FROM devices WHERE group_id=?)",
-                        (g,)).rowcount or 0
-                con.executemany("UPDATE devices SET cfg_version=cfg_version+1 WHERE group_id=?", [(g,) for g in vgids])
+            # 必须先解析显式设备（approved=1 且存在），组清空时排除它们：最终集合「显式设备优先」——
+            # 同一次勾了分组 G 和设备 D（D∈G）且模板不含 D 独有字段时，D 原覆盖不被 G 清掉，而是整体替换为本次模板/覆盖。
             vdids, dnames = [], []
             if dids:
                 dmap = {}
@@ -9146,6 +9452,25 @@ class H(BaseHTTPRequestHandler):
                     if did in dmap:
                         vdids.append(did)
                         dnames.append(dmap[did] or did)
+            _skip_dids = set(vdids)
+            if vgids:
+                # 按分组：设为该组默认模板，并清掉组内已认证设备的单设备覆盖（排除本次显式选中的设备）；待认证/已吊销的覆盖不动
+                con.executemany("UPDATE groups SET template_id=? WHERE id=?", [(tid, g) for g in vgids])
+                for g in vgids:
+                    rows_in = con.execute(
+                        "SELECT device_id FROM devices WHERE group_id=? AND approved=1", (g,)).fetchall()
+                    _clr_ids = [r["device_id"] for r in rows_in if r["device_id"] not in _skip_dids]
+                    for _i in range(0, len(_clr_ids), 300):
+                        _cch = _clr_ids[_i:_i + 300]
+                        cleared += con.execute(
+                            "DELETE FROM device_cfg WHERE device_id IN (%s)" % ",".join("?" for _ in _cch),
+                            tuple(_cch)).rowcount or 0
+                    # 组内已认证设备 bump；显式设备若在本组，由下方设备覆盖路径 bump 一次（不重复）
+                    if vdids:
+                        con.execute("UPDATE devices SET cfg_version=cfg_version+1 WHERE group_id=? AND approved=1 AND device_id NOT IN (%s)"
+                                    % ",".join("?" for _ in vdids), tuple([g] + sorted(vdids)))
+                    else:
+                        con.execute("UPDATE devices SET cfg_version=cfg_version+1 WHERE group_id=? AND approved=1", (g,))
             if vdids:
                 # 按设备：写单设备覆盖（优先级高于分组模板），批量 executemany
                 _nowts = now()
@@ -9171,8 +9496,8 @@ class H(BaseHTTPRequestHandler):
                 con.close()
             except Exception:
                 pass
-        # 本次目标设备（分组内已认证设备 ∪ 手勾/全选设备，去重）→ 统计待生效 / 其中离线
-        # 口径与设备页一致：待生效 = cfg_changed_at>0 且 last_seen < cfg_changed_at；离线 = not _is_live(...)
+        # 本次目标设备（分组内已认证设备 ∪ 手勾/全选已认证设备，去重）→ 统计待生效 / 其中离线
+        # 口径与设备页一致：待生效 = _cfg_pending_row（新协议按 cfg_applied_version 回执，旧 APK 保守按 last_seen < cfg_changed_at）
         _tgt, _tgt_seen = [], set()
         for _d in vdids:
             if _d not in _tgt_seen:
@@ -9188,10 +9513,9 @@ class H(BaseHTTPRequestHandler):
         _cnt_pend, _cnt_pend_off = 0, 0
         for _i in range(0, len(_tgt), 300):
             _ch = _tgt[_i:_i + 300]
-            for _r in q("SELECT device_id, last_seen, online_win, cfg_changed_at FROM devices "
+            for _r in q("SELECT device_id, last_seen, online_win, cfg_changed_at, cfg_version, cfg_applied_version, cfg_acked_at FROM devices "
                         "WHERE device_id IN (%s)" % ",".join("?" * len(_ch)), tuple(_ch)):
-                _cca = int(_r["cfg_changed_at"] or 0)
-                if _cca > 0 and int(_r["last_seen"] or 0) < _cca:
+                if _cfg_pending_row(_r):
                     _cnt_pend += 1
                     if not _is_live(_r["last_seen"], _r["online_win"], _tnow_d):
                         _cnt_pend_off += 1
@@ -9204,7 +9528,7 @@ class H(BaseHTTPRequestHandler):
                 gdev += q("SELECT COUNT(*) c FROM devices WHERE approved=1 AND group_id IN (%s)" % ",".join("?" * len(_ch)),
                           tuple(_ch), one=True)["c"]
             parts.append("分组 %s（%d 台已认证）" % ("、".join(gnames), gdev))
-            parts.append("清除 %d 条单设备覆盖" % cleared)
+            parts.append("清除 %d 条单设备覆盖%s" % (cleared, "（显式选中的设备除外）" if vdids else ""))
             _aparts.append("分组 %s（%d 台已认证）" % ("、".join(gnames), gdev))
             _aparts.append("清除 %d 条单设备覆盖" % cleared)
             # 组内已认证设备也写进 detail（前 20 台）：组内每台设备在详情页「最近操作」才能回溯到这次一键下发
@@ -9227,7 +9551,7 @@ class H(BaseHTTPRequestHandler):
               detail="模板 %s · %s%s · %s · 下次心跳生效" % (
                   t["name"], _cnt_line, " + ".join(_aparts),
                   "（含全选筛选结果展开）" if selall else ""), ip=ip)
-        msg = ("已下发模板「%s」：%s。下次心跳内生效；%s；设备页可按待生效筛选"
+        msg = ("已下发模板「%s」：%s。下次心跳内生效；%s；设备页可按待生效筛选（同选分组与设备时，显式选中的设备优先：保留并写入本次覆盖，不被分组清空）"
                % (t["name"], " + ".join(parts), _cnt_line))
         return _dback("info", msg)
 
@@ -9788,9 +10112,9 @@ class H(BaseHTTPRequestHandler):
                        else '<span class="st off"><i class="dot"></i>离线</span>')
         auth_badge = ('<span class="pill ok">已认证</span>' if approved
                       else '<span class="pill warn">待认证</span>')
-        # 配置待生效：与设备页同一口径 cfg_changed_at > 0 AND COALESCE(last_seen,0) < cfg_changed_at
+        # 配置待生效：与设备页 / CSV 同一口径（新协议按 cfg_applied_version 回执；旧 APK 保守按 last_seen < cfg_changed_at）
         cfg_changed_at = _int(row["cfg_changed_at"]) or 0
-        cfg_pending = bool(approved and cfg_changed_at > 0 and (last_seen or 0) < cfg_changed_at)
+        cfg_pending = bool(approved and _cfg_pending_row(row))
         if not approved:
             cfg_pill = ""
             cfg_state_txt = "—"
@@ -10562,11 +10886,14 @@ class H(BaseHTTPRequestHandler):
         ip = client_ip(self)
         if not did:
             return self._send(404, "设备不存在", "text/plain; charset=utf-8")
-        drow = q("SELECT name FROM devices WHERE device_id=?", (did,), one=True)
+        drow = q("SELECT name, approved FROM devices WHERE device_id=?", (did,), one=True)
         if not drow:
             return self._send(404, "设备不存在", "text/plain; charset=utf-8")
         target = did  # 审计 target 统一用 APK 设备号，详情页按 target=device_id 精确匹配
         back = "/device?id=" + quote(did, safe="")
+        if not drow["approved"]:
+            audit(u["username"], "清除单设备覆盖", target=target, detail="设备未认证或已被吊销，不能清除配置覆盖", result="拒绝", ip=ip)
+            return self.redirect(_with_flash(back, "err", "设备未认证或已被吊销，不能清除配置覆盖（未改动 cfg_version）"))
         orow = q("SELECT json, version FROM device_cfg WHERE device_id=?", (did,), one=True)
         if orow is None:
             audit(u["username"], "清除单设备覆盖", target=target,
@@ -10628,19 +10955,34 @@ class H(BaseHTTPRequestHandler):
             has_cfg += [d for d in ch if d in got]
         if not has_cfg:
             return self.redirect(_with_flash(back, "err", "选中的已认证设备都没有单设备覆盖，无需清除"))
+        # 事务内重新校验：只删除 approved=1 且仍有覆盖的设备，并只 bump 实际删除成功的那批；未批准 / 已吊销一律跳过并写审计
         con = sqlite3.connect(DB, timeout=15)
+        con.row_factory = sqlite3.Row
         deleted = 0
+        done_ids = []
+        err_msg = None
         try:
             con.execute("PRAGMA busy_timeout=5000")
             con.execute("PRAGMA synchronous=NORMAL")
             con.execute("BEGIN IMMEDIATE")
-            for i in range(0, len(has_cfg), 300):
-                ch = has_cfg[i:i + 300]
-                ph = ",".join("?" * len(ch))
-                deleted += con.execute("DELETE FROM device_cfg WHERE device_id IN (%s)" % ph, tuple(ch)).rowcount or 0
-                con.execute("UPDATE devices SET cfg_version=cfg_version+1 WHERE approved=1 AND device_id IN (%s)" % ph,
-                            tuple(ch))
-            con.commit()
+            for i in range(0, len(ids), 300):
+                ch = ids[i:i + 300]
+                ph = ",".join("?" for _ in ch)
+                got = {r["device_id"] for r in con.execute(
+                    "SELECT d.device_id FROM devices d JOIN device_cfg c ON c.device_id=d.device_id "
+                    "WHERE d.approved=1 AND d.device_id IN (%s)" % ph, tuple(ch))}
+                hit = [d for d in ch if d in got]
+                if not hit:
+                    continue
+                ph2 = ",".join("?" for _ in hit)
+                deleted += con.execute("DELETE FROM device_cfg WHERE device_id IN (%s)" % ph2, tuple(hit)).rowcount or 0
+                con.execute("UPDATE devices SET cfg_version=cfg_version+1 WHERE approved=1 AND device_id IN (%s)" % ph2, tuple(hit))
+                done_ids += hit
+            if deleted <= 0:
+                con.execute("ROLLBACK")
+                err_msg = "没有可清除的可操作覆盖（设备未认证 / 已吊销 / 覆盖已被清除），未改动配置版本"
+            else:
+                con.commit()
         except Exception:
             try:
                 con.execute("ROLLBACK")
@@ -10652,10 +10994,18 @@ class H(BaseHTTPRequestHandler):
                 con.close()
             except Exception:
                 pass
-        audit(u["username"], "批量清除单设备覆盖", target="%d 台设备" % len(has_cfg),
-              detail="删除单设备覆盖 %d 条，回退各自分组模板 / 全局默认，cfg_version+1，下次心跳生效 · %s%s"
-                     % (deleted, self._dev_brief(has_cfg, 20), " · 含全选筛选结果展开" if selall else ""), ip=ip)
-        return self.redirect(_with_flash(back, "info", "已清除 %d 台设备的单设备覆盖（%d 条）" % (len(has_cfg), deleted)))
+        _done_set = set(done_ids)
+        skipped = [d for d in ids if d not in _done_set]
+        if err_msg:
+            audit(u["username"], "批量清除单设备覆盖", target="%d 个勾选" % len(ids), detail=err_msg, result="跳过", ip=ip)
+            return self.redirect(_with_flash(back, "err", err_msg))
+        audit(u["username"], "批量清除单设备覆盖", target="%d 台设备" % len(done_ids),
+              detail="删除单设备覆盖 %d 条（涉及 %d 台已认证设备），回退各自分组模板 / 全局默认，cfg_version+1，下次心跳生效 · %s%s%s"
+                     % (deleted, len(done_ids), self._dev_brief(done_ids, 20),
+                        (" · 跳过 %d 个未认证 / 已吊销 / 无覆盖的勾选" % len(skipped)) if skipped else "",
+                        " · 含全选筛选结果展开" if selall else ""), ip=ip)
+        return self.redirect(_with_flash(back, "info", "已清除 %d 台设备的单设备覆盖（%d 条）%s"
+                                         % (len(done_ids), deleted, ("；跳过 %d 个未认证 / 已吊销 / 无覆盖" % len(skipped)) if skipped else "")))
 
     def do_device_override(self, form, u):
         # POST /device/override（字段 csrf, device_id, json）—— 详情页「编辑单设备覆盖」，权限同 clear-cfg = dispatch
@@ -10665,11 +11015,14 @@ class H(BaseHTTPRequestHandler):
         ip = client_ip(self)
         if not did:
             return self._send(404, "设备不存在", "text/plain; charset=utf-8")
-        drow = q("SELECT name FROM devices WHERE device_id=?", (did,), one=True)
+        drow = q("SELECT name, approved FROM devices WHERE device_id=?", (did,), one=True)
         if not drow:
             return self._send(404, "设备不存在", "text/plain; charset=utf-8")
         back = self._safe_back((form.get("back") or [""])[0], ("/device", "/devices"),
                                "/device?id=" + quote(did, safe=""))
+        if not drow["approved"]:
+            audit(u["username"], "保存单设备覆盖", target=did, detail="设备未认证或已被吊销，拒绝保存覆盖", result="拒绝", ip=ip)
+            return self.redirect(_with_flash(back, "err", "设备未认证或已被吊销，不能编辑单设备覆盖（未改动 cfg_version）"))
         text = (form.get("json") or form.get("override") or [""])[0]
         obj, err = parse_override_json(text)
         if err:
@@ -10677,19 +11030,29 @@ class H(BaseHTTPRequestHandler):
         js = json.dumps(obj, ensure_ascii=False)
         ts = now()
         con = sqlite3.connect(DB, timeout=15)
+        con.row_factory = sqlite3.Row
         ver = 1
+        err_msg = None
         try:
             con.execute("PRAGMA busy_timeout=5000")
             con.execute("PRAGMA synchronous=NORMAL")
             con.execute("BEGIN IMMEDIATE")
-            con.execute(
-                "INSERT INTO device_cfg(device_id,json,version,updated_at) VALUES(?,?,1,?) "
-                "ON CONFLICT(device_id) DO UPDATE SET json=excluded.json, version=device_cfg.version+1, "
-                "updated_at=excluded.updated_at", (did, js, ts))
-            con.execute("UPDATE devices SET cfg_version=cfg_version+1 WHERE device_id=?", (did,))
-            row = con.execute("SELECT version FROM device_cfg WHERE device_id=?", (did,)).fetchone()
-            ver = int(row[0] or 0) if row else 1
-            con.commit()
+            dtx = con.execute("SELECT approved FROM devices WHERE device_id=?", (did,)).fetchone()
+            if not dtx:
+                con.execute("ROLLBACK")
+                err_msg = "设备已不存在，未保存覆盖"
+            elif not dtx["approved"]:
+                con.execute("ROLLBACK")
+                err_msg = "设备未认证或已被吊销，不能编辑单设备覆盖（未改动 cfg_version）"
+            else:
+                con.execute(
+                    "INSERT INTO device_cfg(device_id,json,version,updated_at) VALUES(?,?,1,?) "
+                    "ON CONFLICT(device_id) DO UPDATE SET json=excluded.json, version=device_cfg.version+1, "
+                    "updated_at=excluded.updated_at", (did, js, ts))
+                con.execute("UPDATE devices SET cfg_version=cfg_version+1 WHERE device_id=? AND approved=1", (did,))
+                row = con.execute("SELECT version FROM device_cfg WHERE device_id=?", (did,)).fetchone()
+                ver = int(row[0] or 0) if row else 1
+                con.commit()
         except Exception:
             try:
                 con.execute("ROLLBACK")
@@ -10701,6 +11064,9 @@ class H(BaseHTTPRequestHandler):
                 con.close()
             except Exception:
                 pass
+        if err_msg:
+            audit(u["username"], "保存单设备覆盖", target=did, detail=err_msg, result="拒绝", ip=ip)
+            return self.redirect(_with_flash(back, "err", err_msg))
         audit(u["username"], "保存单设备覆盖", target=did,
               detail="保存 %d 个字段（%s）· 覆盖 v%d，cfg_version+1，下次心跳生效"
                      % (len(obj), "、".join(obj.keys()), ver), ip=ip)
@@ -10753,34 +11119,11 @@ class H(BaseHTTPRequestHandler):
             dr = "desc" if sort == "last_seen" else "asc"
         D = "DESC" if dr == "desc" else "ASC"
         cut = now()
-        w = ["d.approved=1"]
-        a = []
-        if kw:
-            like = "%" + kw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-            w.append("(coalesce(d.name,'') LIKE ? ESCAPE '\\' OR d.device_id LIKE ? ESCAPE '\\' "
-                     "OR coalesce(d.note,'') LIKE ? ESCAPE '\\' OR coalesce(d.model,'') LIKE ? ESCAPE '\\' "
-                     "OR coalesce(d.app_ver,'') LIKE ? ESCAPE '\\')")
-            a += [like, like, like, like, like]
-        if fver and latest_apk:
-            if fver == "latest":
-                w.append("coalesce(d.app_ver,'')=?")
-                a.append(latest_apk)
-            else:
-                w.append("(coalesce(d.app_ver,'')='' OR coalesce(d.app_ver,'')<>?)")
-                a.append(latest_apk)
-        if fgroup > 0:
-            w.append("d.group_id=?")
-            a.append(fgroup)
-        elif fgroup == -1:
-            w.append("(d.group_id=0 OR d.group_id NOT IN (SELECT id FROM groups))")
-        if st == "online":
-            w.append("(d.last_seen IS NOT NULL AND d.last_seen > ? - COALESCE(CASE WHEN d.online_win>0 THEN d.online_win END,1800))")
-            a.append(cut)
-        elif st == "offline":
-            w.append("(d.last_seen IS NULL OR d.last_seen <= ? - COALESCE(CASE WHEN d.online_win>0 THEN d.online_win END,1800))")
-            a.append(cut)
-        if fcfg == "pending":
-            w.append("(d.cfg_changed_at > 0 AND COALESCE(d.last_seen,0) < d.cfg_changed_at)")
+        # 与 page_devices 完全同口径：同一 _devices_where（q/fgroup/st/fver/fcfg/alert）＋ _alert_scan 唯一告警来源
+        alert = (qs.get("alert") or [""])[0].strip().lower()
+        if alert not in ("hot", "temp", "low", "offline", "any"):
+            alert = ""
+        wsql, a = self._devices_where(kw, fgroup, st, fver, fcfg, alert=alert, tnow=cut)
         if sort == "group":
             # 未分组固定排最后，与 page_devices / 看板一致
             order = "(g.id IS NULL) ASC, g.sort %s, g.id %s, d.name %s, d.device_id %s" % (D, D, D, D)
@@ -10803,7 +11146,7 @@ class H(BaseHTTPRequestHandler):
                    "battery": "d.battery"}[sort]
             order = "(%s IS NULL) ASC, %s %s, d.device_id %s" % (col, col, D, D)
         rows = q("SELECT d.*, g.name gname FROM devices d LEFT JOIN groups g ON g.id=d.group_id "
-                 "WHERE " + " AND ".join(w) + " ORDER BY " + order + " LIMIT 5001", tuple(a))
+                 "WHERE " + wsql + " ORDER BY " + order + " LIMIT 5001", tuple(a))
         truncated = len(rows) > 5000
         if truncated:
             rows = rows[:5000]
@@ -10840,8 +11183,7 @@ class H(BaseHTTPRequestHandler):
                 "" if r["rx"] is None else r["rx"],
                 "" if r["tx"] is None else r["tx"],
                 "" if r["uptime_s"] is None else r["uptime_s"],
-                ("待生效" if (int(r["cfg_changed_at"] or 0) > 0
-                              and int(r["last_seen"] or 0) < int(r["cfg_changed_at"] or 0)) else "已生效"),
+                ("待生效" if _cfg_pending_row(r) else "已生效"),
             )])
         if truncated:
             # 截断提示单独一行（单列，以 # 开头，不会被当成 21 列的设备行）
@@ -11093,6 +11435,7 @@ def main():
         backup_db()  # 首次建库没有「迁移前备份」，补一份基线
     q("DELETE FROM sessions WHERE expires_at<?", (now(),))
     start_alert_webhook_thread()  # 告警 Webhook 后台线程（daemon；未配置 webhook 时每轮直接返回）
+    start_maintenance_thread()    # 后台维护线程：过期会话/设备指标历史 7 天/告警静默行到期清理/每日备份检查（不依赖请求）
     srv = FleetHTTPServer(("0.0.0.0", PORT), H)
     print("[fleet] listening on :%d  db=%s" % (PORT, DB), flush=True)
     srv.serve_forever()

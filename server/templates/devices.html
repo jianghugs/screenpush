@@ -80,6 +80,9 @@ a.fchip.clr:hover{border-color:transparent;background:transparent;color:var(--ac
 .tscroll:focus-visible{outline:2px solid var(--acc);outline-offset:-2px}
 .data-tbl{width:100%;table-layout:fixed;border-collapse:separate;border-spacing:0}
 .dev-tbl{min-width:1400px}
+.data-tbl th.ops,.data-tbl td.ops{min-width:168px;width:168px}
+.opsrow{flex-wrap:wrap;row-gap:4px}
+@media (max-width:640px){.opsrow button.mini{min-height:36px;padding:6px 10px}}
 .pend-tbl{min-width:1180px}
 .data-tbl thead th{position:sticky;top:0;z-index:2;background:var(--thead);color:var(--dim2);font:600 10.5px var(--mono);letter-spacing:.3px;padding:9px 8px;border-bottom:1px solid var(--line);white-space:nowrap;text-align:left}
 .data-tbl thead th.num{text-align:right}

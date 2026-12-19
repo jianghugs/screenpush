@@ -99,7 +99,7 @@ input[type=text]:focus-visible,input[type=password]:focus-visible{outline:none;
 .chk input{width:16px;height:16px;margin:0;accent-color:var(--acc);cursor:pointer}
 .chk:hover{color:var(--fg)}
 
-button.btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;height:46px;padding:0 16px;cursor:pointer;
+button.btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;min-height:46px;height:46px;padding:0 16px;cursor:pointer;touch-action:manipulation;
   border-radius:11px;border:1px solid color-mix(in srgb,var(--acc) 72%, var(--fg));
   font:600 13.5px/1 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;letter-spacing:.08em;
   color:color-mix(in srgb,var(--bg) 88%, var(--fg));
@@ -145,7 +145,7 @@ button.btn:hover .arr{transform:translateX(3px)}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
-<body>
+<body class="authpage">
 <div class="auth">
   <section class="hero">
     <div class="wm">

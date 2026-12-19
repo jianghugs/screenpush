@@ -43,7 +43,7 @@
 .mpage .mgsel{display:flex;align-items:center;gap:6px;flex:1 1 170px;min-width:0;font:11.5px var(--mono);color:var(--dim)}
 .mpage .mgsel span{white-space:nowrap}
 .mpage .mgsel select{flex:1;min-width:0;width:auto;height:44px;padding:6px 8px;font-size:14px}
-.mpage .mbtn{display:inline-flex;align-items:center;justify-content:center;min-height:46px;padding:8px 20px;border-radius:12px;font-size:15px;font-weight:600;cursor:pointer;flex:1 1 auto;white-space:nowrap}
+.mpage .mbtn{display:inline-flex;align-items:center;justify-content:center;min-height:46px;min-width:44px;padding:10px 20px;border-radius:12px;font-size:15px;font-weight:600;cursor:pointer;flex:1 1 auto;white-space:nowrap;touch-action:manipulation}
 .mpage .mbtn.primary{background:color-mix(in srgb,var(--acc) 30%,var(--bg));border-color:color-mix(in srgb,var(--acc) 52%,var(--bg));color:var(--fg)}
 .mpage .mbtn.primary:hover{background:color-mix(in srgb,var(--acc) 38%,var(--bg))}
 .mpage .mbtn.bad{background:color-mix(in srgb,var(--bad) 14%,var(--bg));border-color:color-mix(in srgb,var(--bad) 30%,var(--bg));color:color-mix(in srgb,var(--bad) 65%,var(--fg))}
@@ -57,10 +57,12 @@
 .mpage .mdetail{margin-left:auto;color:var(--acc);font-size:13px;font-weight:600;white-space:nowrap}
 .mpage .mempty{padding:18px 15px;color:var(--dim2);font-size:13px;line-height:1.7}
 .mpage .mempty a{color:var(--acc)}
-.mpage .mfoot{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 2px 0;font:11.5px var(--mono);color:var(--dim2)}
-.mpage .mlogout{margin-left:auto;display:inline}
-.mpage .mlinkbtn{background:none;border:0;padding:6px 0;color:var(--bad);font:inherit;cursor:pointer;box-shadow:none}
-.mpage .mlinkbtn:hover{color:var(--fg);background:none;transform:none}
+.mpage .mfoot{display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;padding:8px 0 0;font:11.5px var(--mono);color:var(--dim2)}
+.mpage .mfoot>a{display:inline-flex;align-items:center;min-height:44px;padding:10px 8px;margin:0 -8px}
+.mpage .mlogout{margin-left:auto;display:inline;margin:0}
+.mpage .mlinkbtn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;min-width:44px;padding:10px 14px;background:none;border:0;border-radius:10px;color:var(--bad);font:inherit;cursor:pointer;box-shadow:none;touch-action:manipulation}
+.mpage .mlinkbtn:hover,.mpage .mlinkbtn:active{color:var(--fg);background:color-mix(in srgb,var(--fg) 8%,transparent);transform:none;box-shadow:none}
+.mpage .mlinkbtn:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 @media (min-width:720px){
   .mpage .mmeta{grid-template-columns:1fr 1fr;column-gap:18px}
   .mpage .mcard-item{padding:15px 17px}

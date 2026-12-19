@@ -86,3 +86,7 @@ button.bad{background:color-mix(in srgb,var(--bad) 14%,var(--bg));border-color:c
 /* iOS Safari 聚焦字号 <16px 的输入控件会自动放大整页：窄屏统一 16px，避免聚焦缩放。
    只在 ≤640px 生效，桌面保持原字号；!important 用来盖过各页面内联样式里更具体的字号规则。 */
 @media (max-width:640px){input,select,textarea{font-size:16px!important}}
+
+/* 登录页/无 header 页面：服务端 theme_apply 注入的配色菜单浮动到右上角（纯 CSS，无 JS） */
+body.authpage{position:relative}
+body.authpage .themepick.floating{position:fixed;top:14px;right:max(14px,env(safe-area-inset-right,0px));z-index:60}

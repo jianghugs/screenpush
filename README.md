@@ -4,7 +4,7 @@
 
 支持**摄像头**（后置 / 前置，随屏幕方向自动转正）与**屏幕采集**两种视频源，内置 HTTP 控制接口，可远程开播停播、改参数、查状态；配上开机自启与前台服务，断电重启后也能自己接着推。
 
-集群 Web 看板与 MCP 的现行功能以 [服务端说明](server/README.md) 为准：`/` 默认告警前 10 条、`/?watch=all`（含离线，最多 500 条）全量查看，表格支持 `offline` / `any` 告警筛选；配置历史 `/config-history` 与回滚、单设备覆盖 JSON、批量备注/分组/清理、登录会话、MCP 令牌轮换、告警 Webhook（确认/静默需批准权限，审计脱敏、成功/失败冷却）及 APK 多版本、`/m` 移动快捷页、`/dl` 下载码和二维码。MCP 当前仅 3 工具：`list_fleet_devices`、`fill_adb_serials`（调用方显式 `mapping`/`items`）、`set_device_note`；没有 ADB 缓存或桥接。只改备注不会触发配置待生效。
+集群 Web 看板与 MCP 的现行功能以 [服务端说明](server/README.md) 为准：`/` 默认告警前 10 条、`/?watch=all`（含离线，最多 500 条）全量查看，表格支持 `offline` / `any` 告警筛选；配置历史 `/config-history` 与回滚、单设备覆盖 JSON、批量备注/分组/清理、登录会话、MCP 令牌轮换、告警 Webhook（确认/静默需批准权限，审计脱敏；SQLite 持久化原子认领 + 成功 30 分钟/失败 10 分钟退避，HTTP 200 但 errcode≠0 视为失败）及 APK 多版本、`/m` 移动快捷页、`/dl` 下载码和二维码。MCP 当前仅 3 工具：`list_fleet_devices`、`fill_adb_serials`（调用方显式 `mapping`/`items`）、`set_device_note`；没有 ADB 缓存或桥接。只改备注不会触发配置待生效。
 
 v3.9 起多了另一层能力：把几十上百台这样的手机当**集群**管——设备每 10 分钟向自建看板上报 CPU / 内存 / 温度 / 流量 / 在线时长，看板按「全局默认 → 分组模板 → 单设备覆盖」三级把推流配置下发回来，APK 收到就地热应用。配套服务端在 [`server/`](server/)，见 [手机集群](#手机集群v39)。
 
@@ -190,7 +190,7 @@ cat /opt/fleet/data/bootstrap-admin.txt     # 初始管理员密码（0600）
 
 管理员登录后 `/mcp` 页可复制 DSH 接入配置（`https://<域名>/mcp-rpc`，`Authorization: Bearer <MCP_TOKEN>`）。设备名称可在 Web「设备」页手填，也可由调用方通过 `fill_adb_serials` 传入显式的 `device_id → adb_serial` 映射填写；服务端没有 ADB 缓存、不运行 adb，ADB 缓存 / 桥接 / 自动匹配填名已移除（`mcp/fleet_adb_mcp.py --sync` / `--watch` 已删除，不再有 `/api/v1/mcp/adb-sync` 与 `settings.adb_cache*`）。
 
-只暴露 3 个工具：`list_fleet_devices`、`fill_adb_serials`、`set_device_note`。语义：`device_id` 是 APK Android ID（`apk_device_id`），设备名 `name`（≤32 字符），`note` 是备注（≤120 字符）；只操作 approved 设备，超长/非法逐项返回原因、不截断；`fill_adb_serials` 需调用方传入 `items`（`[{device_id, adb_serial}]`）或 `mapping`（`{"<device_id>": "<adb_serial>"}`），支持 `dry_run` / `overwrite`，写后重读验证 `after_name`；`set_device_note` 支持 `expected_note` 旧值守卫。完整说明见 [`mcp/README.md`](mcp/README.md)。
+只暴露 3 个工具：`list_fleet_devices`、`fill_adb_serials`、`set_device_note`。语义：`device_id` 是 APK Android ID（`apk_device_id`），设备名 `name`（≤32 字符），`note` 是备注（≤120 字符）；只操作 approved 设备，超长/非法逐项返回原因、不截断；`fill_adb_serials` 需调用方传入 `items`（`[{device_id, adb_serial}]`）或 `mapping`（`{"<device_id>": "<adb_serial>"}`），支持 `dry_run` / `overwrite`，写后重读验证 `after_name`；`set_device_note` 支持 `expected_note` 旧值守卫；只改备注，不改配置版本、不触发配置待生效，仅写审计。完整说明见 [`mcp/README.md`](mcp/README.md)。
 
 ---
 
