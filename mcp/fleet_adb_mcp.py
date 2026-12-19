@@ -141,6 +141,11 @@ def _norm_fleet_rows(devs):
 
 def _tool_list_fleet_devices(args):
     devs = _fleet_devices()
+    return _format_fleet_devices(args, devs)
+
+
+def _format_fleet_devices(args, devices):
+    devs = _norm_fleet_rows(devices)
     q = str((args or {}).get("query") or "").strip().lower()
     if q:
         devs = [x for x in devs if any(q in str(x.get(k) or "").lower()
@@ -155,7 +160,7 @@ def _tool_list_fleet_devices(args):
 
 
 def _mcp_list_fleet_devices(args, devices):
-    return _tool_list_fleet_devices(args)
+    return _format_fleet_devices(args, devices)
 
 
 def _empty_counts():

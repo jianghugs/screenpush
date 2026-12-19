@@ -1272,9 +1272,12 @@ def _mcp_count_actions(items):
 
 def _mcp_merge_config(bridge):
     """只加载声明过的 MCP 纯业务函数；不将 stdio 配置、凭证或工具注册表并入服务端。"""
-    bridge_path = os.path.join(os.path.dirname(ROOT), "mcp", "fleet_adb_mcp.py")
-    if not os.path.isfile(bridge_path):
-        set_device_name(bridge_path)
+    bridge_candidates = (
+        os.path.join(os.path.dirname(ROOT), "mcp", "fleet_adb_mcp.py"),
+        os.path.join(ROOT, "mcp", "fleet_adb_mcp.py"),
+    )
+    bridge_path = next((p for p in bridge_candidates if os.path.isfile(p)), None)
+    if bridge_path is None:
         return None
     import importlib.util
     spec = importlib.util.spec_from_file_location("_fleet_mcp_business", bridge_path)

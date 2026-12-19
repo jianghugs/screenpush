@@ -4,6 +4,7 @@ WORKDIR /app
 COPY app.py ./
 COPY templates ./templates
 COPY vendor ./vendor
+COPY mcp ./mcp
 RUN useradd -r -u 10001 fleet && mkdir -p /data && chown -R 10001:10001 /data /app
 USER 10001
 EXPOSE 8093
