@@ -330,8 +330,8 @@ a.ds-pgb:hover{color:var(--fg);border-color:var(--acc)}
 <h2><span class="eb">04 / Distribution</span><span class="t">负载分布</span><span class="r">每台设备最新上报 · 条长相对最大档</span></h2>
 <div class="dists">{{DIST_CPU}}{{DIST_MEM}}{{DIST_TEMP}}{{DIST_ONLINE}}</div>
 </section>
-<section class="card">
-<h2><span class="eb">05 / Alerts</span><span class="t">需关注</span><span class="r">{{WATCH_INFO}}</span></h2>
+<section class="card" id="alerts">
+<h2><span class="eb">05 / Alerts</span><span class="t">{{WATCH_TITLE}}</span><span class="r">{{WATCH_INFO}}</span></h2>
 <div class="watch">{{WATCH_LIST}}</div>
 {{ALERT_WEBHOOK_BOX}}
 </section>

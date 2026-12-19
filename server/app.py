@@ -1544,6 +1544,8 @@ def _cut_text(v, n):
     return s if len(s) <= n else s[:n]
 
 def audit(actor, action, target="", detail="", result="成功", ip=""):
+    if action == "修改告警 Webhook":
+        detail = _redact_webhook_detail(detail)
     # actor/target/detail 等落库前截断，防止异常输入把审计表撑爆
     # detail 上限 4096：批量/下发明细要能放下「name（device_id）」格式的前 20 台设备
     q("INSERT INTO audit(ts,actor,action,target,detail,result,ip) VALUES(?,?,?,?,?,?,?)",
@@ -1697,6 +1699,37 @@ ALERT_KIND_NAMES = {"cpu": "高负载", "temp": "过热", "battery": "低电量"
 ALERT_ACK_TTL = {"ack": 1800, "1h": 3600, "24h": 86400}   # 确认=30 分钟内不再提醒；静默 1h / 24h
 ALERT_COOLDOWN = 1800            # 同一 device_id+kind 的 Webhook 冷却（30 分钟）
 ALERT_WEBHOOK_INTERVAL = 60      # 后台线程扫描间隔（秒）；1–5 分钟
+ALERT_WEBHOOK_TIMEOUT = 2       # 单条 HTTP POST 上限（秒）
+ALERT_WEBHOOK_FAIL_COOLDOWN = 600  # 失败的持久化退避（10 分钟）；成功 30 分钟
+ALERT_WEBHOOK_WORKERS = 4       # 每轮单条并发上限
+ALERT_WATCH_ALL_MAX = 500
+
+def _webhook_public_url(url):
+    """仅 scheme://host[:port]；路径、凭据、query、fragment 永不进入审计或受限页面。"""
+    try:
+        pu = urlparse(str(url or ""))
+        scheme = str(pu.scheme or "").strip().lower()
+        host = str(pu.hostname or "").strip().lower()
+        if scheme not in ("http", "https") or not host:
+            return "(无效地址)"
+        port = int(pu.port) if str(pu.port or "").split(".")[0].isdigit() else None
+        if ":" in host and not host.startswith("["):
+            host = "[%s]" % host
+        return scheme + "://" + host + ((":%d" % port) if port is not None else "")
+    except Exception:
+        return "(无效地址)"
+
+_WH_PUBLIC_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"']+")
+def _redact_webhook_detail(text):
+    """兼容旧审计记录：每条 URL 只保留 scheme+host，保留其余中文/时间说明和箭头。"""
+    def scrub(m):
+        raw = m.group(0)
+        tail = ""
+        while raw and raw[-1] in ".,:;!?)]}":
+            tail = raw[-1] + tail
+            raw = raw[:-1]
+        return _webhook_public_url(raw) + tail
+    return _WH_PUBLIC_RE.sub(scrub, str(text or ""))
 
 def _alert_ack_map(tnow=None):
     """{(device_id, kind): until}，只含尚未到期的确认/静默（until > now）。"""
@@ -1842,16 +1875,17 @@ def alert_webhook_scan(tnow=None):
         return 0
     sent = {}
     try:
-        for r in q("SELECT device_id, kind, sent_at FROM alert_sent WHERE sent_at>?", (tnow - ALERT_COOLDOWN,)):
+        for r in q("SELECT device_id, kind, sent_at FROM alert_sent WHERE sent_at>?", (tnow - ALERT_WEBHOOK_FAIL_COOLDOWN,)):
             sent[(r["device_id"], r["kind"])] = int(r["sent_at"] or 0)
     except Exception:
         sent = {}
-    n = 0
+    jobs = []
     for it in scan["items"]:
         did = it["device_id"]
         for rs in it["reasons"]:
             key = (did, rs["kind"])
-            if key in sent:
+            # 成功冷却 30 分钟；失败长期冷却 10 分钟（后继的 10–30 分钟内仍按历史成功处理）。
+            if key in sent and tnow - sent[key] < (ALERT_COOLDOWN if tnow - sent[key] >= ALERT_WEBHOOK_FAIL_COOLDOWN else ALERT_WEBHOOK_FAIL_COOLDOWN):
                 continue
             text = _alert_webhook_text(it, rs, tnow)
             payload = {
@@ -1871,15 +1905,31 @@ def alert_webhook_scan(tnow=None):
                 "time": int(tnow),
                 "time_text": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(tnow)),
             }
-            ok, err = _alert_webhook_post(url, _alert_webhook_body(url, payload, text), timeout=5)
+            jobs.append((key, did, rs, _alert_webhook_body(url, payload, text)))
+    if not jobs:
+        return 0
+    n = 0
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    def _deliver(job):
+        key, did, rs, body = job
+        # 每次发送最多 2 秒；线程只做 HTTP，SQLite 持久化回到单线程按完成写，避免并发锁。
+        ok, err = _alert_webhook_post(url, body, timeout=min(2, ALERT_WEBHOOK_TIMEOUT))
+        return key, did, rs, ok, err
+    _stamp = max(int(tnow), int(time.time())) if tnow is None else int(tnow)
+    with ThreadPoolExecutor(max_workers=ALERT_WEBHOOK_WORKERS, thread_name_prefix="fleet-alert-http") as pool:
+        futures = [pool.submit(_deliver, job) for job in jobs]
+        for future in as_completed(futures):
+            try:
+                key, did, rs, ok, err = future.result()
+            except Exception:
+                continue
+            try:
+                # 用每批实际开始/发送时间，而不是峰值 tnow（worker 内近乎相同）；状态根据成功/失败持久保存。
+                qx("INSERT INTO alert_sent(device_id, kind, sent_at) VALUES(?,?,?) "
+                   "ON CONFLICT(device_id,kind) DO UPDATE SET sent_at=excluded.sent_at", (did, rs["kind"], _stamp))
+            except Exception:
+                pass
             if ok:
-                try:
-                    qx("INSERT INTO alert_sent(device_id, kind, sent_at) VALUES(?,?,?) "
-                       "ON CONFLICT(device_id,kind) DO UPDATE SET sent_at=excluded.sent_at",
-                       (did, rs["kind"], tnow))
-                except Exception:
-                    pass
-                sent[key] = tnow
                 n += 1
                 try:
                     audit("system", "告警 Webhook", target=did, detail="%s · %s" % (rs["label"], rs["tip"]))
@@ -1887,7 +1937,8 @@ def alert_webhook_scan(tnow=None):
                     pass
             else:
                 try:
-                    print("[fleet] alert webhook failed: %s %s: %s" % (did, rs["kind"], err), flush=True)
+                    print("[fleet] alert webhook failed: %s %s (HTTP 请求失败，冷却 %d 秒)" %
+                          (did, rs["kind"], ALERT_WEBHOOK_FAIL_COOLDOWN), flush=True)
                 except Exception:
                     pass
     try:
@@ -4031,6 +4082,8 @@ class H(BaseHTTPRequestHandler):
             action = str(r["action"] or "")
             target = str(r["target"] or "")
             detail = str(r["detail"] or "")
+            if action in ("修改告警 Webhook", "测试告警 Webhook"):
+                detail = _redact_webhook_detail(detail)
             ip = str(r["ip"] or "")
             # 操作人胶囊：device* 视作设备/系统来源；其余点开即按该操作人筛选
             if actor.startswith("device"):
@@ -4786,10 +4839,10 @@ class H(BaseHTTPRequestHandler):
                     "before_note": cur, "after_note": cur}
         # 原子 expected 守卫：把旧值条件放进同一条 UPDATE 的 WHERE；不传 expected 时保持普通 set 语义
         if exp_present:
-            nr = qx("UPDATE devices SET note=?, cfg_version=cfg_version+1 "
+            nr = qx("UPDATE devices SET note=? "
                     "WHERE device_id=? AND COALESCE(note,'')=? AND approved=1", (note, did, expected))
         else:
-            nr = qx("UPDATE devices SET note=?, cfg_version=cfg_version+1 "
+            nr = qx("UPDATE devices SET note=? "
                     "WHERE device_id=? AND approved=1", (note, did))
         if not nr:
             row2 = q("SELECT note, approved FROM devices WHERE device_id=?", (did,), one=True)
@@ -4808,221 +4861,6 @@ class H(BaseHTTPRequestHandler):
                 "before_note": cur, "after_note": note}
 
     # ---- 内部只读辅助（get_device / get_audit / list_alerts）：已不再作为 /mcp-rpc 工具暴露（按新规格只暴露 3 个业务工具），保留函数供内部/兼容调用 ----
-    def _device_audit_rows(self, device_id, limit=15):
-        """最近 N 条与该设备相关的审计，与设备详情页同口径：
-        1) target 为该设备或 actor=device:<id>（走 idx_audit_target / idx_audit_actor）；
-        2) 近 7 天批量 / 下发类 action 的 detail 提到「（device_id）」（走 action+ts 索引）。"""
-        _like_did = ("%（" + device_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "）%")
-        _batch_actions = ("批量批准设备", "批量修改设备分组", "批量吊销设备令牌", "清理已吊销设备", "一键下发模板",
-                          "批量修改设备备注", "批量清除单设备覆盖", "批量删除设备")
-        _cols = "id, ts, actor, action, target, detail, result, ip"
-        a = q("SELECT " + _cols + " FROM audit WHERE target=? OR actor=? "
-              "ORDER BY ts DESC, id DESC LIMIT ?", (device_id, "device:" + device_id, limit))
-        b = q("SELECT " + _cols + " FROM audit WHERE action IN (" + ",".join("?" * len(_batch_actions)) +
-              ") AND ts>=? AND detail LIKE ? ESCAPE '\\' ORDER BY ts DESC, id DESC LIMIT ?",
-              _batch_actions + (now() - 7 * 86400, _like_did, limit))
-        seen = set()
-        evs = []
-        for e in list(a) + list(b):
-            if e["id"] in seen:
-                continue
-            seen.add(e["id"])
-            evs.append(e)
-        evs.sort(key=lambda e: (e["ts"] or 0, e["id"] or 0), reverse=True)
-        out = []
-        for e in evs[:limit]:
-            ts = int(e["ts"] or 0)
-            out.append({
-                "id": int(e["id"] or 0), "ts": ts,
-                "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else "",
-                "actor": str(e["actor"] or ""), "action": str(e["action"] or ""),
-                "target": str(e["target"] or ""), "detail": str(e["detail"] or ""),
-                "result": str(e["result"] or ""), "ip": str(e["ip"] or ""),
-            })
-        return out
-
-    def mcp_tool_get_device(self, args):
-        args = args if isinstance(args, dict) else {}
-        did_raw = args.get("device_id")
-        if not isinstance(did_raw, str):
-            return {"ok": False, "error": "invalid device_id: must be a string"}
-        did = did_raw.strip()
-        if not did or len(did) > 64:
-            return {"ok": False, "error": "invalid device_id"}
-        r = q("SELECT * FROM devices WHERE device_id=?", (did,), one=True)
-        if not r:
-            return {"ok": False, "error": "device not found", "device_id": did}
-        keys = r.keys()
-
-        def _g(k, d=None):
-            return r[k] if k in keys else d
-
-        t = now()
-        last_seen = int(_g("last_seen") or 0)
-        approved = bool(_g("approved"))
-        online = bool(_is_live(last_seen, _g("online_win"), t))
-        cca = int(_g("cfg_changed_at") or 0)
-        pending = bool(approved and cca > 0 and last_seen < cca)
-        gid = int(_g("group_id") or 0)
-        g = q("SELECT id, name, template_id FROM groups WHERE id=?", (gid,), one=True) if gid else None
-        tid = int(g["template_id"] or 0) if g else 0
-        tpl = q("SELECT id, name FROM templates WHERE id=?", (tid,), one=True) if tid else None
-        device = {
-            "device_id": did,
-            "name": str(_g("name") or "").strip(),
-            "note": str(_g("note") or ""),
-            "approved": approved,
-            "state": str(_g("state") or ""),
-            "online": online,
-            "last_seen": last_seen,
-            "created_at": int(_g("created_at") or 0),
-            "model": str(_g("model") or ""),
-            "region": str(_g("region") or ""),
-            "android": str(_g("android") or ""),
-            "app_ver": str(_g("app_ver") or ""),
-            "app_ver_code": int(_g("app_ver_code") or 0),
-            "group_id": gid,
-            "group_name": str((g["name"] if g else "") or ""),
-            "template_id": tid,
-            "template_name": str((tpl["name"] if tpl else "") or ""),
-            "cfg_version": int(_g("cfg_version") or 0),
-            "cfg_changed_at": cca,
-            "cfg_changed_at_text": (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(cca)) if cca else ""),
-            "cfg_pending": pending,
-            "cpu": _g("cpu"), "mem": _g("mem"), "disk": _g("disk"),
-            "temp": _g("temp"), "battery": _g("battery"),
-            "rx": _g("rx"), "tx": _g("tx"), "uptime_s": _g("uptime_s"),
-            "bitrate_kbps": _g("bitrate_kbps"), "online_win": _g("online_win"),
-            "reconnect": _g("reconnect"), "adaptive": _g("adaptive"),
-            "last_ip": str(_g("last_ip") or ""),
-        }
-        # 当前生效配置：复用 cfg_for（全局默认 → 分组模板 → 单设备覆盖 → rtmp 占位符替换）
-        eff = self.cfg_for(did) or {}
-        tplcfg = self.cfg_of_template(tid) if tid else {}
-        if not isinstance(tplcfg, dict):
-            tplcfg = {}
-        orow = q("SELECT json FROM device_cfg WHERE device_id=?", (did,), one=True)
-        ov = {}
-        if orow and orow["json"]:
-            try:
-                _j = json.loads(orow["json"])
-                if isinstance(_j, dict):
-                    ov = _j
-            except Exception:
-                ov = {}
-        sources = {}
-        for k in eff:
-            if k in ov and ov[k] not in ("", None):
-                sources[k] = "单设备覆盖"
-            elif k in tplcfg and tplcfg[k] not in ("", None):
-                sources[k] = "分组模板"
-            else:
-                sources[k] = "全局默认"
-        return {
-            "ok": True,
-            "device": device,
-            "config": {"effective": eff, "sources": sources,
-                       "layers": {"global": self.base_full() or {}, "template": tplcfg,
-                                  "device_override": ov}},
-            "audit": self._device_audit_rows(did, 15),
-        }
-
-    def mcp_tool_get_audit(self, args):
-        args = args if isinstance(args, dict) else {}
-
-        def _int_arg(name, dflt, lo, hi):
-            v = args.get(name)
-            if v is None:
-                return dflt
-            if isinstance(v, bool):
-                return None
-            try:
-                n = int(v)
-            except Exception:
-                return None
-            if n < lo or n > hi:
-                return None
-            return n
-
-        limit = _int_arg("limit", 15, 1, 50)
-        if limit is None:
-            return {"ok": False, "error": "invalid limit: integer 1..50"}
-        days = _int_arg("days", 7, 1, 180)
-        if days is None:
-            return {"ok": False, "error": "invalid days: integer 1..180"}
-        strs = {}
-        for k, mx in (("actor", 80), ("action", 80), ("q", 80), ("result", 32)):
-            v = args.get(k)
-            if v is None:
-                strs[k] = ""
-                continue
-            if not isinstance(v, str):
-                return {"ok": False, "error": "invalid %s: must be a string" % k}
-            strs[k] = v.strip()[:mx]
-        where, wargs = ["ts>=?"], [days_ago_ts(days)]
-        if strs["actor"]:
-            where.append("actor=?")
-            wargs.append(strs["actor"])
-        if strs["action"]:
-            where.append("action=?")
-            wargs.append(strs["action"])
-        if strs["result"]:
-            rv = strs["result"].lower()
-            if rv == "ok":
-                where.append("result='成功'")
-            elif rv == "fail":
-                where.append("result NOT IN ('成功','跳过')")
-            else:
-                where.append("result=?")
-                wargs.append(strs["result"])
-        if strs["q"]:
-            like = "%" + strs["q"].replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-            where.append("(actor LIKE ? ESCAPE '\\' OR action LIKE ? ESCAPE '\\' OR target LIKE ? ESCAPE '\\' "
-                         "OR detail LIKE ? ESCAPE '\\' OR ip LIKE ? ESCAPE '\\')")
-            wargs.extend([like] * 5)
-        wsql = " AND ".join(where)
-        total = q("SELECT COUNT(*) c FROM audit WHERE " + wsql, tuple(wargs), one=True)["c"]
-        rows = q("SELECT id, ts, actor, action, target, detail, result, ip FROM audit WHERE " + wsql +
-                 " ORDER BY ts DESC, id DESC LIMIT ?", tuple(wargs) + (limit,))
-        out = []
-        for e in rows:
-            ts = int(e["ts"] or 0)
-            out.append({"id": int(e["id"] or 0), "ts": ts,
-                        "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else "",
-                        "actor": str(e["actor"] or ""), "action": str(e["action"] or ""),
-                        "target": str(e["target"] or ""), "detail": str(e["detail"] or ""),
-                        "result": str(e["result"] or ""), "ip": str(e["ip"] or "")})
-        return {"ok": True, "total": int(total), "count": len(out), "limit": limit, "days": days,
-                "rows": out}
-
-    def mcp_tool_list_alerts(self, args):
-        args = args if isinstance(args, dict) else {}
-        inc = _arg_bool(args.get("include_acked"))
-        scan = _alert_scan(include_acked=inc)
-        tnow = now()
-        items = []
-        for it in scan["items"]:
-            items.append({
-                "device_id": it["device_id"],
-                "name": it["name"],
-                "group": it["group"],
-                "group_id": it["group_id"],
-                "online": it["online"],
-                "last_seen": it["last_seen"],
-                "cpu": it["cpu"], "temp": it["temp"], "battery": it["battery"],
-                "reasons": [{
-                    "kind": x["kind"], "kind_name": ALERT_KIND_NAMES.get(x["kind"], x["kind"]),
-                    "severity": x["severity"], "label": x["label"], "message": x["tip"],
-                    "value": x["value"], "threshold": x["threshold"],
-                    "acked": bool(x.get("acked")),
-                    "acked_until": int(x.get("acked_until") or 0),
-                } for x in it["reasons"]],
-            })
-        return {"ok": True, "count": len(items), "acked_count": scan["acked_count"],
-                "include_acked": bool(inc), "time": tnow,
-                "time_text": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(tnow)),
-                "items": items}
-
     def mcp_rpc(self, raw):
         """POST /mcp-rpc：无状态 Streamable HTTP MCP（JSON-RPC 2.0，application/json 响应）。"""
         if not self.mcp_authorized():
@@ -5267,10 +5105,10 @@ class H(BaseHTTPRequestHandler):
                                             "before_note": cur, "after_note": cur},
                                       extra=[("Retry-After", str(wretry))])
             if exp_present:
-                nr = qx("UPDATE devices SET note=?, cfg_version=cfg_version+1 "
+                nr = qx("UPDATE devices SET note=? "
                         "WHERE device_id=? AND COALESCE(note,'')=? AND approved=1", (note, did, expected))
             else:
-                nr = qx("UPDATE devices SET note=?, cfg_version=cfg_version+1 "
+                nr = qx("UPDATE devices SET note=? "
                         "WHERE device_id=? AND approved=1", (note, did))
             if not nr:
                 row2 = q("SELECT note, approved FROM devices WHERE device_id=?", (did,), one=True)
@@ -5540,8 +5378,9 @@ class H(BaseHTTPRequestHandler):
         if st not in ("online", "offline"):
             st = ""
         alert = (qp.get("alert") or [""])[0].strip().lower()
-        if alert not in ("hot", "temp", "low"):
+        if alert not in ("hot", "temp", "low", "offline", "any"):
             alert = ""
+        watch_all = (qp.get("watch") or [""])[0].strip().lower() == "all"
         try:
             auto = int((qp.get("auto") or ["0"])[0])
         except Exception:
@@ -5620,6 +5459,10 @@ class H(BaseHTTPRequestHandler):
             filt = [r for r in filt if _live(r) and r["temp"] is not None and r["temp"] >= _lim(r["device_id"])["temp_limit"]]
         elif alert == "low":
             filt = [r for r in filt if _live(r) and r["battery"] is not None and r["battery"] < _lim(r["device_id"])["battery_stop"]]
+        elif alert in ("offline", "any"):
+            # Same effective thresholds, online window and alert_ack filters as _alert_scan (status/cancel).
+            _watch_map = {it["device_id"]: it for it in _alert_scan(tnow=tnow, group_id=gid)["items"]}
+            filt = [r for r in filt if r["device_id"] in _watch_map and (alert == "any" or not _watch_map[r["device_id"]]["online"])]
 
         # 排序：白名单列；空值/未分组始终排最后
         filt.sort(key=lambda r: (-(r["last_seen"] or 0), _txt(r, "device_id")))
@@ -5662,10 +5505,10 @@ class H(BaseHTTPRequestHandler):
         prows = filt[(page - 1) * per: page * per]
 
         def _url(**over):
-            d = {"q": kw, "st": st, "alert": alert, "g": gid, "sort": sort, "dir": sdir, "page": page, "auto": auto}
+            d = {"q": kw, "st": st, "alert": alert, "g": gid, "sort": sort, "dir": sdir, "page": page, "auto": auto, "watch": ("all" if watch_all else "")}
             d.update(over)
             out = []
-            for k in ("q", "st", "alert", "g", "sort", "dir", "page", "auto"):
+            for k in ("q", "st", "alert", "g", "sort", "dir", "page", "auto", "watch"):
                 v = d.get(k)
                 if k == "g":
                     try:
@@ -6115,6 +5958,8 @@ class H(BaseHTTPRequestHandler):
         watch = _scan["items"]
         n_acked = _scan["acked_count"]
         watch_total = len(watch)
+        _can_approve = "approve" in PERM.get(u["role"], set())
+        watch_shown = watch[:ALERT_WATCH_ALL_MAX] if watch_all else watch[:10]
         n_sev = sum(1 for it in watch if any(x["severity"] == "bad" for x in it["reasons"]))
         n_live_iss = sum(1 for it in watch if it["online"])
         n_rem = n_live_iss - n_sev
@@ -6122,7 +5967,7 @@ class H(BaseHTTPRequestHandler):
         wrows = []
         _ack_csrf = _esc(u["csrf"])
         _ack_back = _esc(_strip_flash(self.path)[:300])
-        for it in watch[:10]:
+        for it in watch_shown:
             r = it["row"]
             _lr = _lim(_txt(r, "device_id"))
             rs = [(x["label"], x["severity"], x["tip"]) for x in it["reasons"]]
@@ -6180,7 +6025,7 @@ class H(BaseHTTPRequestHandler):
             wrows.append('<div class="wt-row %s">%s<span class="wt-grp">%s</span>'
                          '<span class="wt-bd">%s</span><span class="wt-mets">%s</span>'
                          '<span class="wt-act">%s</span></div>'
-                         % (s, idc, gpill, badges, met_html, ack_form))
+                         % (s, idc, gpill, badges, met_html, ack_form if _can_approve else ""))
 
         if not devs:
             watch_html = ('<div class="empty-box"><b>当前范围内还没有已认证设备</b>'
@@ -6202,9 +6047,20 @@ class H(BaseHTTPRequestHandler):
                 watch_info = "无告警"
         else:
             watch_html = "".join(wrows)
-            if watch_total > 10:
-                watch_html += ('<div class="wt-more">共 %d 条，仅显示前 10 条 <span class="sep">·</span> '
-                               '其余请用上方分组或表格筛选查看</div>' % watch_total)
+            if watch_total > len(watch_shown):
+                _range_ = ("&amp;g=%d" % gid if gid else "") + ("&amp;auto=%d" % auto if auto else "")
+                _more_link = '<a href="/?watch=all%s#watch-all">查看其余 %d 条 →</a>' % (_range_, watch_total - len(watch_shown))
+                if watch_all:
+                    watch_html += ('<div class="wt-more" id="watch-all">共 %d 条，已显示前 %d 条（上限 %d）%s</div>'
+                                   % (watch_total, len(watch_shown), ALERT_WATCH_ALL_MAX,
+                                      ("，其余请用表格告警筛选缩小范围" if watch_total > len(watch_shown) else "。")
+                                      + '<a href="/?%s#alerts">返回前 10 条</a>' % html.escape(urlencode(
+                                          [(k, v) for k, v in (("g", gid), ("auto", auto)) if v]))))
+                else:
+                    watch_html += ('<div class="wt-more">共 %d 条，仅显示前 10 条 <span class="sep">·</span> ' + _more_link + '</div>' % watch_total)
+            elif watch_all:
+                watch_html += '<div class="wt-more" id="watch-all">已显示全部 %d 条 · <a href="/?%s#alerts">返回前 10 条</a></div>' % (
+                    watch_total, html.escape(urlencode([(k, v) for k, v in (("g", gid), ("auto", auto)) if v])))
             if n_acked:
                 watch_html += ('<div class="wt-acked">已确认 / 静默中 %d 条（到期自动恢复）</div>' % n_acked)
             segs = []
@@ -6217,6 +6073,8 @@ class H(BaseHTTPRequestHandler):
             if n_acked:
                 segs.append('<span class="qi all"><i></i>已静默 %d</span>' % n_acked)
             watch_info = ('<span class="qi all">共 %d 条</span>' % watch_total) + "".join(segs)
+            if watch_all:
+                watch_info += ' <span class="qi">全部告警视图 · 最多 %d 条</span>' % ALERT_WATCH_ALL_MAX
 
         if not devs:
             state_badge = '<span class="pg-state none"><i></i>等待设备上报</span>'
@@ -6341,6 +6199,8 @@ class H(BaseHTTPRequestHandler):
             f_hidden += '<input type="hidden" name="g" value="%d">' % gid
         if auto:
             f_hidden += '<input type="hidden" name="auto" value="%d">' % auto
+        if watch_all:
+            f_hidden += '<input type="hidden" name="watch" value="all">'
         if alert:
             f_hidden += '<input type="hidden" name="alert" value="%s">' % html.escape(alert)
         _auto_links = []
@@ -6357,7 +6217,8 @@ class H(BaseHTTPRequestHandler):
         if kw or st or alert:
             reset_link = '<a class="ds-reset" href="%s">清空搜索/状态/告警筛选</a>' % html.escape(_url(q="", st="", alert="", page=1))
         _alert_lab = {"hot": "高负载（在线且 ≥ CPU 上限）", "temp": "过热（在线且 ≥ 温度上限）",
-                      "low": "低电量（在线且 < 低电量阈值）"}.get(alert, "")
+                      "low": "低电量（在线且 < 低电量阈值）", "offline": "离线（已排除已确认/静默）",
+                      "any": "任一未静默告警（与需关注同口径）"}.get(alert, "")
         result_info = ('匹配 <b>%d</b> 台 / 范围 %d 台 · 排序 %s %s%s'
                        % (total, len(devs), sort_labels.get(sort, sort), "↑" if sdir == "asc" else "↓",
                           (" · 告警筛选：" + _alert_lab) if _alert_lab else ""))
@@ -6395,6 +6256,8 @@ class H(BaseHTTPRequestHandler):
         # ---------- 告警 Webhook 设置（看板小表单；仅 token 权限 = 管理员可改；空 = 关闭） ----------
         wh_url = (self.setting("alert_webhook") or "").strip()
         wh_ok = bool(_webhook_url_valid(wh_url))
+        if "token" not in _dperms:
+            wh_url = ""
         if wh_ok:
             wh_state = '<span class="qi"><i></i>告警 Webhook 已启用</span>'
         else:
@@ -6435,6 +6298,7 @@ class H(BaseHTTPRequestHandler):
             "TREND_META": trend_meta, "TREND_CARDS": trend_cards,
             "DIST_CPU": dist_cpu, "DIST_MEM": dist_mem, "DIST_TEMP": dist_tmp, "DIST_ONLINE": dist_online,
             "GROUP_CARDS": group_cards, "GROUP_NOTE": group_note,
+            "WATCH_TITLE": "全部告警" if watch_all else "需关注",
             "WATCH_INFO": watch_info, "WATCH_LIST": watch_html,
             "ALERT_WEBHOOK_BOX": alert_webhook_box,
             "G_CHIPS": "".join(chips),
@@ -6494,6 +6358,9 @@ class H(BaseHTTPRequestHandler):
             auto = 0
         if auto not in (30, 60, 120):
             auto = 0
+        alert = (qs.get("alert") or [""])[0].strip().lower()
+        if alert not in ("hot", "temp", "low", "offline", "any"):
+            alert = ""
         D = "DESC" if dr == "desc" else "ASC"
         per = 50
         cut = now()
@@ -6514,7 +6381,7 @@ class H(BaseHTTPRequestHandler):
 
         def durl(page_no=1, **over):
             kv = {"q": kw, "fgroup": (str(fgroup) if fgroup else ""), "st": st, "fver": fver,
-                  "fcfg": fcfg,
+                  "fcfg": fcfg, "alert": alert,
                   "sort": sort, "dir": dr, "auto": (str(auto) if auto else "")}
             kv.update(over)
             kvs = [(k, v) for k, v in kv.items() if v != ""]
@@ -6551,19 +6418,32 @@ class H(BaseHTTPRequestHandler):
         # 筛选 SQL 唯一口径在 _devices_where（批量「全选筛选结果」与确认页展开共用同一段）
         bw, base_a = self._devices_where(kw, fgroup, "", fver, "", include_state=False)
         base_w = [bw]
-        sc = q("SELECT COUNT(*) c, COALESCE(SUM(CASE WHEN d.last_seen IS NOT NULL AND d.last_seen > ? - COALESCE(CASE WHEN d.online_win>0 THEN d.online_win END,1800) THEN 1 ELSE 0 END),0) on_c "
+        sc = q("SELECT COUNT(*) c, COALESCE(SUM(CASE WHEN d.last_seen IS NOT NULL AND d.last_seen > ? - COALESCE(CASE WHEN d.online_win>0 THEN d.online_win END,1800) THEN 1 ELSE 0 END),0) on_c, "
+               "COALESCE(SUM(CASE WHEN d.cfg_changed_at > 0 AND COALESCE(d.last_seen,0) < d.cfg_changed_at THEN 1 ELSE 0 END),0) pending_c "
                "FROM devices d WHERE " + bw, tuple([cut] + base_a), one=True)
         cnt_all = sc["c"] if sc else 0
         cnt_on = sc["on_c"] if sc else 0
         cnt_off = cnt_all - cnt_on
-        # 「配置待生效」总数（全部已认证设备，按同一口径：cfg_changed_at>0 且 last_seen 早于它）
-        try:
-            cnt_cfg_pending = q(
-                "SELECT COUNT(*) c FROM devices d WHERE d.approved=1 AND d.cfg_changed_at > 0 "
-                "AND COALESCE(d.last_seen,0) < d.cfg_changed_at", one=True)["c"]
-        except Exception:
-            cnt_cfg_pending = 0
+        # 「配置待生效」N 与 q/fgroup/fver 同范围（忽略 st）；共用当前范围内 SQL 条件
+        cnt_cfg_pending = sc["pending_c"] if sc else 0
         wsql, a = self._devices_where(kw, fgroup, st, fver, fcfg)
+        # Same _alert_scan criteria for effective limits, online window, ack/mute and group.
+        if alert in ("hot", "temp", "low", "offline", "any"):
+            _want = {"hot": "cpu", "temp": "temp", "low": "battery", "offline": "offline", "any": None}[alert]
+            _scan_filter = []
+            for _it in _alert_scan(tnow=cut)["items"]:
+                _gid = _it["group_id"]
+                if (fgroup > 0 and _gid != fgroup) or (fgroup == -1 and _gid != 0):
+                    continue
+                _kinds = {r["kind"] for r in _it["reasons"]}
+                if ((_want and _it["online"] and _want in _kinds) or (alert == "offline" and "offline" in _kinds)
+                        or (alert == "any" and _kinds)):
+                    _scan_filter.append(_it["device_id"])
+            if _scan_filter:
+                wsql += " AND d.device_id IN (" + ",".join("?" for _ in _scan_filter) + ")"
+                a += _scan_filter
+            else:
+                wsql += " AND 0"
         total = q("SELECT COUNT(*) c FROM devices d WHERE " + wsql, tuple(a), one=True)["c"]
         pages = max(1, (total + per - 1) // per)
         try:
@@ -6872,7 +6752,16 @@ class H(BaseHTTPRequestHandler):
             '<a class="fchip%s" href="%s" title="配置已变更、设备尚未按新配置上报（点击按待生效筛选）">配置待生效 %d</a>'
             % (" on" if fcfg == "pending" else "",
                html.escape(durl(1, fcfg=("" if fcfg == "pending" else "pending"))), cnt_cfg_pending))
+        # Alert filter dropdown + removable chip; links inherit q/fgroup/st/fver/fcfg/auto.
+        _alabels = [("", "全部告警"), ("hot", "高负载"), ("temp", "过热"), ("low", "低电量"),
+                    ("offline", "离线告警"), ("any", "任一告警")]
+        alert_opts = "".join('<option value="%s"%s>%s</option>' % (v, " selected" if alert == v else "", lab)
+                             for v, lab in _alabels)
         fchips = []
+        if alert:
+            _alab = dict(_alabels)[alert]
+            fchips.append('<a class="fchip" href="%s" title="移除告警筛选">%s<span class="x" aria-hidden="true">×</span></a>'
+                          % (html.escape(durl(1, alert="")), html.escape(_alab)))
         if kw:
             fchips.append('<a class="fchip" href="%s" title="移除关键词筛选">关键词「%s」<span class="x" aria-hidden="true">×</span></a>'
                           % (html.escape(durl(1, q="")), html.escape(kw)))
@@ -6916,7 +6805,8 @@ class H(BaseHTTPRequestHandler):
             for g in glist:
                 bopts.append('<option value="%d">%s</option>' % (g["id"], html.escape(g["name"])))
             _hf = [("h_q", kw), ("h_fgroup", str(fgroup)), ("h_st", st), ("h_fver", fver), ("h_fcfg", fcfg),
-                   ("h_sort", sort), ("h_dir", dr), ("h_page", str(page)), ("h_auto", str(auto))]
+                   ("h_sort", sort), ("h_dir", dr), ("h_page", str(page)), ("h_auto", str(auto)),
+                   ("h_alert", alert)]
             _hf_html = "".join('<input type="hidden" name="%s" value="%s">'
                                % (k, html.escape(str(v), quote=True)) for k, v in _hf)
             _bb_btns = ""
@@ -7141,8 +7031,8 @@ class H(BaseHTTPRequestHandler):
             "PENDING": "".join(pend), "ACTIVE": "".join(act),
             "ACTIVE_HEAD": active_head, "PAGER": pager,
             "FQ": html.escape(kw), "FGROUP_OPTS": "".join(fopts), "ST_OPTS": st_opts,
-            "FVER_OPTS": fver_opts, "FCFG_OPTS": fcfg_opts, "CFG_PENDING_LINK": cfg_pending_link,
-            "FCHIPS": fchips_html, "SORT": sort, "DIR": dr,
+            "FVER_OPTS": fver_opts, "FCFG_OPTS": fcfg_opts, "ALERT_OPTS": alert_opts, "CFG_PENDING_LINK": cfg_pending_link,
+            "FCHIPS": fchips_html, "SORT": sort, "DIR": dr, "F_ALERT": html.escape(alert),
             "BULKBAR": bulkbar, "BATCHBAR": batchbar, "REGKEY_ROT": _regkey_rot,
             "CSV_URL": html.escape(csv_url), "BANNER": banner_html,
             "AUTO_META": auto_meta, "AUTO_HTML": auto_html, "AUTO": (str(auto) if auto else ""),
@@ -8215,7 +8105,8 @@ class H(BaseHTTPRequestHandler):
             back_url = "/templates"
             head_title = "配置历史 · 全局默认"
             kind_label = "全局默认"
-            cur_ts = 0
+            _g = q("SELECT MAX(ts) AS ts FROM config_history WHERE kind='global'", one=True)
+            cur_ts = int((_g["ts"] if _g else None) or 0)
         cur_obj = _cfg_json_obj(cur_json)
 
         def _summ(o):
@@ -8875,12 +8766,14 @@ class H(BaseHTTPRequestHandler):
             # 老页面缺字段时保留库中原值，绝不用空串覆盖
             new_nm = nm if "name" in form else oldnm
             new_note = note if "note" in form else oldnote
+            exp_nm = (form.get("old_name") or [""])[0].strip() if "old_name" in form else oldnm
+            exp_note = (form.get("old_note") or [""])[0].strip() if "old_note" in form else oldnote
             if new_nm == oldnm and new_note == oldnote and gid == oldgid:
                 return self.redirect(_with_flash(back, "info", "没有修改（ADB 序列号 / 分组 / 备注均未变化）"))
-            exp_nm = (form.get("old_name") or [""])[0] if "old_name" in form else (old["name"] or "")
-            exp_note = (form.get("old_note") or [""])[0] if "old_note" in form else (old["note"] or "")
-            n = qx("UPDATE devices SET group_id=?, name=?, note=?, cfg_version=cfg_version+1 "
-                   "WHERE device_id=? AND COALESCE(name,'')=? AND COALESCE(note,'')=?",
+            _cfg_changed = oldnm != new_nm or oldgid != gid
+            _bump = ", cfg_version=cfg_version+1" if _cfg_changed else ""
+            n = qx("UPDATE devices SET group_id=?, name=?, note=?" + _bump +
+                   " WHERE device_id=? AND COALESCE(name,'')=? AND COALESCE(note,'')=?",
                    (gid, new_nm, new_note, did, exp_nm, exp_note))
             if not n:
                 still = q("SELECT 1 FROM devices WHERE device_id=?", (did,), one=True)
@@ -9038,7 +8931,7 @@ class H(BaseHTTPRequestHandler):
                 for i in range(0, len(valid), 300):
                     ch = valid[i:i + 300]
                     con.execute(
-                        "UPDATE devices SET note=?, cfg_version=cfg_version+1 WHERE approved=1 AND device_id IN (%s)"
+                        "UPDATE devices SET note=? WHERE approved=1 AND device_id IN (%s)"
                         % ",".join("?" * len(ch)), tuple([note_v] + ch))
                 con.commit()
             except Exception:
@@ -9643,7 +9536,8 @@ class H(BaseHTTPRequestHandler):
         old = self.setting("alert_webhook") or ""
         db_set_setting("alert_webhook", url)
         audit(u["username"], "修改告警 Webhook", target="alert_webhook",
-              detail="%s → %s" % (old or "(未配置)", url or "(关闭)"), ip=ip)
+              detail="%s → %s" % ((_webhook_public_url(old) if old else "(未配置)"),
+                                (_webhook_public_url(url) if url else "(关闭)")), ip=ip)
         return self.redirect("/?info=" + quote("告警 Webhook 已保存" if url else "告警 Webhook 已关闭"))
 
     def do_alert_webhook_test(self, form, u):
@@ -9661,7 +9555,12 @@ class H(BaseHTTPRequestHandler):
         text = "【手机集群】告警 Webhook 测试消息 · " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
         payload = {"type": "fleet_alert_test", "message": text, "text": text,
                    "time": ts, "time_text": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))}
-        ok, err = _alert_webhook_post(url, _alert_webhook_body(url, payload, text), timeout=5)
+        ok, err = _alert_webhook_post(url, _alert_webhook_body(url, payload, text), timeout=ALERT_WEBHOOK_TIMEOUT)
+        _http_fail = re.match(r"http ([45]\d\d)$", err or "")
+        if _http_fail:
+            err = "HTTP " + _http_fail.group(1)
+        elif err and ("://" in err or "urlopen error" in err or "<urlopen" in err):
+            err = "HTTP 请求失败（详见服务日志）"
         audit(u["username"], "测试告警 Webhook", target="alert_webhook",
               detail=("成功" if ok else ("失败：" + err)), result=("成功" if ok else "失败"), ip=ip)
         if ok:
@@ -9669,9 +9568,9 @@ class H(BaseHTTPRequestHandler):
         return self.redirect("/?err=" + quote("告警 Webhook 测试发送失败：" + err))
 
     def do_alerts_ack(self, form, u):
-        """看板「需关注」的确认已读 / 静默 1h / 静默 24h：已登录的 view 即可操作；
+        """看板「需关注」的确认已读 / 静默 1h / 静默 24h：需要 approve 权限（operator/admin）；
         只写 alert_ack.until（到期自动恢复），非破坏性，不需要确认页。"""
-        if "view" not in PERM.get(u["role"], set()):
+        if "approve" not in PERM.get(u["role"], set()):
             return self._send(403, "forbidden", "text/plain; charset=utf-8")
         ip = client_ip(self)
         did = (form.get("device_id") or [""])[0].strip()

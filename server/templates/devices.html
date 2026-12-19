@@ -213,7 +213,7 @@ a.fchip.clr:hover{border-color:transparent;background:transparent;color:var(--ac
 <div class="tabs">{{NAV}}</div>
 <main class="devpage">
 {{BANNER}}
-<div class="hint" style="margin:0 0 10px">AI / MCP 自动填写 ADB 序列号：<a href="/mcp">查看接入说明 →</a></div>
+<div class="hint" style="margin:0 0 10px">AI / MCP 按显式映射填写 ADB 序列号：<a href="/mcp">查看接入说明 →</a></div>
 
 <section class="card" id="pending" aria-labelledby="h-pending">
 <h2 id="h-pending"><span class="sec-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 13l2.5-7.5A2 2 0 0 1 7.4 4h9.2a2 2 0 0 1 1.9 1.5L21 13v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/><path d="M3 13h5l1.5 2.5h5L16 13h5"/></svg></span>待认证<span class="cnt warn">{{STAT_PEND}}</span><span class="r">已吊销的设备会回到这里：需设备重新注册后再批准，或直接拒绝 / 删除</span></h2>
@@ -234,6 +234,7 @@ a.fchip.clr:hover{border-color:transparent;background:transparent;color:var(--ac
 <input type="hidden" name="sort" value="{{SORT}}">
 <input type="hidden" name="dir" value="{{DIR}}">
 <input type="hidden" name="auto" value="{{AUTO}}">
+<input type="hidden" name="alert" value="{{F_ALERT}}">
 <div class="searchbox">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true" focusable="false"><circle cx="11" cy="11" r="6.5"/><path d="M15.8 15.8L20 20"/></svg>
 <input type="text" name="q" value="{{FQ}}" maxlength="64" placeholder="搜索 ADB 序列号 / APK 设备号 / 备注 / 机型 / APK 版本" aria-label="关键词搜索">
@@ -241,6 +242,7 @@ a.fchip.clr:hover{border-color:transparent;background:transparent;color:var(--ac
 <label>分组<select name="fgroup">{{FGROUP_OPTS}}</select></label>
 <label>状态<select name="st">{{ST_OPTS}}</select></label>
 <label>APK<select name="fver">{{FVER_OPTS}}</select></label>
+<label>告警<select name="alert" aria-label="按告警筛选">{{ALERT_OPTS}}</select></label>
 <label>配置<select name="fcfg">{{FCFG_OPTS}}</select></label>
 <button class="btn primary">筛选</button>
 <a class="btnlink" href="/devices">重置</a>

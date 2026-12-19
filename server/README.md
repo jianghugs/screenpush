@@ -15,7 +15,7 @@ server/
   docker-compose.yml   # 8093:8093，数据卷 ./data（线上为 /opt/fleet/data）
   .dockerignore        # 构建上下文（server/）排除 *.bak-* / __pycache__ / .agent_staging / data
   templates/           # 页面模板 + app.css：login / dashboard / devices / device_detail / dispatch /
-                       #   groups / templates / audit / users / me / mcp / mobile（/m）/ dl（/dl）/
+                       #   groups / templates / config_history（/config-history）/ audit / users / me / mcp / mobile（/m）/ dl（/dl）/
                        #   confirm.html（破坏性操作的服务端确认页）、deny.html（403 无权限页）
 ```
 
@@ -56,9 +56,9 @@ cat /opt/fleet/data/bootstrap-admin.txt
 
 | 角色 | 权限 |
 | --- | --- |
-| `admin` 管理员 | 查看 / 下发 / 批准 / 用户管理 / 操作日志 / 令牌管理 |
-| `operator` 运维 | 查看 / 下发 / 批准 / 操作日志 |
-| `viewer` 只读 | 查看 |
+| `admin` 管理员 | `view` 查看 / `dispatch` 下发 / `approve` 批准与看板告警确认、静默 / `users` 用户与会话管理 / `token` 令牌管理、Webhook 设置、APK 版本管理 |
+| `operator` 运维 | `view` / `dispatch` / `approve`（含看板「确认 / 静默 1h / 静默 24h」）/ `mcp`（只读接口）；没有 `users` / `token` |
+| `viewer` 只读 | `view` / `mcp`；不能确认或静默告警、不能编辑 Webhook，`/m` 告警只读；修改接口返回 403 |
 
 - 密码 `scrypt`(n=32768,r=8,p=1) 加盐存储；会话 Cookie：HTTPS 下用 `__Host-fleet`（Secure + HttpOnly + SameSite=Lax），
   明文 HTTP（局域网直连）下浏览器会拒收 `__Host-` 前缀，自动回退为普通 Cookie `fleet`（HttpOnly + SameSite=Lax，无 Secure）；
@@ -72,13 +72,14 @@ cat /opt/fleet/data/bootstrap-admin.txt
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/login` `/healthz` | 登录页、健康检查 |
-| GET | `/` `/?g=<gid>` | 负载总览（按分组过滤）；`?auto=30|60|120` 自动刷新；含按每台设备生效阈值（cpu_limit/temp_limit/battery_stop）计算的告警与「近 24h 集群趋势」。需关注每项有「确认 / 静默 1h / 静默 24h」（POST `/alerts/ack`）；卡片底部是告警 Webhook 设置（仅 token 权限可改，可发送测试） |
-| GET | `/devices` | 待认证 + 已认证设备，手填 ADB 序列号/备注与分组；已认证行操作列：保存（具备 `approve` 权限）；吊销 / 删除（仅具备 `token` 权限，POST `/devices/delete` 先出确认页）；机型下显示 APK 版本 / 重连；`?fver=old|latest` 筛 APK（以当前 APK 版本为准）；`?auto=30|60|120` 自动刷新（保留筛选/排序）。底部「安装包下载」卡含当前版本信息、版本列表、上传新版本表单（仅 `token`）、`/m` 与下载链接二维码；另有一张「APK 版本分布」小表（已认证设备按 `app_ver` 分组计数/占比/旧版合计，可点进 `/devices?fver=old`） |
+| GET | `/` `/?g=<gid>` | 负载总览（按分组过滤）；`?auto=30|60|120` 自动刷新；含按每台设备生效阈值计算的告警与「近 24h 集群趋势」。需关注默认前 10 条；`?watch=all` 展示 `_alert_scan` 全部告警（包含离线，最多 500 条），余量链接保留当前分组与自动刷新参数。告警操作按钮仅 `approve` 角色可见（POST `/alerts/ack`：`viewer` 403）；Webhook 设置地址与表单仅 `token` 权限可见。表格 `alert=hot|temp|low|offline|any` 可筛选（`offline`/`any` 与 `_alert_scan` 同口径，排除已确认/静默命中，`any` 也含离线；旧三值仍只筛在线命中） |
+| GET | `/devices` | 待认证 + 已认证设备，手填 ADB 序列号/备注与分组；已认证行操作列：保存（具备 `approve` 权限）；吊销 / 删除（仅具备 `token` 权限，POST `/devices/delete` 先出确认页）；机型下显示 APK 版本 / 重连；`?fver=old|latest` 筛 APK（以当前 APK 版本为准）；`?fcfg=pending` 筛配置待生效，计数跟随当前 `q`/`fgroup`/`fver`，复用 `_devices_where(..., include_state=False)` 口径；`?auto=30|60|120` 自动刷新（保留筛选/排序）。底部「安装包下载」卡含当前版本信息、版本列表、上传新版本表单（仅 `token`）、`/m` 与下载链接二维码；另有一张「APK 版本分布」小表（已认证设备按 `app_ver` 分组计数/占比/旧版合计，可点进 `/devices?fver=old`） |
 | GET | `/m` | 移动快捷页（登录 + `view` 即可；未登录跳 `/login`）：待认证设备卡片（最多 20，含设备号/机型/ADB 名称/备注 + 批准（可选分组）/拒绝）、需关注告警前 10 条（设备名/原因/数值/状态，链接设备详情）、顶部快捷入口（看板/设备/下发/APK 下载 `/dl`）；移动端 CSS（大按钮/安全区/主题变量），不依赖 JS |
 | GET | `/dl` | 凭下载码进入的 APK 下载页（手机友好；`?k=<下载码>` 校验通过后给出带码的 `/push.apk?k=` 链接；已登录且有 `approve`/`token` 权限直接给链接；错误下载码按 `/push.apk` 同款限速） |
 | GET | `/devices.csv` | 按当前筛选（含 `fver`）导出设备清单 CSV（UTF-8 BOM，最多 5000 行；含 APK 版本/重连/自适应列） |
-| GET | `/device?id=<device_id>` | 设备详情：指标、近 24h 趋势、当前生效配置及来源、配置层级、最近事件（需 audit 权限）；可清除单设备覆盖，也可直接编辑分组/ADB 序列号/备注，具备 `token` 权限时还有「删除设备」按钮；`?auto=30|60|120` 自动刷新 |
+| GET | `/device?id=<device_id>` | 设备详情：指标、近 24h 趋势、当前生效配置及来源、配置层级、最近事件（需 audit 权限）；可用 JSON 编辑/清除单设备覆盖，也可直接编辑分组/ADB 序列号/备注，具备 `token` 权限时还有「删除设备」按钮；`?auto=30|60|120` 自动刷新 |
 | GET | `/dispatch` | 按模板下发：选模板后勾分组（批量）/ 勾单台或多台设备 |
+| GET | `/config-history?kind=template&id=<tid>` | 配置历史与字段差异：模板（`kind=template` 必须指定 `id`）或全局默认（`kind=global`），最近 200 条供查看；当前时间取全局 `config_history WHERE kind='global'` 的 `MAX(ts)`，无记录为 `0` 展示「—」。仅 `dispatch` 角色可走回滚表单 |
 | GET | `/groups` `/templates` | 分组管理、配置模板管理 |
 | GET | `/audit` `/users` `/me` | 操作日志（`?q=` 对操作人/动作/对象/内容/IP 模糊搜索）、用户管理、改密 |
 | GET | `/audit.csv` | 按当前筛选（含 `q` 关键词）导出操作日志 CSV（UTF-8 BOM，最多 5000 行） |
@@ -90,6 +91,11 @@ cat /opt/fleet/data/bootstrap-admin.txt
 | POST | `/login` `/logout` | 登录 / 退出 |
 | POST | `/devices/approve` `/devices/batch-approve` `/devices/reject` `/devices/revoke` `/devices/delete` `/devices/group` | 设备批准、批量批准（可选统一归入分组；`group_id` 缺省/0 保留各自原分组）、拒绝（删待认证记录）、吊销（清令牌并退回待认证）、删除（永久删设备记录 + 单设备配置 + 历史，仅 `token` 权限；入口是设备页已认证行「删除」与设备详情页「删除设备」，先经确认页）、改分组/ADB 序列号/备注（带 old_name/old_note 旧值守卫，冲突返回「已被他人修改，请刷新」；ADB 序列号 ≤32 字符、备注 ≤120 字符，超长或含控制字符直接报错，不再静默截断） |
 | POST | `/devices/bulk-group` | 批量修改已认证设备分组（已选设备一起改，cfg_version+1） |
+| POST | `/device/override` | 设备详情保存单设备覆盖 JSON（`dispatch`，字段 `device_id`、`json`）；只接受白名单键和范围内的值，JSON ≤16KB，保存后 bump `cfg_version` 并写审计 |
+| POST | `/devices/bulk-note` | 批量设置/清空已认证设备备注（`approve`；只写 note 不 bump cfg_version，不触发配置待生效）；成功后写审计 |
+| POST | `/devices/purge-revoked` | 清理已吊销的待认证设备（`approve`，走确认页）；已吊销设备需重新注册后才能批准 |
+| POST | `/devices/bulk-delete` | 勾选或全选筛选结果批量删除设备及其单设备覆盖、历史（`token`，走确认页；含待认证的设备记录） |
+| POST | `/devices/bulk-clear-cfg` | 批量清除已认证设备的单设备覆盖，回退分组模板 / 全局默认（`dispatch`，走确认页） |
 | POST | `/devices/bulk-revoke` | 批量吊销已认证设备令牌（清 token、approved=0、state=revoked，退回待认证；仅管理员） |
 | POST | `/devices/rotate-dlkey` | 更换 APK 下载码（16 位 hex，旧下载链接立即失效） |
 | POST | `/devices/apk/upload` | 上传新的 APK 版本（仅 `token` 权限 + CSRF；`multipart/form-data`：`apk` 文件、`version`（如 4.5）、可选 `ver_code`、可选 `notes`）。**该路由单独放开大 body（≤256MB）并走专用流式 multipart 解析**（不整包进内存、不影响其它路由的 256KB 上限）；校验 ZIP 魔数 `PK\x03\x04`；保存为 `DATA/dl/versions/push-v<version>.apk`，写 `versions.json` 元数据（版本/大小/sha256/上传人/时间/ver_code/备注），自动设为当前版本并同步 `push.apk` 兼容入口，写审计（不含下载码） |
@@ -103,7 +109,7 @@ cat /opt/fleet/data/bootstrap-admin.txt
 | POST | `/sessions/kick` | 踢下线（`users` 权限 + 确认页）：删除 sessions 行，对应 cookie 立即失效；禁止踢当前会话 |
 | POST | `/mcp/token/rotate` | 轮换 MCP 令牌（`token` 权限 + 确认页）：新 `token_urlsafe(32)` 覆盖 `DATA/mcp-token`（0600），旧令牌立即 401 |
 | POST | `/alerts/webhook` `/alerts/webhook/test` | 设置（`token` 权限，仅 http/https 或空=关闭，写审计）/ 发送测试告警 Webhook |
-| POST | `/alerts/ack` | 需关注告警确认 / 静默（已登录 view 即可）：`device_id` + `kinds` + `mode=ack|1h|24h`，写 `alert_ack.until` 并审计；到期自动恢复 |
+| POST | `/alerts/ack` | 需关注告警确认 / 静默（仅 `approve` 角色，`viewer` POST → 403）：`device_id` + `kinds` + `mode=ack|1h|24h`，写 `alert_ack.until` 并审计；到期自动恢复；`/m` 不提供该操作 |
 | POST | `/register-key` | 轮换设备注册密钥 |
 | POST | `/api/v1/register` `/api/v1/report` | 设备注册（`X-Register-Key`）/ 心跳上报（`Authorization: Bearer <设备令牌>`），见「设备 API」 |
 | POST | `/api/v1/mcp/devices/name` `/api/v1/mcp/devices/note` | MCP 写接口（`Authorization: Bearer <mcp-token>`），见「MCP / ADB 序列号接口」 |
@@ -200,6 +206,24 @@ settings.device_base（全局默认，/templates 页底部「全局默认」保�
 
 设备详情页 `/device?id=<device_id>` 会逐字段展示最终生效值，并标出它来自「单设备覆盖 / 分组模板 / 全局默认」哪一层，也可在此页清除单设备覆盖。
 
+## 配置历史、回滚与单设备覆盖
+
+- `/templates` 与 `/groups` 的配置修改会记 `config_history` 快照；`/config-history` 展示当前配置与历史快照的字段差异。
+- `POST /config-history/rollback`（`dispatch` + 服务端确认页）：提交 `history_id`，按快照恢复模板/全局默认，并使关联设备 `cfg_version` 前进；历史页显示的是差异和回滚状态，不会修改 `app/`。
+- 设备详情页可编辑**单设备覆盖 JSON**（`POST /device/override`，`dispatch`）。只接受白名单键和范围内的值，单次 JSON ≤16KB；清除单设备覆盖用 `/devices/clear-cfg`，批量清除用 `/devices/bulk-clear-cfg`。
+- 配置变更读 `devices.cfg_version`/`cfg_changed_at`；`_alert_scan` 的告警不是配置下发，不因备注写入新增待生效设备。备注只改 `note`，写入仍走原子旧值守卫并留审计；`name` / `group_id` 真实变更及模板/全局默认/分组应用/下发路径继续 bump 版本。
+
+## 批量操作与下发生效回执
+
+- 设备页勾选本页行或「全选筛选结果」按当前筛选展开（上限 20,000）；批量设分组、批量改备注、批量吊销、批量清覆盖、批量删除和清理已吊销均由服务端校验权限、当前命中集合和 CSRF，破坏性动作进确认页。分片事务只清理已吊销待认证设备的对应记录。
+- 下发页可批量应用模板、清单设备覆盖；设备下一次心跳若已领取新 `cfg_version`（`cfg_changed_at` 不大于 `last_seen`），设备页「配置待生效」筛选和详情状态随之完成，不误把仅改备注算作待回执。
+
+## 登录会话、令牌与推送
+
+- `/users` 显示登录会话，`POST /sessions/kick`（`users` + 确认页）删除会话后旧 cookie 立即失效；当前登录会话不可踢。改密会轮换当前会话并使其他会话失效。
+- `/mcp` 的「轮换 MCP 令牌」走 `POST /mcp/token/rotate`（`token` + 确认页），旧令牌立即 401，需复制 `/mcp` 新配置并重启 DSH。
+- 告警确认/静默后立即从看板「需关注」与后台 Webhook 排除，到期自动恢复；`viewer` 只能读告警。`/alerts/webhook` 保存审计明细只记 `scheme://host[:port]`，看板仅 `token` 可读回完整地址；`/audit` 展示时统一脱敏旧「修改告警 Webhook」行，防查询串、令牌、路径泄露。测试告警的错误以 HTTP 状态或通用失败提示记录，不回显原始请求 URL。发送成功冷却 30 分钟、失败冷却 15 分钟；持久化在 `alert_sent`，失败/成功均保留冷却，避免每分钟重试 (5 秒/条串行)。同轮最多 4 个并发请求、每条 2 秒超时。
+
 > 操作日志支持按结果（成功 / 失败）筛选，并可把当前筛选结果导出为 CSV；设备页支持把当前筛选结果导出为 CSV（均 UTF-8 BOM，Excel 可直接打开）。
 
 ## 数据库主要表
@@ -212,9 +236,10 @@ settings.device_base（全局默认，/templates 页底部「全局默认」保�
 | `groups` `templates` | 分组（含默认模板）、配置模板 |
 | `settings` | 注册密钥 `register_key`、下载码 `dl_key`、全局默认 `device_base` |
 | `device_cfg` | 单设备覆盖配置 |
+| `config_history` | 模板 / 全局默认配置快照（`kind`、`ref_id`、`name`、`json`、`actor`、`ts`，每种保留最近 50 条）；`/config-history` 查最近 200 条 |
 | `device_history` | 每次上报的 CPU/内存/存储/温度/电量/rx/tx 快照（保留 7 天，设备详情画近 24h 趋势；`devices.bitrate_kbps` 记录最近上报码率） |
 | `alert_ack` | 告警确认 / 静默：`(device_id, kind)` 主键 + `acked_by` + `until`；`until > now` 期间该告警从「需关注」与 Webhook 排除 |
-| `alert_sent` | 告警 Webhook 冷却去重：`(device_id, kind)` 主键 + `sent_at`（同设备+类型 30 分钟冷却；持久化，重启不重复推送） |
+| `alert_sent` | 告警 Webhook 冷却去重：`(device_id, kind)` 主键 + `sent_at`（成功 30 分钟、失败 15 分钟冷却；持久化，重启不重复推送）。后台每轮最多 4 并发、单条超时 2 秒；30 条离线告警不按串行 5 秒阻塞 |
 
 ## 备注
 

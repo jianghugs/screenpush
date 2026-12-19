@@ -29,7 +29,7 @@
 |---|---|
 | `list_fleet_devices` | 列 fleet 设备（`device_id` / `name` / `note` / `approved` 至少保证；可 `query` / `only_approved`）。`name` 是设备页手填的设备名（≤32），`note` 是备注（≤120）。只读 |
 | `fill_adb_serials` | 按调用方显式传入的 `items`（`[{device_id, adb_serial}]`）和/或 `mapping`（`{"<device_id>": "<adb_serial>"}`）填写设备 `name`（设备页的「ADB 序列号」字段，≤32 字符）。至少给 `items` / `mapping` 之一；`dry_run` 默认 false（只预览不写）；`overwrite` 默认 false（默认不覆盖已有不同名）；`additionalProperties: false`。不读 ADB 缓存、不运行 adb，绝不从 APK serial / Android ID 推断；只写 approved 设备；写后重读 fleet 列表验证 `after_name` |
-| `set_device_note` | 只修改设备备注 `note`（≤120 字符、拒绝控制字符、不截断；空字符串清空）；`device_id` / `note` / `expected_note` 必须为字符串（类型检查）；`expected_note` 是原子旧值守卫（`UPDATE ... WHERE COALESCE(note,'')=?`），不一致返回结构化冲突（`ok:false`、`error:"note changed"`、`before_note`/`after_note`/`current_note` = 当前值），不写库。只操作 approved 设备；返回 `before_note`、`after_note`（并保留 `note`/`changed`/`device_id`）；bump cfg_version + 审计 |
+| `set_device_note` | 只修改设备备注 `note`（≤120 字符、拒绝控制字符、不截断；空字符串清空）；`device_id` / `note` / `expected_note` 必须为字符串（类型检查）；`expected_note` 是原子旧值守卫（`UPDATE ... WHERE COALESCE(note,'')=?`），不一致返回结构化冲突（`ok:false`、`error:"note changed"`、`before_note`/`after_note`/`current_note` = 当前值），不写库。只操作 approved 设备；返回 `before_note`、`after_note`（并保留 `note`/`changed`/`device_id`）；写审计，**不 bump cfg_version**（备注不是下发配置） |
 
 ### `fill_adb_serials` 参数与返回
 
@@ -62,4 +62,5 @@
 - 鉴权失败 per-IP 限速（15 分钟 20 次后 429 + `Retry-After`）并写审计；401 带 `WWW-Authenticate: Bearer`；JSON-RPC batch 最多 20 条；写工具另有 per-IP 节流
 - `GET /api/v1/mcp/ping`、`GET /api/v1/mcp/devices`
 - `POST /api/v1/mcp/devices/note` — `{device_id,note,expected_note?}`，不匹配 409；空字符串清空备注；返回带 `before_note`/`after_note`（成功 / unchanged / 409 均带）
+- 备注写入不改 `cfg_version` / 配置待生效；`name` 修改仍 bump 版本。当前 MCP 仅 3 个工具；已移除的 ADB 缓存 / 桥接不提供，显式 `fill_adb_serials` 映射及 `items` 为写入依据。
 - `POST /api/v1/mcp/devices/name` — `{device_id,name,expected_name?}`，写设备名（≤32 字符，不依赖任何缓存）；不匹配 409；返回带 `before_name`/`after_name`（兼容旧字段）。`fill_adb_serials` 的逐项写入走这个接口
