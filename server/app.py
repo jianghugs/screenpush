@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """手机集群看板 · 登录与权限服务（仅标准库）"""
-import atexit, base64, hashlib, hmac, html, ipaddress, json, os, queue, re, secrets, shutil, sqlite3, sys, threading, time, urllib.request
+import atexit, base64, hashlib, hmac, html, http.client, ipaddress, json, os, queue, re, secrets, shutil, socket, sqlite3, sys, threading, time, urllib.error, urllib.request
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, quote, urlencode
@@ -345,6 +345,8 @@ _TREND_CACHE_MAX = 8
 _LAST_BACKUP = [0]
 _BACKUP_LOCK = threading.Lock()   # _LAST_BACKUP 的判断/占位/成功时间都在这把锁内
 _BACKUP_BUSY = [False]
+_BACKUP_PUBLISH_LOCK = threading.RLock()
+_BACKUP_PRUNE_LOCK = _BACKUP_PUBLISH_LOCK
 _MAINT_STARTED = {"on": False}
 _MAINT_TLOCK = threading.Lock()
 _MAINT_STATE = {"last": 0, "ticks": 0}
@@ -617,7 +619,7 @@ def now():
 ONLINE_WIN_DEFAULT = 1800
 
 def _is_live(last_seen, online_win, tnow=None):
-    """在线判定唯一口径：last_seen 距今 < 该设备生效的 online_win（缺省 1800 秒）。"""
+    """已认证设备的活动窗口；调用方必须排除未批准/已吊销（_device_online）。"""
     if not last_seen:
         return False
     try:
@@ -629,6 +631,79 @@ def _is_live(last_seen, online_win, tnow=None):
     if tnow is None:
         tnow = now()
     return (tnow - last_seen) < w
+
+
+def _device_online(approved, last_seen, online_win, tnow=None):
+    """在线唯一口径：批准状态 + 活动窗口；待认证/已吊销的最后上报不是在线。"""
+    return bool(approved) and _is_live(last_seen, online_win, tnow)
+
+
+def _revoke_runtime(did):
+    """批准被清除时清掉可能触发告警的运行态，保留设备名/备注/配置版本。"""
+    qx("UPDATE devices SET cpu=NULL, mem=NULL, disk=NULL, temp=NULL, battery=NULL, rx=NULL, "
+       "tx=NULL, uptime_s=NULL, bitrate_kbps=NULL WHERE device_id=? AND approved=0", (did,))
+    qx("DELETE FROM alert_ack WHERE device_id=?", (did,))
+
+
+def _heartbeat_tx(did, fields, hb_values, ack_aliases, report_t):
+    """设备上报：指标/心跳字段与回执在同一事务；若已被吊销，不把指标写回为已认证活动。"""
+    if len(hb_values) != fields.count("?"):
+        return "invalid"
+    vals_tail = tuple(hb_values) + (did,)
+    ack = None
+    try:
+        vals = []
+        for raw in ack_aliases:
+            if raw is None or isinstance(raw, bool):
+                vals.append(None)
+                continue
+            if isinstance(raw, str):
+                if not re.fullmatch(r"[0-9]+", raw.strip()) or len(raw.strip()) > 10:
+                    vals = None
+                    break
+                raw = int(raw.strip())
+            if not isinstance(raw, (int, float)):
+                vals = None
+                break
+            val = int(raw)
+            if (isinstance(raw, float) and (raw != val or not (0 <= raw <= 10 ** 9))) or val < 0 or val > 10 ** 9:
+                vals = None
+                break
+            vals.append(val)
+        if vals:
+            ack = vals[0] if vals[0] is not None else vals[1]
+    except (ValueError, OverflowError, TypeError):
+        ack = None
+    try:
+        con = sqlite3.connect(DB, timeout=15)
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute("SELECT approved, COALESCE(cfg_version,0), COALESCE(cfg_applied_version,0) "
+                              "FROM devices WHERE device_id=? AND approved=1", (did,)).fetchone()
+            if not row:
+                con.rollback()
+                return "revoked"
+            n, cur_ver, applied = row
+            update_ack = bool(ack is not None and ack > 0 and ack <= cur_ver and ack > applied)
+            if update_ack:
+                vals_tail = tuple(vals_tail)
+                n = con.execute(
+                    "UPDATE devices SET " + fields + ", cfg_applied_version=MAX(COALESCE(cfg_applied_version,0),?), "
+                    "cfg_acked_at=MAX(COALESCE(cfg_acked_at,0),?) WHERE device_id=? AND approved=1 "
+                    "AND COALESCE(cfg_version,0)>=?",
+                    vals_tail[1:] + (ack, int(report_t), did, ack)).rowcount
+            else:
+                n = con.execute("UPDATE devices SET " + fields + " WHERE device_id=? AND approved=1", vals_tail).rowcount
+            con.commit()
+            return "ok" if (n == 1 and update_ack) else "rejected"
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+    except Exception:
+        return "revoked"
+
 
 def cfg_pending_sql(alias="d"):
     """配置待生效统一口径（设备页筛选/计数/CSV/详情/确认/下发回执通用）。
@@ -1189,10 +1264,30 @@ def _mcp_empty_counts():
 def _mcp_count_actions(items):
     counts = _mcp_empty_counts()
     for x in items or []:
-        k = x.get("action") or ""
+        k = x.get("result") or ""
         if k:
             counts[k] = counts.get(k, 0) + 1
     return counts
+
+
+def _mcp_merge_config(bridge):
+    """只加载声明过的 MCP 纯业务函数；不将 stdio 配置、凭证或工具注册表并入服务端。"""
+    bridge_path = os.path.join(os.path.dirname(ROOT), "mcp", "fleet_adb_mcp.py")
+    if not os.path.isfile(bridge_path):
+        set_device_name(bridge_path)
+        return None
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_fleet_mcp_business", bridge_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    for name in ("_fill_adb_serials", "_mcp_list_fleet_devices"):
+        globals()[name] = getattr(mod, name)
+    for name in ("_write_device_name", "_set_device_name"):
+        globals()[name] = getattr(mod, name)
+    return mod
+
+
+_MCP_BUSINESS = _mcp_merge_config(True)
 
 
 def _mcp_protocol_pick(v):
@@ -1210,12 +1305,12 @@ MCP_RPC_TOOLS = [
                         "(plus model, online, app version). device_id is the APK Android ID (apk_device_id); "
                         "`name` is the device name entered manually on the Web device page (max 32 chars); "
                         "`note` max 120 chars. Supports query (case-insensitive substring over "
-                        "device_id/name/note/model) and only_approved."),
+                        "device_id/name/note/model) and only_approved. Pending/revoked devices never count as online."),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "optional case-insensitive substring filter"},
-                "only_approved": {"type": "boolean", "description": "only approved devices"},
+                "only_approved": {"type": "boolean", "description": "only approved devices; only those devices can be online"},
             },
             "additionalProperties": False,
         },
@@ -1240,9 +1335,10 @@ MCP_RPC_TOOLS = [
                         "COALESCE(name,'')=? AND approved=1), write an audit row, then re-read the fleet list "
                         "and report the actual name in after_name (mismatch -> result failed, reason "
                         "verify_failed). Items are sorted by device_id and deduplicated. Returns ok, dry_run, "
-                        "overwrite, changed, applied, failed, counts (already/fill/conflict/not_approved/"
-                        "not_found/invalid), items (device_id, adb_serial, before_name, after_name, action, "
-                        "reason, result)."),
+                        "overwrite, changed, applied, failed, counts (final results: updated/unchanged/failed/"
+                        "conflict/not_approved/not_found/invalid; dry_run: would_fill/would_overwrite; all keys "
+                        "always present), items (device_id, adb_serial, before_name, after_name, plan_action, "
+                        "action (plan category), reason, result). counts and applied/failed always match final items."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1638,6 +1734,7 @@ def init_db():
         "ALTER TABLE alert_sent ADD COLUMN last_ok_at INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE alert_sent ADD COLUMN last_err TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE alert_sent ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE alert_sent ADD COLUMN lease_id TEXT NOT NULL DEFAULT ''",
     ):
         try:
             con.execute(ddl)
@@ -1654,8 +1751,8 @@ def init_db():
         con.commit()
     except Exception:
         pass
-    # 配置回执触发器：任何 cfg_version 变化的 UPDATE 都把已应用回执作废（cfg_applied_version 仅由 /api/v1/report 按实回传更新），
-    # 同时刷新 cfg_changed_at；引入触发器不改旧行为（cfg_changed_at 由同一语句写入，兼容旧库）。
+    # 迁移不再改写已应用版本/回执时间：已应用版本单调，旧回执不能清掉新版本待生效。
+    # cfg_changed_at 由 cfg_version 触发器维护。
     try:
         con.execute("CREATE TRIGGER IF NOT EXISTS trg_devices_cfg_ack_v2 AFTER UPDATE OF cfg_version ON devices "
                     "WHEN NEW.cfg_version IS NOT OLD.cfg_version BEGIN "
@@ -1910,7 +2007,7 @@ def _alert_scan(tnow=None, include_acked=False, group_id=0):
                                "src_cpu_limit": "全局默认", "src_temp_limit": "全局默认",
                                "src_battery_stop": "全局默认"}
         reasons = []
-        live = _is_live(r["last_seen"], r["online_win"], tnow)
+        live = _device_online(r["approved"], r["last_seen"], r["online_win"], tnow)
         if live:
             if r["cpu"] is not None and r["cpu"] >= lr["cpu_limit"]:
                 reasons.append({"kind": "cpu", "severity": "warn", "value": r["cpu"], "threshold": lr["cpu_limit"],
@@ -1959,8 +2056,92 @@ def _alert_scan(tnow=None, include_acked=False, group_id=0):
 
 
 # ---------- 告警 Webhook ----------
+_WEBHOOK_DNS_LOCK = threading.Lock()
+_WEBHOOK_DNS_CACHE = {}
+_WEBHOOK_DNS_TTL = 30
+
+
+def _webhook_url_invalid():
+    return "告警 Webhook 地址不合法：仅接受公网 http:// 或 https:// 地址（不允许凭据或本机/内网目标）"
+
+
+def _webhook_host_is_public(host, port, schemes):
+    """解析当前目标后只允许公网地址；直接给 IP 时不查询 DNS。失败不缓存。"""
+    h = str(host or "").lower()
+    if h.endswith("."):
+        h = h[:-1]
+    if not h:
+        return False
+    try:
+        ip = ipaddress.ip_address(h)
+        ips = [ip]
+    except ValueError:
+        if not h.isascii():
+            try:
+                ips = [ipaddress.ip_address(a) for a in socket.getaddrinfo(h, port, type=socket.SOCK_STREAM)]
+            except (OSError, ValueError):
+                return False
+        else:
+            ips = []
+    def allowed(addr):
+        mapped = getattr(addr, "ipv4_mapped", None) if getattr(addr, "version", 0) == 6 else None
+        for target in (addr, mapped):
+            if target is not None and (
+                    not target.is_global or target.is_private or target.is_loopback or target.is_link_local
+                    or target.is_multicast or target.is_unspecified or target.is_reserved):
+                return False
+        return True
+    if ips:
+        return all(allowed(a) for a in ips)
+    key = (h, port)
+    now_mono = time.monotonic()
+    with _WEBHOOK_DNS_LOCK:
+        cached = _WEBHOOK_DNS_CACHE.get(key)
+    if cached and cached[0] > now_mono:
+        return cached[1]
+    try:
+        ips = [ipaddress.ip_address(a) for a in dict.fromkeys(
+            item[4][0] for item in socket.getaddrinfo(h, port, type=socket.SOCK_STREAM))]
+    except (OSError, ValueError):
+        return False
+    ok = bool(ips) and all(allowed(a) for a in ips)
+    if ok:
+        with _WEBHOOK_DNS_LOCK:
+            if len(_WEBHOOK_DNS_CACHE) >= 128:
+                _WEBHOOK_DNS_CACHE.clear()
+            _WEBHOOK_DNS_CACHE[key] = (now_mono + _WEBHOOK_DNS_TTL, True)
+    return ok
+
+
+def _webhook_connect_target(url):
+    """返回 (解析协议, 主机头, 端口, 路径, [(地址族, IP), ...])；直连时只使用这里选出的地址。"""
+    h = str(url or "").lower()
+    pu = urlparse(h)
+    if pu.scheme not in ("http", "https") or not pu.hostname:
+        return None
+    host = pu.hostname
+    port = pu.port or (443 if pu.scheme == "https" else 80)
+    if not _webhook_host_is_public(host, port, (pu.scheme,)):
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        addrs = list(dict.fromkeys((item[0], item[4][0].split("%")[0]) for item in infos))
+        if not addrs or not _webhook_host_is_public(host, port, (pu.scheme,)):
+            return None
+    else:
+        addrs = [((socket.AF_INET6 if ip.version == 6 else socket.AF_INET), str(ip))]
+    for family, addr in addrs:
+        if family not in (socket.AF_INET, socket.AF_INET6):
+            return None
+        if not _webhook_host_is_public(addr, port, (pu.scheme,)):
+            return None
+    return pu.scheme, host, port, (pu.path or "/") + (("?" + pu.query) if pu.query else ""), addrs
+
+
 def _webhook_url_valid(url):
-    """空串=关闭；否则只接受 http/https（带主机名、无凭据/控制字符/空白），最长 500。非法返回 None。"""
+    """空串=关闭；保存/测试/重启读取/后台发送共用。仅公网 DNS 目标，拒绝凭据、控制字符和模糊 IP 写法。"""
     u = (url or "").strip()
     if not u:
         return ""
@@ -1973,6 +2154,27 @@ def _webhook_url_valid(url):
     if pu.scheme not in ("http", "https") or not pu.hostname:
         return None
     if pu.username or pu.password:
+        return None
+    if "\\" in u or "@" in pu.netloc or any(c.isspace() for c in u):
+        return None
+    try:
+        port = pu.port or (443 if pu.scheme == "https" else 80)
+    except ValueError:
+        return None
+    # 模糊/不符合 RFC 的数字主机名（2130706433、0x7f000001 等）不作为本地例外放行。
+    if any(ord(c) > 127 for c in pu.hostname) or "。" in pu.hostname:
+        return None
+    try:
+        ips = [ipaddress.ip_address(pu.hostname)]
+    except ValueError:
+        if not re.fullmatch(r"[a-z0-9.-]+", pu.hostname):
+            return None
+        try:
+            if all(c in "0123456789." for c in pu.hostname):
+                return None
+        except Exception:
+            return None
+    if not _webhook_host_is_public(pu.hostname, port, (pu.scheme,)):
         return None
     return u
 
@@ -1995,44 +2197,62 @@ def _alert_webhook_body(url, payload, text):
     return payload
 
 def _alert_webhook_post(url, body, timeout=5):
-    """POST 一段 JSON；返回 (ok, err)。不抛异常（调用方为后台线程 / 请求线程，失败只记日志）。"""
+    """固定已校验 IP 直连（不走环境代理、不自动重定向）；返回 (ok, err)，异常不回显目标或凭据。"""
+    conn = None
     try:
-        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            url, data=data, method="POST",
-            headers={"Content-Type": "application/json; charset=utf-8",
-                     "User-Agent": "fleet-web-alert/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            st = int(getattr(resp, "status", 0) or 0)
-            if not (200 <= st < 300):
-                return False, "http %s" % st
-            raw = b""
+        checked = _webhook_url_valid(url)
+        if not checked:
+            return False, "目标地址不在允许范围"
+        pu = urlparse(checked)
+        host = pu.hostname
+        port = pu.port or (443 if pu.scheme == "https" else 80)
+        # connect 时使用重新解析得到、已检查的 IP，避免把另一次 DNS 查询留给 HTTP 库。
+        target = _webhook_connect_target(checked)
+        if not target:
+            return False, "目标地址不在允许范围"
+        scheme, host, port, path, addrs = target
+        ip, connect_ip = addrs[0]
+        conn_cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        conn = conn_cls(host, port, timeout=timeout)
+        conn._create_connection = lambda _target, timeout=None, source_address=None: socket.create_connection(
+            (connect_ip, port), timeout=timeout, source_address=source_address)
+        host_header = host if ip != socket.AF_INET6 else "[" + host + "]"
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        conn.request("POST", path, body=payload, headers={
+            "Host": host_header + (":%d" % port if port != (443 if scheme == "https" else 80) else ""),
+            "Content-Type": "application/json; charset=utf-8", "User-Agent": "fleet-web-alert/1.0"})
+        resp = conn.getresponse()
+        st = int(resp.status or 0)
+        if 300 <= st < 400:
+            return False, "不支持自动重定向"
+        if not (200 <= st < 300):
+            return False, "http %s" % st
+        raw = resp.read(8192)
+        if raw.lstrip()[:1] == b"{":
             try:
-                raw = resp.read(8192) or b""
+                j = json.loads(raw.decode("utf-8", "replace"))
             except Exception:
-                raw = b""
-            if raw.lstrip()[:1] == b"{":
-                try:
-                    j = json.loads(raw.decode("utf-8", "replace"))
-                except Exception:
-                    j = None
-                if isinstance(j, dict):
-                    code = j.get("errcode")
-                    if code not in (None, 0, "0"):
-                        # 企业微信 / 钉钉机器人 HTTP 200 但业务失败：只保留 code + 清洗后的短 errmsg，不含 URL/token
-                        msg = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"']+", "(url)", str(j.get("errmsg") or ""))
-                        msg = re.sub(r"[\x00-\x1f\x7f]+", " ", msg)[:80]
-                        return False, ("errcode %s: %s" % (str(code)[:16], msg)).strip(": ")
-                    if j.get("errmsg") not in (None, "") and j.get("success") is False:
-                        return False, "api rejected"
+                j = None
+            if isinstance(j, dict):
+                code = j.get("errcode")
+                if code not in (None, 0, "0"):
+                    # 企业微信 / 钉钉机器人 HTTP 200 但业务失败：只留 code + 清洗后的短 errmsg。
+                    msg = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"']+", "(url)", str(j.get("errmsg") or ""))
+                    msg = re.sub(r"[\x00-\x1f\x7f]+", " ", msg)[:80]
+                    return False, ("errcode %s: %s" % (str(code)[:16], msg)).strip(": ")
+                if j.get("errmsg") not in (None, "") and j.get("success") is False:
+                    return False, "api rejected"
         return True, ""
-    except urllib.error.HTTPError as e:
-        return False, "http %s" % (getattr(e, "code", 0) or 0)
-    except Exception as e:
-        # 错误文案不回显完整请求 URL（可能含 token / key）
-        s = str(e) or e.__class__.__name__
-        s = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s]+", "(url)", s)
-        return False, s[:160]
+    except (OSError, TimeoutError, socket.timeout, http.client.HTTPException):
+        return False, "网络请求失败"
+    except Exception:
+        return False, "HTTP 请求失败"
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 # 告警 Webhook 状态机（alert_sent 一行一个 (device_id, kind)）：
@@ -2056,32 +2276,41 @@ def _alert_real_now(tnow):
 
 
 def _alert_claim(key, tstamp):
-    """原子认领 (device_id, kind)：只有到期且非 sending 的行才可被抢到；返回 bool。"""
+    """原子认领并颁发随机 fencing token；到期但仍在 sending 的租约也可换代。返回新 lease_id 或 None。"""
     did, kind = key
     t = int(tstamp)
+    lease_id = secrets.token_hex(16)
     try:
         nr = qx("UPDATE alert_sent SET status='sending', lease_until=?, next_attempt_at=?, "
-                "attempts=COALESCE(attempts,0)+1, updated_at=? WHERE device_id=? AND kind=? "
+                "attempts=COALESCE(attempts,0)+1, lease_id=?, updated_at=? WHERE device_id=? AND kind=? "
                 "AND COALESCE(next_attempt_at,0)<=? AND (COALESCE(status,'ok')<>'sending' OR COALESCE(lease_until,0)<=?)",
-                (t + ALERT_WEBHOOK_LEASE, t + ALERT_WEBHOOK_LEASE, t, did, kind, t, t))
-        return nr == 1
+                (t + ALERT_WEBHOOK_LEASE, t + ALERT_WEBHOOK_LEASE, lease_id, t, did, kind, t, t))
+        return lease_id if nr == 1 else None
     except Exception:
         return False
 
 
-def _alert_finish(key, tstamp, ok, err=""):
-    """写入投递结果：成功 next=now+30m；失败 next=now+10m；清 lease。"""
+def _alert_finish(key, lease_id, tstamp, ok, err=""):
+    """只有仍持有未过期租约的 attempt 才结算；返回是否实际写入。"""
     did, kind = key
     t = int(tstamp)
     try:
-        if ok:
-            qx("UPDATE alert_sent SET status='ok', sent_at=?, last_ok_at=?, next_attempt_at=?, lease_until=0, "
-               "last_err='', updated_at=? WHERE device_id=? AND kind=?", (t, t, t + ALERT_COOLDOWN, t, did, kind))
+        real_t = _alert_real_now(t)
+        guard = " WHERE device_id=? AND kind=? AND status='sending' AND lease_id=? AND lease_until>?"
+        params = (did, kind, lease_id, real_t)
+        if not lease_id or t + ALERT_WEBHOOK_LEASE > _alert_real_now(t):
+            pass  # 结算时间已追过本轮租约 / 没有 fencing token；不写。
+        elif ok:
+            return qx("UPDATE alert_sent SET status='ok', sent_at=?, last_ok_at=?, next_attempt_at=?, lease_until=0, "
+                      "last_err='', updated_at=?" + guard,
+                      (real_t, real_t, real_t + ALERT_COOLDOWN, real_t) + params) == 1
         else:
-            qx("UPDATE alert_sent SET status='fail', next_attempt_at=?, lease_until=0, last_err=?, updated_at=? "
-               "WHERE device_id=? AND kind=?", (t + ALERT_WEBHOOK_FAIL_COOLDOWN, str(err or "")[:160], t, did, kind))
+            return qx("UPDATE alert_sent SET status='fail', next_attempt_at=?, lease_until=0, "
+                      "last_err=?, updated_at=?" + guard,
+                      (real_t + ALERT_WEBHOOK_FAIL_COOLDOWN, str(err or "")[:160], real_t) + params) == 1
+        return False
     except Exception:
-        pass
+        return False
 
 
 def alert_webhook_scan(tnow=None):
@@ -2134,27 +2363,28 @@ def alert_webhook_scan(tnow=None):
                    "VALUES(?,?,0,'fail',?,0,0,?)", (key[0], key[1], stamp, stamp))
         except Exception:
             pass
-        if _alert_claim(key, stamp):
-            claimed.append(job)
+        lease_id = _alert_claim(key, stamp)
+        if lease_id:
+            claimed.append(job + (lease_id,))
     if not claimed:
         return 0
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     def _deliver(job):
-        key, did, rs, body = job
+        key, did, rs, body, lease_id = job
         ok, err = _alert_webhook_post(url, body, timeout=min(2, ALERT_WEBHOOK_TIMEOUT))
-        return key, did, rs, ok, err
+        return key, lease_id, did, rs, ok, err
 
     n = 0
-    real_stamp = _alert_real_now(tnow)
     with ThreadPoolExecutor(max_workers=ALERT_WEBHOOK_WORKERS, thread_name_prefix="fleet-alert-http") as pool:
         futures = [pool.submit(_deliver, job) for job in claimed]
         for future in as_completed(futures):
             try:
-                key, did, rs, ok, err = future.result()
+                key, lease_id, did, rs, ok, err = future.result()
             except Exception:
                 continue
-            _alert_finish(key, real_stamp, ok, err)
+            if not _alert_finish(key, lease_id, _alert_real_now(tnow), ok, err):
+                continue  # 过期/已被重新认领：迟到结果不能改新 attempt 的冷却或审计。
             if ok:
                 n += 1
                 try:
@@ -2169,8 +2399,9 @@ def alert_webhook_scan(tnow=None):
                     pass
     try:
         # 清理用实际当前时间，而不是本轮 tnow
-        qx("DELETE FROM alert_sent WHERE COALESCE(next_attempt_at, sent_at)<? AND COALESCE(status,'ok')<>'sending'",
-           (_alert_real_now(tnow) - 7 * 86400,))
+        qx("DELETE FROM alert_sent WHERE COALESCE(next_attempt_at, sent_at)<? "
+           "AND (COALESCE(status,'ok')<>'sending' OR COALESCE(lease_until,0)<=?)",
+           (_alert_real_now(tnow) - 7 * 86400, _alert_real_now(tnow)))
     except Exception:
         pass
     return n
@@ -4225,7 +4456,10 @@ class H(BaseHTTPRequestHandler):
         # 关键词搜索（5 列 LIKE）通常命中大部分行：SQLite 走 ts 索引回表随机读 200k 行约 1.5s/条，
         # 反而比整表顺序扫描（约 80ms/条）慢 20 倍，故关键词筛选且跨度 ≥7 天时用 NOT INDEXED 全表扫描。
         # 结果筛选 fail（result NOT IN）默认规划器同样会选 ts 索引回表；强制走 (result, ts) 覆盖索引。
-        if kw and span_d >= 7:
+        # NOT INDEXED 只用于可寻址的普通列 COUNT / 聚合；不能在其上引用 ts / result / actor / action。
+        # 其余（含带 q、days>=7）仍交给规划器使用索引，日期分桶用短时间范围/覆盖索引。
+        _full_scan = bool(kw and span_d >= 7)
+        if _full_scan:
             _scan = "audit NOT INDEXED"
         elif resf == "fail" and not (act or who or kw):
             _scan = "audit INDEXED BY idx_audit_result_ts"
@@ -4233,73 +4467,90 @@ class H(BaseHTTPRequestHandler):
             _scan = "audit"
 
         def _audit_stats():
-            _not_indexed = _scan.endswith("NOT INDEXED")
-            _total = q("SELECT COUNT(*) c FROM " + _scan + " WHERE " + wsql, tuple(args), one=True)["c"]
-            _day_cnt = {}
-            for _r in q("SELECT strftime('%Y-%m-%d', ts, 'unixepoch', 'localtime') d, COUNT(*) c "
-                        "FROM " + _scan + " WHERE " + wsql + " GROUP BY d", tuple(args)):
-                _day_cnt[_r["d"]] = _r["c"]
+            _snapshot = now()
             _d1 = days_ago_ts(1)
-            _today = q("SELECT COUNT(*) c FROM " + _scan + " WHERE " + wsql + " AND ts>=?",
-                       tuple(args) + (_d1,), one=True)["c"]
-            _fails = q("SELECT COUNT(*) c FROM " + _scan + " WHERE " + wsql + " AND ts>=? AND result NOT IN ('成功','跳过')",
-                       tuple(args) + (_d1,), one=True)["c"]
-            # 成功条数：独立 COUNT 走覆盖索引，避免 SUM(CASE) 按 ts 索引回表随机读 200k 行
-            if resf == "ok":
-                _ok = _total
-            elif resf == "fail":
-                _ok = 0
-            elif _not_indexed:
-                _ok = q("SELECT COUNT(*) c FROM " + _scan + " WHERE " + wsql + " AND result='成功'",
-                        tuple(args), one=True)["c"]
-            elif act:
-                _ok = q("SELECT COUNT(*) c FROM audit INDEXED BY idx_audit_action_ts WHERE " + wsql
-                        + " AND result='成功'", tuple(args), one=True)["c"]
-            elif who:
-                _ok = q("SELECT COUNT(*) c FROM audit INDEXED BY idx_audit_actor_ts WHERE " + wsql
-                        + " AND result='成功'", tuple(args), one=True)["c"]
-            else:
-                _ok = q("SELECT COUNT(*) c FROM audit WHERE " + wsql + " AND result='成功'",
-                        tuple(args), one=True)["c"]
-            # 操作人 / 动作去重计数：走 (actor, ts, result) / (action, ts, result) 覆盖索引顺序扫描，
-            # 避免 SQLite 用 ts 索引回表 + 临时 B 树做 COUNT(DISTINCT)（200k 行约 1.4~2s/次）；
-            # actor/action 恰好被等值筛选时去重数就是 1（或 0）。
-            if who:
-                _nactors = 1 if _total else 0
-            elif _not_indexed:
-                _nactors = q("SELECT COUNT(DISTINCT actor) c FROM " + _scan + " WHERE " + wsql,
-                             tuple(args), one=True)["c"]
-            elif act:
-                _nactors = q("SELECT COUNT(DISTINCT actor) c FROM audit INDEXED BY idx_audit_action_ts WHERE "
-                             + wsql, tuple(args), one=True)["c"]
-            else:
-                _nactors = q("SELECT COUNT(DISTINCT actor) c FROM audit INDEXED BY idx_audit_actor_ts WHERE "
-                             + wsql, tuple(args), one=True)["c"]
-            if act:
-                _nactions = 1 if _total else 0
-            elif _not_indexed:
-                _nactions = q("SELECT COUNT(DISTINCT action) c FROM " + _scan + " WHERE " + wsql,
-                              tuple(args), one=True)["c"]
-            elif who:
-                _nactions = q("SELECT COUNT(DISTINCT action) c FROM audit INDEXED BY idx_audit_actor_ts WHERE "
-                              + wsql, tuple(args), one=True)["c"]
-            else:
-                _nactions = q("SELECT COUNT(DISTINCT action) c FROM audit INDEXED BY idx_audit_action_ts WHERE "
-                              + wsql, tuple(args), one=True)["c"]
+            # 单遍只读快照：行/日/今日/成功/失败/去重数取同一版本。NOT INDEXED 绑定只接触 COUNT(*)，
+            # ts/result/去重及列表等辅助查询均用有索引的真实表；日期桶用普通列表达式覆盖索引。
+            _stat_con = sqlite3.connect(DB, timeout=15)
+            try:
+                _stat_con.execute("PRAGMA query_only=ON")
+                _stat_con.execute("BEGIN DEFERRED")
+                _total = _stat_con.execute(
+                    "SELECT COUNT(*) c FROM " + _scan + " WHERE " + wsql, tuple(args)).fetchone()[0]
+                _dr = _stat_con.execute(
+                    "SELECT date(ts,'unixepoch','localtime') d, COUNT(*) c FROM audit INDEXED BY idx_audit_ts "
+                    "WHERE " + wsql + " AND ts>=? GROUP BY d", tuple(args) + (_d1 - 6 * 86400,)).fetchall()
+                _day_cnt = {r[0]: r[1] for r in _dr}
+                _tcnt = {r[0]: r[1] for r in _stat_con.execute(
+                    "SELECT date(ts,'unixepoch','localtime') d, COUNT(*) c FROM audit INDEXED BY idx_audit_ts "
+                    "WHERE " + wsql + " AND ts>=? GROUP BY d", tuple(args) + (_d1,))}
+                _today = _day_cnt.get(time.strftime("%Y-%m-%d", time.localtime(_d1)))
+                if _today is None:  # 跨日之间的极小边界：重新取一个一致快照内的今日数。
+                    _today = _stat_con.execute("SELECT COUNT(*) c FROM audit INDEXED BY idx_audit_ts WHERE " + wsql + " AND ts>=?",
+                                               tuple(args) + (_d1,)).fetchone()[0]
+                # 每读一个审计页都可能命中上次快照不存在的失败键，不能因 NOT IN 排除键而误报 0。
+                # 从按时间排序的今日结果集切完备区间（以非成功结果边界）再按索引精确计数，
+                # 避免把整日的在线高流量都搬进 Python。
+                _outcomes = []
+                _low = _d1
+                _last = None
+                _fails = 0
+                _pending = False
+                for _row in _stat_con.execute(
+                        "SELECT ts, result FROM audit INDEXED BY idx_audit_ts WHERE " + wsql
+                        + " AND ts>=? ORDER BY ts", tuple(args) + (_d1,)):
+                    outcome = _row[1]
+                    if outcome != _last:
+                        if _pending:
+                            _fails += _stat_con.execute(
+                                "SELECT COUNT(*) c FROM audit INDEXED BY idx_audit_result_ts WHERE "
+                                + wsql + " AND ts>=? AND ts<? AND result IS ?", tuple(args) + (_low, _row[0], _last)).fetchone()[0]
+                        _pending = outcome is not None and outcome not in ("成功", "跳过")
+                        _last, _low = outcome, _row[0]
+                if _pending:
+                    _fails += _stat_con.execute(
+                        "SELECT COUNT(*) c FROM audit INDEXED BY idx_audit_result_ts WHERE "
+                        + wsql + " AND ts>=? AND result IS ?", tuple(args) + (_low, _last)).fetchone()[0]
+                _actor_idx, _action_idx = "idx_audit_ts", "idx_audit_ts"
+                if who:
+                    _nactors = 1 if _total else 0
+                    _actor_idx = "idx_audit_actor_ts"
+                elif act:
+                    _actor_idx = "idx_audit_action_ts"
+                if act:
+                    _nactions = 1 if _total else 0
+                    _action_idx = "idx_audit_action_ts"
+                elif who:
+                    _action_idx = "idx_audit_actor_ts"
+                if not who:
+                    _nactors = _stat_con.execute(
+                        "SELECT COUNT(DISTINCT actor) c FROM audit INDEXED BY " + _actor_idx + " WHERE " + wsql,
+                        tuple(args)).fetchone()[0]
+                if not act:
+                    _nactions = _stat_con.execute(
+                        "SELECT COUNT(DISTINCT action) c FROM audit INDEXED BY " + _action_idx + " WHERE " + wsql,
+                        tuple(args)).fetchone()[0]
+                if resf == "ok":
+                    _ok = _total
+                elif resf == "fail":
+                    _ok = 0
+                else:
+                    _res_idx = ("idx_audit_action_ts" if act else "idx_audit_actor_ts" if who
+                                else "idx_audit_result_ts" if not _full_scan else "idx_audit_ts")
+                    _ok = _stat_con.execute(
+                        "SELECT COUNT(*) c FROM audit INDEXED BY " + _res_idx + " WHERE " + wsql + " AND result='成功'",
+                        tuple(args)).fetchone()[0]
+                _actions = [r[0] for r in _stat_con.execute(
+                    "SELECT DISTINCT action FROM audit INDEXED BY idx_audit_action_ts "
+                    "WHERE ts>=? AND action IS NOT NULL AND action<>'' ORDER BY action", (_snapshot - span_d * 86400,))]
+                _actors = [r[0] for r in _stat_con.execute(
+                    "SELECT DISTINCT actor FROM audit INDEXED BY idx_audit_actor_ts "
+                    "WHERE ts>=? AND actor IS NOT NULL AND actor<>'' ORDER BY actor", (_snapshot - span_d * 86400,))]
+            finally:
+                _stat_con.close()
             _agg = {"a": _nactors, "k": _nactions, "s": _ok}
-            _lt0 = time.localtime(now_t)
+            _lt0 = time.localtime(_snapshot)
             _day0 = int(time.mktime((_lt0.tm_year, _lt0.tm_mon, _lt0.tm_mday, 0, 0, 0, 0, 0, -1)))
-            _tcnt = {}
-            for _r in q("SELECT strftime('%Y-%m-%d', ts, 'unixepoch', 'localtime') d, COUNT(*) c"
-                        " FROM " + _scan + " WHERE " + wsql + " AND ts>=? GROUP BY d",
-                        tuple(args) + (_day0 - 6 * 86400,)):
-                _tcnt[_r["d"]] = _r["c"]
-            _actions = [r["action"] for r in q(
-                "SELECT DISTINCT action FROM audit WHERE ts>=? AND action IS NOT NULL AND action<>'' ORDER BY action",
-                (days_ago_ts(span_d),))]
-            _actors = [r["actor"] for r in q(
-                "SELECT DISTINCT actor FROM audit WHERE ts>=? AND actor IS NOT NULL AND actor<>'' ORDER BY actor",
-                (days_ago_ts(span_d),))]
             return {"total": _total, "day_cnt": _day_cnt, "today": _today, "fails": _fails,
                     "agg": _agg, "day0": _day0, "tcnt": _tcnt, "actions": _actions, "actors": _actors}
 
@@ -4852,7 +5103,7 @@ class H(BaseHTTPRequestHandler):
                 "model": r["model"] or "",
                 "approved": bool(r["approved"]),
                 "state": r["state"] or "",
-                "online": bool(_is_live(r["last_seen"], r["online_win"])),
+                "online": _device_online(r["approved"], r["last_seen"], r["online_win"]),
                 "last_seen": r["last_seen"] or 0,
                 "app_ver": r["app_ver"] or "",
                 "app_ver_code": r["app_ver_code"] or 0,
@@ -4868,227 +5119,14 @@ class H(BaseHTTPRequestHandler):
     # ---- 公网 Streamable HTTP MCP（/mcp-rpc）：工具在服务端实现 ----
 
     def mcp_tool_list_fleet_devices(self, args):
-        args = args if isinstance(args, dict) else {}
-        devs = self._fleet_device_rows()
-        qs = str(args.get("query") or "").strip().lower()
-        if qs:
-            devs = [x for x in devs if any(qs in str(x.get(k) or "").lower()
-                                           for k in ("device_id", "name", "note", "model"))]
-        if _arg_bool(args.get("only_approved")):
-            devs = [x for x in devs if x.get("approved")]
-        return {"ok": True, "count": len(devs), "devices": devs}
+        return _mcp_list_fleet_devices(args, self._fleet_device_rows())
 
     def mcp_tool_fill_adb_serials(self, args):
-        """按调用方显式提供的 device_id -> adb_serial 映射填写 devices.name。
-
-        服务端没有 ADB 缓存、不运行 adb、不读 APK serial/androidId 推断；
-        adb_serial 只来自本次调用的 items / mapping。
-        同一 device_id 相同 serial 去重；不同 serial 直接拒绝整次调用（ok:false）。
-        """
-        args = args if isinstance(args, dict) else {}
-        dry_run = _arg_bool(args.get("dry_run"))
-        overwrite = _arg_bool(args.get("overwrite"))
-
-        def _err(msg):
-            return {"ok": False, "error": msg, "dry_run": dry_run, "overwrite": overwrite,
-                    "changed": 0, "applied": 0, "failed": 0,
-                    "counts": _mcp_empty_counts(), "items": []}
-
-        extra = sorted(k for k in args if k not in ("items", "mapping", "dry_run", "overwrite"))
-        if extra:
-            return _err("unknown argument(s): %s (allowed: items, mapping, dry_run, overwrite)"
-                        % ", ".join(extra))
-        raw_items = args.get("items")
-        raw_mapping = args.get("mapping")
-        if raw_items is None and raw_mapping is None:
-            return _err("items or mapping is required")
-        if raw_items is not None and not isinstance(raw_items, list):
-            return _err("invalid items: must be an array of {device_id, adb_serial} objects")
-        if raw_mapping is not None and not isinstance(raw_mapping, dict):
-            return _err("invalid mapping: must be an object {device_id: adb_serial}")
-
-        raw_pairs = []
-        for it in (raw_items or []):
-            if not isinstance(it, dict):
-                return _err("invalid items: every item must be an object {device_id, adb_serial}")
-            raw_pairs.append((it.get("device_id"), it.get("adb_serial")))
-        for k, v in (raw_mapping or {}).items():
-            raw_pairs.append((k, v))
-
-        # 合并 / 去重：相同 device_id 相同 adb_serial 只保留一条；不同则整次拒绝。
-        merged = {}
-        bad_items = []
-        for did_raw, ser_raw in raw_pairs:
-            if not isinstance(did_raw, str) or not did_raw.strip():
-                bad_items.append({
-                    "device_id": (did_raw if isinstance(did_raw, str) else str(did_raw or "")),
-                    "adb_serial": (ser_raw if isinstance(ser_raw, str) else ""),
-                    "before_name": "", "after_name": "", "action": "invalid",
-                    "reason": "invalid device_id", "result": "invalid",
-                })
-                continue
-            did = did_raw.strip()
-            if did in merged:
-                a = merged[did]
-                same = ((a.strip() == ser_raw.strip()) if isinstance(a, str) and isinstance(ser_raw, str)
-                        else (a == ser_raw))
-                if not same:
-                    return _err("conflicting adb_serial for device_id %s: the same device_id cannot map "
-                                "to two different adb_serial values (dedupe requires identical values)" % did)
-                continue
-            merged[did] = ser_raw
-
-        results = []
-        writable = []
-        for did in sorted(merged):
-            ser_raw = merged[did]
-            it = {
-                "device_id": did,
-                "adb_serial": ser_raw if isinstance(ser_raw, str) else "",
-                "before_name": "", "after_name": "",
-                "action": "invalid", "reason": "", "result": "invalid",
-            }
-            results.append(it)
-            if not re.fullmatch(r"[A-Za-z0-9._:-]{4,64}", did):
-                it["reason"] = "invalid device_id"
-                continue
-            if not isinstance(ser_raw, str):
-                it["reason"] = "invalid adb_serial: must be a string"
-                continue
-            if any(ord(ch) < 32 or ord(ch) == 127 for ch in ser_raw):
-                it["reason"] = "invalid adb_serial: control characters not allowed"
-                continue
-            nm = ser_raw.strip()
-            it["adb_serial"] = nm
-            if not nm:
-                it["reason"] = "invalid adb_serial: empty"
-                continue
-            if len(nm) > NAME_MAX:
-                it["reason"] = "invalid adb_serial: too long (%d chars, max %d); not truncated" % (len(nm), NAME_MAX)
-                continue
-            row = q("SELECT name, approved FROM devices WHERE device_id=?", (did,), one=True)
-            if not row:
-                it["action"] = "not_found"
-                it["reason"] = "device not found"
-                it["result"] = "not_found"
-                continue
-            cur = row["name"] or ""
-            it["before_name"] = cur
-            it["after_name"] = cur
-            if not row["approved"]:
-                it["action"] = "not_approved"
-                it["reason"] = "device not approved"
-                it["result"] = "not_approved"
-                continue
-            if cur == nm:
-                it["action"] = "already"
-                it["reason"] = "name already equals adb_serial"
-                it["result"] = "unchanged"
-                continue
-            if cur.strip() == "" or cur.strip() == did:
-                it["action"] = "fill"
-                it["reason"] = "name is empty" if cur.strip() == "" else "name equals device_id"
-                it["after_name"] = nm
-                if dry_run:
-                    it["result"] = "would_fill"
-                else:
-                    it["result"] = "queued"
-                    writable.append(it)
-                continue
-            it["action"] = "conflict"
-            it["overwritable"] = True
-            it["reason"] = "name differs from adb_serial (pass overwrite=true to replace)"
-            if overwrite:
-                it["after_name"] = nm
-                it["overwritten"] = False
-                if dry_run:
-                    it["result"] = "would_overwrite"
-                else:
-                    it["result"] = "queued"
-                    writable.append(it)
-            else:
-                it["result"] = "conflict"
-
-        results.extend(bad_items)
-        results.sort(key=lambda z: z.get("device_id") or "")
-
-        applied = 0
-        failed = 0
-        ip = client_ip(self)
-        if writable:
-            # 写节流：只对真写（非 dry_run 且至少有一项可写）计数；dry_run / 纯冲突不占额度。
-            wblocked, wretry = _mcp_write_hit(ip)
-            if wblocked:
-                return {"ok": False, "error": "write_rate_limited", "retry_after": wretry,
-                        "dry_run": dry_run, "overwrite": overwrite, "changed": 0, "applied": 0,
-                        "failed": 0, "counts": _mcp_count_actions(results), "items": []}
-            pending_verify = []
-            for it in writable:
-                did = it["device_id"]
-                nm = it["adb_serial"]
-                old = it["before_name"]
-                nr = qx("UPDATE devices SET name=?, cfg_version=cfg_version+1 "
-                        "WHERE device_id=? AND COALESCE(name,'')=? AND approved=1", (nm, did, old))
-                if nr:
-                    audit("mcp", "MCP 填写 ADB 序列号", target=did,
-                          detail="%s → %s" % (old or "(空)", nm), ip=ip)
-                    pending_verify.append(it)
-                else:
-                    row = q("SELECT name, approved FROM devices WHERE device_id=?", (did,), one=True)
-                    it["result"] = "failed"
-                    if not row:
-                        it["after_name"] = ""
-                        it["reason"] = "device not found since plan"
-                    elif not row["approved"]:
-                        it["after_name"] = row["name"] or ""
-                        it["reason"] = "device not approved since plan"
-                    else:
-                        it["current_name"] = row["name"] or ""
-                        it["after_name"] = it["current_name"]
-                        it["reason"] = ("name changed since plan: expected %r, now %r"
-                                        % (old, it["current_name"]))
-                    it["error"] = it["reason"]
-                    failed += 1
-            if pending_verify:
-                # 写入完成后重新读取 fleet 列表：after_name 以实际值为准，对不上记 failed。
-                fresh = {str(x.get("device_id") or ""): x for x in self._fleet_device_rows()}
-                for it in pending_verify:
-                    did = it["device_id"]
-                    actual = str((fresh.get(did) or {}).get("name") or "")
-                    it["after_name"] = actual
-                    if actual == it["adb_serial"]:
-                        it["result"] = "updated"
-                        if it["action"] == "conflict":
-                            it["overwritten"] = True
-                        applied += 1
-                    else:
-                        it["result"] = "failed"
-                        it["error"] = ("verify_failed: name after write is %r, expected %r"
-                                       % (actual, it["adb_serial"]))
-                        it["reason"] = it["error"]
-                        failed += 1
-
-        counts = _mcp_count_actions(results)
-        changed = applied
-        out = {"ok": True, "dry_run": dry_run, "overwrite": overwrite,
-               "changed": changed, "applied": applied, "failed": failed,
-               "counts": counts, "items": results}
-        if failed:
-            out["ok"] = False
-            out["error"] = "partial_failure" if applied else "all_failed"
-            out["message"] = "写入失败 %d 台（成功 %d 台）" % (failed, applied)
-        elif (not dry_run) and applied == 0 and counts.get("conflict"):
-            out["ok"] = False
-            out["error"] = "conflict"
-            out["message"] = ("没有写入任何设备：%d 台因设备名已是不同值而冲突"
-                              "（overwrite=true 可覆盖已有不同值）。" % counts.get("conflict"))
-        elif (not dry_run) and applied == 0 and counts.get("invalid"):
-            out["ok"] = False
-            out["error"] = "invalid_items"
-            out["message"] = "没有写入任何设备：%d 项输入非法（见 items[].reason）。" % counts.get("invalid")
-        elif dry_run:
-            out["message"] = "dry_run：只返回计划，未写入数据库。"
-        return out
+        owner = self
+        return _fill_adb_serials(args, self._fleet_device_rows(), client_ip(self),
+                                 lambda payload: _MCP_BUSINESS._write_device_name(owner, payload),
+                                 lambda payload: _MCP_BUSINESS._set_device_name(owner, payload),
+                                 lambda: self._fleet_device_rows())
 
     def mcp_tool_set_device_note(self, args):
         args = args if isinstance(args, dict) else {}
@@ -5299,66 +5337,7 @@ class H(BaseHTTPRequestHandler):
             return None
 
         if p == "/api/v1/mcp/devices/name":
-            if not self.mcp_authorized():
-                return
-            did_raw = data.get("device_id")
-            nm_raw = data.get("name")
-            if not isinstance(did_raw, str) or not isinstance(nm_raw, str):
-                return self.send_json(400, {"code": 400, "msg": "invalid device_id or name: must be strings"})
-            did = did_raw.strip()
-            nm = nm_raw.strip()
-            if not did or not re.fullmatch(r"[A-Za-z0-9._:-]{4,64}", did):
-                return self.send_json(400, {"code": 400, "msg": "invalid device_id"})
-            if not nm or len(nm) > NAME_MAX or any(ord(ch) < 32 for ch in nm):
-                return self.send_json(400, {"code": 400, "msg": "invalid name"})
-            exp_present = "expected_name" in data
-            expected = ""
-            if exp_present:
-                ev = data.get("expected_name")
-                if not isinstance(ev, str):
-                    return self.send_json(400, {"code": 400, "msg": "invalid expected_name: must be a string"})
-                expected = ev
-            row = q("SELECT name, approved FROM devices WHERE device_id=?", (did,), one=True)
-            if not row:
-                return self.send_json(404, {"code": 404, "msg": "device not found",
-                                            "before_name": "", "after_name": ""})
-            cur = row["name"] or ""
-            if not row["approved"]:
-                return self.send_json(409, {"code": 409, "msg": "device not approved",
-                                            "before_name": cur, "after_name": cur})
-            if exp_present and expected != cur:
-                return self.send_json(409, {"code": 409, "msg": "name changed", "current_name": cur,
-                                            "before_name": cur, "after_name": cur})
-            if cur == nm:
-                return self.send_json(200, {"code": 0, "changed": False, "device_id": did, "name": nm,
-                                            "before_name": cur, "after_name": cur})
-            wblocked, wretry = _mcp_write_hit(ip)
-            if wblocked:
-                return self.send_json(429, {"code": 429, "msg": "too many MCP writes",
-                                            "before_name": cur, "after_name": cur},
-                                      extra=[("Retry-After", str(wretry))])
-            # 原子 expected 守卫：旧值条件放进同一条 UPDATE；不传 expected 时保持普通 set 语义
-            if exp_present:
-                nr = qx("UPDATE devices SET name=?, cfg_version=cfg_version+1 "
-                        "WHERE device_id=? AND COALESCE(name,'')=? AND approved=1", (nm, did, expected))
-            else:
-                nr = qx("UPDATE devices SET name=?, cfg_version=cfg_version+1 "
-                        "WHERE device_id=? AND approved=1", (nm, did))
-            if not nr:
-                row2 = q("SELECT name, approved FROM devices WHERE device_id=?", (did,), one=True)
-                if not row2:
-                    return self.send_json(404, {"code": 404, "msg": "device not found",
-                                                "before_name": "", "after_name": ""})
-                cur2 = row2["name"] or ""
-                if not row2["approved"]:
-                    return self.send_json(409, {"code": 409, "msg": "device not approved",
-                                                "before_name": cur2, "after_name": cur2})
-                return self.send_json(409, {"code": 409, "msg": "name changed",
-                                            "current_name": cur2,
-                                            "before_name": cur2, "after_name": cur2})
-            audit("mcp", "MCP 填写 ADB 序列号", target=did, detail="%s → %s" % (cur or "(空)", nm), ip=ip)
-            return self.send_json(200, {"code": 0, "changed": True, "device_id": did, "name": nm,
-                                        "before_name": cur, "after_name": nm})
+            return _MCP_BUSINESS._set_device_name(self, data)
         if p == "/api/v1/mcp/devices/note":
             if not self.mcp_authorized():
                 return
@@ -5443,6 +5422,7 @@ class H(BaseHTTPRequestHandler):
             row = q("SELECT device_id, approved FROM devices WHERE device_id=?", (did,), one=True)
             was_approved = bool(row and row["approved"])
             if row:
+                _revoke_runtime(did)
                 if was_approved:
                     # 已认证设备用注册密钥重新注册：不能直接换走令牌，退回待认证由管理员重新批准
                     q("UPDATE devices SET model=?, android=?, token_hash=?, last_ip=?, approved=0, state='pending', last_seen=? WHERE device_id=?",
@@ -5499,17 +5479,21 @@ class H(BaseHTTPRequestHandler):
                 _rsec = 0
             _owin = max(1800, _rsec * 2 + 300) if _rsec > 0 else 1800
             _rep_ver = int(dev["cfg_version"] or 0)
-            if ack_ver is not None and int(ack_ver) > 0:
-                q("UPDATE devices SET model=?,android=?,cpu=?,mem=?,disk=?,temp=?,battery=?,rx=?,tx=?,uptime_s=?,state=?,region=?,last_seen=?,last_ip=?,bitrate_kbps=?,app_ver=?,app_ver_code=?,reconnect=?,adaptive=?,online_win=?,"
-                  "cfg_applied_version=?, cfg_acked_at=CASE WHEN ?<=COALESCE(cfg_version,0) THEN ? ELSE cfg_acked_at END WHERE device_id=?",
-                  (model_v, android_v, cpu_v, mem_v, disk_v, temp_v, bat_v, rx_v, tx_v, up_v,
-                   state_v, region_v, _report_t, ip, br_v,
-                   ver_v or "", ver_code_v, rec_v, ada_v, _owin, int(ack_ver), int(ack_ver), _report_t, dev["device_id"]))
-            else:
-                q("UPDATE devices SET model=?,android=?,cpu=?,mem=?,disk=?,temp=?,battery=?,rx=?,tx=?,uptime_s=?,state=?,region=?,last_seen=?,last_ip=?,bitrate_kbps=?,app_ver=?,app_ver_code=?,reconnect=?,adaptive=?,online_win=? WHERE device_id=?",
-                  (model_v, android_v, cpu_v, mem_v, disk_v, temp_v, bat_v, rx_v, tx_v, up_v,
-                   state_v, region_v, _report_t, ip, br_v,
-                   ver_v or "", ver_code_v, rec_v, ada_v, _owin, dev["device_id"]))
+            fields = ("model=?,android=?,cpu=?,mem=?,disk=?,temp=?,battery=?,rx=?,tx=?,uptime_s=?,"
+                      "state=?,region=?,last_seen=?,last_ip=?,bitrate_kbps=?,app_ver=?,app_ver_code=?,"
+                      "reconnect=?,adaptive=?,online_win=?")
+            hb_values = (model_v, android_v, cpu_v, mem_v, disk_v, temp_v, bat_v, rx_v, tx_v, up_v,
+                         state_v, region_v, _report_t, ip, br_v,
+                         ver_v or "", ver_code_v, rec_v, ada_v, _owin)
+            # These columns are NOT NULL in existing databases; optional/missing report input must not write NULL.
+            hb_values = (model_v or "", android_v or "", cpu_v, mem_v, disk_v, temp_v, bat_v, rx_v, tx_v, up_v,
+                         state_v or "", region_v or "", _report_t, ip or "", br_v,
+                         ver_v or "", ver_code_v, rec_v or 0, ada_v or 0, _owin)
+            hb_state = _heartbeat_tx(dev["device_id"], fields,
+                                     hb_values, (data.get("cfg_version"), data.get("applied_version")), _report_t)
+            if hb_state == "revoked":
+                return self.send_json(403, {"code": 403, "msg": "pending_approval"})
+            ack_ok = hb_state == "ok"
             # 指标历史（仅供设备详情页绘制近 24h 趋势）；每次上报记一条，保留 7 天
             try:
                 q("INSERT INTO device_history(device_id,ts,cpu,mem,disk,temp,battery,rx,tx) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -5518,7 +5502,8 @@ class H(BaseHTTPRequestHandler):
                 pass
             # 响应里带回 cfg_version（当前版本号）供新版 APK 在“已成功应用 config”后于下一次上报回传；
             # 旧 APK 忽略该字段，继续走服务端保守判定。
-            return self.send_json(200, {"code": 0, "ts": _report_t, "cfg_version": _rep_ver, "config": _cfg})
+            return self.send_json(200, {"code": 0, "ts": _report_t, "cfg_version": _rep_ver,
+                                        "config": _cfg, "cfg_ack_accepted": ack_ok})
         return self.send_json(404, {"code": 404, "msg": "not found"})
 
     def api_config(self):
@@ -5712,7 +5697,7 @@ class H(BaseHTTPRequestHandler):
         per = 50
 
         def _live(r):
-            return _is_live(r["last_seen"], r["online_win"], tnow)
+            return _device_online((r["approved"] if "approved" in r.keys() else 1), r["last_seen"], r["online_win"], tnow)
 
         def _txt(r, k):
             try:
@@ -6568,7 +6553,9 @@ class H(BaseHTTPRequestHandler):
         wh_ok = bool(_webhook_url_valid(wh_url))
         if "token" not in _dperms:
             wh_url = ""
-        if wh_ok:
+        if wh_url and not wh_ok:
+            wh_state = '<span class="qi warn"><i></i>已保存的 Webhook 目标当前不可用；后台不会发送</span>'
+        elif wh_ok:
             wh_state = '<span class="qi"><i></i>告警 Webhook 已启用</span>'
         else:
             wh_state = '<span class="qi off"><i></i>未配置告警 Webhook：告警只在本页「需关注」显示，不会推送</span>'
@@ -6591,6 +6578,9 @@ class H(BaseHTTPRequestHandler):
         else:
             wh_form = ""
             wh_hint = '<span class="wt-whh">仅管理员（token 权限）可修改。</span>'
+        if "token" in _dperms and wh_url and not wh_ok:
+            wh_form = wh_form.replace(' value="' + html.escape(wh_url, quote=True) + '"',
+                                      ' value="" placeholder="重新填写公网 http(s) 地址（原地址已隐藏）"', 1)
         alert_webhook_box = '<div class="wt-wh">%s%s%s</div>' % (wh_state, wh_form, wh_hint)
 
         body = tpl("dashboard.html", {
@@ -6608,7 +6598,7 @@ class H(BaseHTTPRequestHandler):
             "TREND_META": trend_meta, "TREND_CARDS": trend_cards,
             "DIST_CPU": dist_cpu, "DIST_MEM": dist_mem, "DIST_TEMP": dist_tmp, "DIST_ONLINE": dist_online,
             "GROUP_CARDS": group_cards, "GROUP_NOTE": group_note,
-            "WATCH_TITLE": "全部告警" if watch_all else "需关注",
+            "WATCH_TITLE": ("全部告警（仅已认证设备）" if watch_all else "需关注（仅已认证设备）"),
             "WATCH_INFO": watch_info, "WATCH_LIST": watch_html,
             "ALERT_WEBHOOK_BOX": alert_webhook_box,
             "G_CHIPS": "".join(chips),
@@ -6800,6 +6790,7 @@ class H(BaseHTTPRequestHandler):
             # 已吊销 = state='revoked' 或令牌已被清空：这类设备不能再批准，需设备重新注册后再批准
             revoked = (r["state"] or "") == "revoked" or r["token_hash"] is None
             age_s, age_t = ago(r["last_seen"])
+            _pend_state = ('最后上报 %s · 非在线' % age_s) if r["last_seen"] else "未曾上报"
             nm_v = html.escape((r["name"] or "").strip())
             nt_v = html.escape((r["note"] or "").strip())
             mm_v = html.escape(str(r["model"] or "")) or "—"
@@ -6852,7 +6843,7 @@ class H(BaseHTTPRequestHandler):
                 '<td class="c-env"><div class="mm" title="' + mm_v + '">' + mm_v + '</div>'
                 '<div class="sub" title="' + os_v + '">' + os_v + '</div></td>'
                 '<td class="mono ipc">' + ip_v + '</td>'
-                '<td class="num" title="' + age_t + '">' + age_s + '</td>'
+                '<td class="num" title="' + age_t + '">' + _pend_state + '</td>'
                 '<td class="ops"><div class="opsrow">'
                 + p_ops + '</div></td></tr>'
             )
@@ -6871,7 +6862,7 @@ class H(BaseHTTPRequestHandler):
             nm = (r["name"] or "").strip()
             nt = (r["note"] or "").strip()
             fid = "dg%d" % i
-            live = _is_live(r["last_seen"], r["online_win"])
+            live = _device_online(r["approved"], r["last_seen"], r["online_win"])
             _lr = _lims.get(r["device_id"]) or {"temp_limit": 45, "battery_stop": 20}
             age_s, age_t = ago(r["last_seen"])
             mm_v = html.escape(str(r["model"] or ""))
@@ -7811,7 +7802,7 @@ class H(BaseHTTPRequestHandler):
                 gcell = '<span title="%s">%s</span>' % (html.escape(d["gname"]), html.escape(d["gname"]))
             else:
                 gcell = '<span class="dim">未分组</span>'
-            live = _is_live(d["last_seen"], d["online_win"])
+            live = _device_online(d.get("approved", 1), d["last_seen"], d["online_win"])
             if d["last_seen"]:
                 sec = max(0, now() - d["last_seen"])
                 if sec < 60:
@@ -9517,7 +9508,7 @@ class H(BaseHTTPRequestHandler):
                         "WHERE device_id IN (%s)" % ",".join("?" * len(_ch)), tuple(_ch)):
                 if _cfg_pending_row(_r):
                     _cnt_pend += 1
-                    if not _is_live(_r["last_seen"], _r["online_win"], _tnow_d):
+                    if not _device_online(_(r["approved"] if "approved" in r.keys() else 1), _r["last_seen"], _r["online_win"], _tnow_d):
                         _cnt_pend_off += 1
         _cnt_line = "已下发 %d 台：待生效 %d（其中离线 %d）" % (len(_tgt), _cnt_pend, _cnt_pend_off)
         parts = []   # 页面提示（保持简短，会进重定向 URL）
@@ -9856,7 +9847,7 @@ class H(BaseHTTPRequestHandler):
         raw = (form.get("url") or [""])[0]
         url = _webhook_url_valid(raw)
         if url is None:
-            return self.redirect("/?err=" + quote("告警 Webhook 地址不合法：只接受 http:// 或 https:// URL（留空=关闭）"))
+            return self.redirect("/?err=" + quote(_webhook_url_invalid() + "；留空=关闭"))
         old = self.setting("alert_webhook") or ""
         db_set_setting("alert_webhook", url)
         audit(u["username"], "修改告警 Webhook", target="alert_webhook",
@@ -9870,11 +9861,12 @@ class H(BaseHTTPRequestHandler):
         ip = client_ip(self)
         url = _webhook_url_valid((form.get("url") or [""])[0])
         if url is None:
-            return self.redirect("/?err=" + quote("告警 Webhook 地址不合法：只接受 http:// 或 https:// URL"))
+            return self.redirect("/?err=" + quote(_webhook_url_invalid()))
         if not url:
             url = _webhook_url_valid(self.setting("alert_webhook") or "") or ""
         if not url:
-            return self.redirect("/?err=" + quote("请先填写并保存告警 Webhook 地址"))
+            return self.redirect("/?err=" + quote(
+                "请先填写并保存公网告警 Webhook 地址" if self.setting("alert_webhook") else "请先填写并保存告警 Webhook 地址"))
         ts = now()
         text = "【手机集群】告警 Webhook 测试消息 · " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
         payload = {"type": "fleet_alert_test", "message": text, "text": text,
@@ -9883,8 +9875,6 @@ class H(BaseHTTPRequestHandler):
         _http_fail = re.match(r"http ([45]\d\d)$", err or "")
         if _http_fail:
             err = "HTTP " + _http_fail.group(1)
-        elif err and ("://" in err or "urlopen error" in err or "<urlopen" in err):
-            err = "HTTP 请求失败（详见服务日志）"
         audit(u["username"], "测试告警 Webhook", target="alert_webhook",
               detail=("成功" if ok else ("失败：" + err)), result=("成功" if ok else "失败"), ip=ip)
         if ok:
@@ -10107,7 +10097,7 @@ class H(BaseHTTPRequestHandler):
         approved = bool(row["approved"])
         last_seen = _int(row["last_seen"]) or 0
         created = _int(row["created_at"]) or 0
-        live = _is_live(last_seen, row["online_win"], tnow)
+        live = _device_online(approved, last_seen, row["online_win"], tnow)
         status_pill = ('<span class="st on"><i class="dot"></i>在线</span>' if live
                        else '<span class="st off"><i class="dot"></i>离线</span>')
         auth_badge = ('<span class="pill ok">已认证</span>' if approved
@@ -11165,7 +11155,7 @@ class H(BaseHTTPRequestHandler):
                      "CPU%", "内存%", "存储%", "温度℃", "电量%", "状态",
                      "上次上报", "最后IP", "本间隔rx", "本间隔tx", "开机时长s", "配置状态"])
         for r in rows:
-            live = _is_live(r["last_seen"], r["online_win"])
+            live = _device_online(r["approved"], r["last_seen"], r["online_win"])
             last_seen = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["last_seen"])) if r["last_seen"] else ""
             wr.writerow([cell(x) for x in (
                 r["device_id"], (r["name"] or "").strip(), r["gname"] or "未分组", (r["note"] or "").strip(),
@@ -11303,23 +11293,64 @@ def client_ip(handler):
             return fwd[:64]
     return peer
 
-def backup_db(keep=7):
-    """启动时轻量备份 DB（sqlite3 backup API），只保留最近 keep 份；任何失败都不阻塞启动。"""
+def _prune_backup_files(bdir, name, keep):
+    """配合发布锁删除超过保留数的旧成品，刚发布的名字/硬链接永不删除。"""
+    with _BACKUP_PUBLISH_LOCK:
+        current_path = os.path.realpath(os.path.join(bdir, name))
+        current_st = os.stat(current_path, follow_symlinks=False)
+        folder_st = os.stat(bdir, follow_symlinks=False)
+        cur = []
+        for ent in os.scandir(bdir):
+            if not ent.is_file(follow_symlinks=False) or not re.fullmatch(r"fleet-\d{8}-\d{6}(?:-[0-9A-Za-z._-]+)?\.db", ent.name):
+                continue
+            if ent.name == name:
+                continue  # exact current published leaf must never be unlinked by concurrent cleanup
+            st = ent.stat(follow_symlinks=False)
+            cur.append((st.st_mtime_ns, ent.name))
+        cur.sort(key=lambda e: (e[0], e[1]), reverse=True)
+        for _, old_name in cur[max(0, keep - 1):]:
+            path = os.path.join(bdir, old_name)
+            if os.path.realpath(path) == current_path:
+                continue
+            try:
+                # os.remove 在 Windows 偶发目录刷新时 STILL_ACTIVE(128) 即使已删除，也可能抛 FileNotFoundError。
+                # 本锁内我们是唯一发布者；重新确认目标已不存在，已删除的旧件不算清理失败。
+                os.remove(path)
+            except FileNotFoundError:
+                if os.path.lexists(path):
+                    raise
+        if os.stat(bdir, follow_symlinks=False) != folder_st or os.stat(current_path, follow_symlinks=False) != current_st:
+            raise OSError("backup directory replaced during cleanup")
+    return True
+
+
+def backup_db(keep=7, *, trigger="manual"):
+    """SQLite backup API → 唯一临时文件 → 原子发布（永不覆盖）。失败/清理异常返回 False 且不改成功时间。
+
+    keep 包含刚发布文件；按真实修改时间挑选，最后 unpublished 临时文件必被保护，不误删新成功备份。
+    清理先在新发布文件之外取消链接超龄备份，失败则返回 False（自动尝试仍会重试；手动成功不被标记成自动成功）。
+    """
+    bdir = os.path.join(DATA, "backups")
+    tmp = dst = None
     try:
-        bdir = os.path.join(DATA, "backups")
         os.makedirs(bdir, exist_ok=True)
         try:
             os.chmod(bdir, 0o700)
         except Exception:
             pass
-        name = "fleet-%s.db" % time.strftime("%Y%m%d-%H%M%S", time.localtime())
-        dst = os.path.join(bdir, name)
-        if os.path.exists(dst):
-            name = "fleet-%s-%d.db" % (time.strftime("%Y%m%d-%H%M%S", time.localtime()), os.getpid())
+        for _ in range(8):
+            # 同秒/同进程可并行多次：临时名和成品的随机后缀都不复用，甚至不会覆盖退休的同秒文件。
+            suffix = "%06d-%d-%s" % (int(time.time() * 1_000_000) % 1000000, os.getpid(), secrets.token_hex(4))
+            name = "fleet-%s-%s.db" % (time.strftime("%Y%m%d-%H%M%S", time.localtime()), suffix)
             dst = os.path.join(bdir, name)
+            tmp = os.path.join(bdir, ".%s-%s.tmp" % (name, secrets.token_hex(4)))
+            if not os.path.lexists(dst) and not os.path.lexists(tmp):
+                break
+        else:
+            return False
         src = sqlite3.connect(DB, timeout=15)
         try:
-            bck = sqlite3.connect(dst)
+            bck = sqlite3.connect(tmp)
             try:
                 src.backup(bck)
             finally:
@@ -11327,51 +11358,105 @@ def backup_db(keep=7):
         finally:
             src.close()
         try:
-            os.chmod(dst, 0o600)
+            if os.path.exists(tmp):
+                os.chmod(tmp, 0o600)
         except Exception:
             pass
-        files = sorted(f for f in os.listdir(bdir) if re.fullmatch(r"fleet-\d{8}-\d{6}(?:-\d+)?\.db", f))
-        for old in files[:-keep] if len(files) > keep else []:
+        if os.path.lexists(dst):
+            raise FileExistsError("backup name already exists")
+        with _BACKUP_PUBLISH_LOCK:
+            os.rename(tmp, dst)  # 不覆盖：目标避免存在；不保留不确定半成品为 *.db。
+            tmp = None
+            # 发布、校验及因并发 backup API 留下的临时 WAL 清理必须串行，否则另一轮可能删掉仍在用的 WAL。
+            for sfx in ("-wal", "-shm"):
+                try:
+                    os.unlink(dst + sfx)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    raise OSError("backup sidecar cleanup failed:" + sfx)
+        now_t = time.time()
+        try:
+            # 并发发布时唯一后完成的文件在最前；本轮只有 _BACKUP_PUBLISH_LOCK 内的 utime 改写排序。
             try:
-                os.remove(os.path.join(bdir, old))
+                os.utime(dst, (now_t, now_t))
+            except OSError:
+                pass  # 部分 Windows 文件系统在并发打开下可能拒改时间，名称随机且新发布文件必保护。
+        except Exception:
+            pass
+        try:
+            published = os.stat(dst, follow_symlinks=False)
+            if not os.path.isfile(dst) or os.path.islink(dst):
+                raise OSError("published backup missing")
+            entries = []
+            for ent in os.scandir(bdir):
+                if not ent.is_file(follow_symlinks=False) or not (ent.name.startswith("fleet-") and ent.name.endswith(".db")):
+                    continue
+                # 旧版的 fleet-YYYYMMDD-HHMMSS[-PID].db 也纳入真实 mtime 清理；刚发布者始终保留。
+                st = ent.stat(follow_symlinks=False)
+                entries.append((ent.name != name, st.st_mtime_ns, ent.name))
+            # 原件已被别人移走也保全当前发布；清理期间通过同锁保护当前文件路径。
+            if keep < 1:
+                raise OSError("invalid backup keep")
+            _prune_backup_files(bdir, name, keep)
+        except Exception as e:
+            if dst and os.path.exists(dst):
+                # 清理异常是已发布文件的问题：backups 下不会留下没有对应 *.db 的私有 WAL/SHM。
+                for sfx in ("-wal", "-shm"):
+                    try:
+                        os.unlink(dst + sfx)
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        pass
+            try:
+                print("[fleet] db backup prune failed: %s" % e, flush=True)
             except Exception:
                 pass
-        with _BACKUP_LOCK:
-            _LAST_BACKUP[0] = int(time.time())
-        print("[fleet] db backup -> %s" % dst, flush=True)
+            return False
+        if trigger == "auto":
+            with _BACKUP_LOCK:
+                _LAST_BACKUP[0] = max(_LAST_BACKUP[0], now_t)
+        print("[fleet] db backup -> %s" % name, flush=True)
         return True
     except Exception as e:
         try:
-            print("[fleet] db backup skipped: %s" % e, flush=True)
+            # 原因可能包含文件系统路径，只输出通用类别，避免泄露凭据/绝对目录到日志。
+            print("[fleet] db backup skipped (%s)" % e.__class__.__name__, flush=True)
         except Exception:
             pass
         return False
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            except Exception:
+                pass
 
 
 def _maybe_backup_async():
     """每日备份触发：判断/占位在 _BACKUP_LOCK 内原子完成，实际 sqlite backup 放后台线程。
-    失败不抛给调用方（请求线程），只打日志并把占位时间清回 0 以便之后重试。"""
-    t = now()
+    仅在 backup_db(trigger="auto") 真成功才更新 last_success；失败释放 busy，不写成功时间，
+    下次维护 tick 会重试。手动备份成功不占自动每日额度，启动基线备份也不阻止每日自动备份。"""
+    t = time.time()
     with _BACKUP_LOCK:
-        if _BACKUP_BUSY[0] or (t - _LAST_BACKUP[0] < 86400):
+        if _BACKUP_BUSY[0] or (_LAST_BACKUP[0] > 0 and t - _LAST_BACKUP[0] < 86400):
             return False
         _BACKUP_BUSY[0] = True
-        _LAST_BACKUP[0] = t
 
     def _run():
-        ok = False
         try:
-            ok = bool(backup_db())
+            backup_db(trigger="auto")
         except Exception as e:
             try:
-                print("[fleet] db backup thread failed: %s" % e, flush=True)
+                print("[fleet] db backup thread failed (%s)" % e.__class__.__name__, flush=True)
             except Exception:
                 pass
         finally:
             with _BACKUP_LOCK:
                 _BACKUP_BUSY[0] = False
-                if not ok:
-                    _LAST_BACKUP[0] = 0
 
     try:
         threading.Thread(target=_run, name="fleet-backup", daemon=True).start()
@@ -11381,7 +11466,7 @@ def _maybe_backup_async():
             _BACKUP_BUSY[0] = False
             _LAST_BACKUP[0] = 0
         try:
-            print("[fleet] db backup thread start failed: %s" % e, flush=True)
+            print("[fleet] db backup thread start failed (%s)" % e.__class__.__name__, flush=True)
         except Exception:
             pass
         return False
@@ -11431,8 +11516,8 @@ def main():
         apk_migrate_legacy()  # 旧部署只有 DATA/dl/push.apk 时登记为版本库第一个版本（保留兼容入口）
     except Exception:
         pass
-    if not _LAST_BACKUP[0]:
-        backup_db()  # 首次建库没有「迁移前备份」，补一份基线
+    # init_db 已在任何 ALTER 之前尝试迁移备份；这里始终补基线，不靠成功时间猜测是否已有备份。
+    backup_db()
     q("DELETE FROM sessions WHERE expires_at<?", (now(),))
     start_alert_webhook_thread()  # 告警 Webhook 后台线程（daemon；未配置 webhook 时每轮直接返回）
     start_maintenance_thread()    # 后台维护线程：过期会话/设备指标历史 7 天/告警静默行到期清理/每日备份检查（不依赖请求）

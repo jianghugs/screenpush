@@ -23,10 +23,13 @@ import urllib.request
 
 SERVER_NAME = "fleet-adb"
 SERVER_VERSION = "1.0.0"
+# 以下纯业务函数也被 fleet-web 的 /mcp-rpc 复用，保证 HTTP 与本地 stdio 的校验/计数不漂移。
 MCP_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07")
 MCP_PROTOCOL_LATEST = MCP_PROTOCOL_VERSIONS[0]
 NAME_MAX = 32
 PLAN_ACTIONS = ("already", "fill", "conflict", "not_approved", "not_found", "invalid")
+RESULT_ACTIONS = ("updated", "unchanged", "failed", "conflict", "not_approved", "not_found", "invalid",
+                  "would_fill", "would_overwrite")
 CONFIG_PATH = os.environ.get("FLEET_ADB_MCP_CONFIG") or os.path.join(
     os.path.expanduser("~"), ".dsh", "fleet-adb-mcp.json"
 )
@@ -145,17 +148,24 @@ def _tool_list_fleet_devices(args):
     only = _arg_bool((args or {}).get("only_approved"))
     if only:
         devs = [x for x in devs if x.get("approved")]
+    for dev in devs:
+        if not dev.get("approved"):
+            dev["online"] = False  # 未批准/已吊销绝不显示为在线；保留最后上报供管理界面显示。
     return {"ok": True, "count": len(devs), "devices": devs}
 
 
+def _mcp_list_fleet_devices(args, devices):
+    return _tool_list_fleet_devices(args)
+
+
 def _empty_counts():
-    return {k: 0 for k in PLAN_ACTIONS}
+    return {k: 0 for k in RESULT_ACTIONS}
 
 
 def _count_actions(items):
     counts = _empty_counts()
     for x in items or []:
-        k = x.get("action") or ""
+        k = x.get("result") or ""
         if k:
             counts[k] = counts.get(k, 0) + 1
     return counts
@@ -167,7 +177,79 @@ def _fill_input_error(msg, dry_run, overwrite):
             "counts": _empty_counts(), "items": []}
 
 
-def _tool_fill_adb_serials(args):
+def _apply_name(device_id, name, expected, ip):
+    """fleet-web 写适配器的原子旧值守卫（approved=1 + expected_name）。"""
+    if not q("SELECT 1 FROM devices WHERE device_id=? AND approved=1", (device_id,), one=True):
+        return 409, {"msg": "device not approved"}
+    if expected is not None:
+        n = qx("UPDATE devices SET name=?, cfg_version=cfg_version+1 WHERE device_id=? "
+               "AND COALESCE(name,'')=? AND approved=1", (name, device_id, expected))
+    else:
+        n = qx("UPDATE devices SET name=?, cfg_version=cfg_version+1 WHERE device_id=? AND approved=1",
+               (name, device_id))
+    if not n:
+        return 409, {"msg": "name changed"}
+    audit("mcp", "MCP 填写 ADB 序列号", target=device_id, detail="%s → %s" % (expected or "(空)", name), ip=ip)
+    return 200, {"code": 0, "changed": True, "before_name": expected or "", "after_name": name}
+
+
+def _http_name(post, device_id, name, expected):
+    payload = {"device_id": device_id, "name": name}
+    if expected is not None:
+        payload["expected_name"] = expected
+    try:
+        st, obj = post(payload)
+        return st, obj if isinstance(obj, dict) else {}
+    except Exception as e:
+        return 0, {"error": str(e)[:500]}
+
+
+def _write_device_name(self, payload):
+    if not self.mcp_authorized():
+        return 401, {"msg": "mcp unauthorized"}
+    did, nm = payload.get("device_id"), payload.get("name")
+    expected = payload.get("expected_name")
+    if not isinstance(did, str) or not isinstance(nm, str):
+        return 400, {"msg": "invalid device_id or name: must be strings"}
+    did, nm = did.strip(), nm.strip()
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{4,64}", did) or not nm or len(nm) > NAME_MAX:
+        return 400, {"msg": "invalid device_id or name"}
+    if any(ord(ch) < 32 for ch in nm) or (expected is not None and not isinstance(expected, str)):
+        return 400, {"msg": "invalid name or expected_name"}
+    row = q("SELECT name, approved FROM devices WHERE device_id=?", (did,), one=True)
+    if not row:
+        return 404, {"msg": "device not found", "before_name": "", "after_name": ""}
+    cur = row["name"] or ""
+    if not row["approved"]:
+        return 409, {"msg": "device not approved", "before_name": cur, "after_name": cur}
+    if expected is not None and expected != cur:
+        return 409, {"msg": "name changed", "current_name": cur, "before_name": cur, "after_name": cur}
+    if nm == cur:
+        return 200, {"code": 0, "changed": False, "device_id": did, "name": nm, "before_name": cur, "after_name": cur}
+    blocked, wait = _mcp_write_hit(client_ip(self))
+    if blocked:
+        return 429, {"msg": "too many MCP writes", "before_name": cur, "after_name": cur, "_retry": wait}
+    result = _apply_name(did, nm, expected, client_ip(self))
+    if result[0] == 409:
+        row2 = q("SELECT name, approved FROM devices WHERE device_id=?", (did,), one=True)
+        if not row2:
+            return 404, {"msg": "device not found", "before_name": "", "after_name": ""}
+        cur2 = row2["name"] or ""
+        if not row2["approved"]:
+            return 409, {"msg": "device not approved", "before_name": cur2, "after_name": cur2}
+        return 409, {"msg": "name changed", "current_name": cur2, "before_name": cur2, "after_name": cur2}
+    return result[0], {"changed": True, "device_id": did, "name": nm, "before_name": cur, "after_name": nm,
+                       "code": 0}
+
+
+def _set_device_name(self, payload):
+    st, obj = _write_device_name(self, payload)
+    self.send_json(st, obj, extra=[("Retry-After", str(obj["_retry"]))] if "_retry" in obj else None)
+    return st, obj
+
+
+def _fill_adb_serials(args, fleet, ip, write_device_name, set_device_name, list_devices=None):
+    """共享最终状态机；plan_action 保持计划语义，action 与 result 反映最后一次真实写入/验证。"""
     """按调用方显式给的 device_id -> adb_serial 映射填写设备 name。
 
     不读 ADB 缓存、不调用 adb、不从 APK serial / Android ID 推断。
@@ -199,6 +281,8 @@ def _tool_fill_adb_serials(args):
     for it in (raw_items or []):
         if not isinstance(it, dict):
             return _err("invalid items: every item must be an object {device_id, adb_serial}")
+        if any(k not in ("device_id", "adb_serial") for k in it):
+            return _err("invalid items: object may contain only device_id and adb_serial")
         raw_pairs.append((it.get("device_id"), it.get("adb_serial")))
     for k, v in (raw_mapping or {}).items():
         raw_pairs.append((k, v))
@@ -211,7 +295,7 @@ def _tool_fill_adb_serials(args):
             bad_items.append({
                 "device_id": (did_raw if isinstance(did_raw, str) else str(did_raw or "")),
                 "adb_serial": (ser_raw if isinstance(ser_raw, str) else ""),
-                "before_name": "", "after_name": "", "action": "invalid",
+                    "before_name": "", "after_name": "", "action": "invalid", "plan_action": "invalid",
                 "reason": "invalid device_id", "result": "invalid",
             })
             continue
@@ -226,10 +310,6 @@ def _tool_fill_adb_serials(args):
             continue
         merged[did] = ser_raw
 
-    try:
-        fleet = _fleet_devices()
-    except Exception as e:
-        return _err("cannot read fleet devices: %s" % str(e)[:300])
     by_id = {d.get("device_id"): d for d in fleet}
 
     results = []
@@ -240,7 +320,7 @@ def _tool_fill_adb_serials(args):
             "device_id": did,
             "adb_serial": ser_raw if isinstance(ser_raw, str) else "",
             "before_name": "", "after_name": "",
-            "action": "invalid", "reason": "", "result": "invalid",
+            "action": "invalid", "plan_action": "invalid", "reason": "", "result": "invalid",
         }
         results.append(it)
         if not re.fullmatch(r"[A-Za-z0-9._:-]{4,64}", did):
@@ -262,7 +342,7 @@ def _tool_fill_adb_serials(args):
             continue
         d = by_id.get(did)
         if not d:
-            it["action"] = "not_found"
+            it["action"] = it["plan_action"] = "not_found"
             it["reason"] = "device not found"
             it["result"] = "not_found"
             continue
@@ -271,16 +351,19 @@ def _tool_fill_adb_serials(args):
         it["after_name"] = cur
         if not d.get("approved"):
             it["action"] = "not_approved"
+            it["plan_action"] = "not_approved"
             it["reason"] = "device not approved"
             it["result"] = "not_approved"
             continue
         if cur == nm:
             it["action"] = "already"
+            it["plan_action"] = "already"
             it["reason"] = "name already equals adb_serial"
             it["result"] = "unchanged"
             continue
         if cur.strip() == "" or cur.strip() == did:
             it["action"] = "fill"
+            it["plan_action"] = "fill"
             it["reason"] = "name is empty" if cur.strip() == "" else "name equals device_id"
             it["after_name"] = nm
             if dry_run:
@@ -290,6 +373,7 @@ def _tool_fill_adb_serials(args):
                 writable.append(it)
             continue
         it["action"] = "conflict"
+        it["plan_action"] = "conflict"
         it["overwritable"] = True
         it["reason"] = "name differs from adb_serial (pass overwrite=true to replace)"
         if overwrite:
@@ -298,7 +382,6 @@ def _tool_fill_adb_serials(args):
                 it["result"] = "would_overwrite"
             else:
                 it["result"] = "queued"
-                it["overwritten"] = False
                 writable.append(it)
         else:
             it["result"] = "conflict"
@@ -306,6 +389,31 @@ def _tool_fill_adb_serials(args):
     results.extend(bad_items)
     results.sort(key=lambda z: z.get("device_id") or "")
 
+    def fresh_devices():
+        if list_devices is not None:
+            return list_devices()
+        st, obj = set_device_name
+        return obj.get("devices") or []
+    return _finish_fill(results, writable, ip, dry_run, overwrite, write_device_name, fresh_devices)
+
+def _tool_fill_adb_serials(args):
+    args = args if isinstance(args, dict) else {}
+    try:
+        fleet = _fleet_devices()
+    except Exception as e:
+        return _fill_input_error("cannot read fleet devices: %s" % str(e)[:300],
+                                 _arg_bool(args.get("dry_run")), _arg_bool(args.get("overwrite")))
+    def list_for_verify():
+        st, obj = _fleet_request("GET", "/api/v1/mcp/devices")
+        if st != 200 or not isinstance(obj, dict) or obj.get("code") != 0:
+            raise RuntimeError("cannot re-read fleet devices")
+        return obj.get("devices") or []
+
+    return _fill_adb_serials(args, fleet, "", lambda p: _fleet_request(
+        "POST", "/api/v1/mcp/devices/name", p, allow_error=True), None, list_for_verify)
+
+
+def _finish_fill(results, writable, ip, dry_run, overwrite, write_device_name, fresh_devices):
     applied = 0
     failed = 0
     pending_verify = []
@@ -314,19 +422,16 @@ def _tool_fill_adb_serials(args):
         nm = it["adb_serial"]
         old = it["before_name"]
         try:
-            st, obj = _fleet_request("POST", "/api/v1/mcp/devices/name", {
-                "device_id": did, "name": nm, "expected_name": old,
-            }, allow_error=True)
+            st, obj = _http_name(write_device_name, did, nm, old)
         except Exception as e:
-            it["result"] = "failed"
             it["reason"] = it["error"] = str(e)[:500]
-            failed += 1
             continue
         obj = obj if isinstance(obj, dict) else {}
         if st == 200 and obj.get("code") == 0:
             if obj.get("changed"):
                 it["after_name"] = str(obj.get("after_name") if obj.get("after_name") is not None else nm)
                 it["result"] = "queued"
+                it["action"] = "fill"
                 pending_verify.append(it)
             else:
                 it["result"] = "unchanged"
@@ -334,29 +439,32 @@ def _tool_fill_adb_serials(args):
         elif st == 409 and obj.get("msg") == "name changed":
             it["result"] = "conflict"
             it["current_name"] = str(obj.get("current_name") or "")
+            it["action"] = "conflict"
             it["after_name"] = str(obj.get("after_name") if obj.get("after_name") is not None
                                     else it["current_name"])
             it["reason"] = ("name changed since plan: expected %r, now %r" % (old, it["current_name"]))
             it["error"] = "name changed since plan"
         else:
             it["result"] = "failed"
+            if isinstance(obj, dict) and obj.get("before_name") is not None:
+                it["after_name"] = str(obj.get("before_name"))
+            it["action"] = "conflict" if it["after_name"] else "fill"
             msg = obj.get("msg") or obj.get("error") or ("fleet API HTTP %d" % st)
             if st == 429:
                 msg = "write_rate_limited"
             it["reason"] = it["error"] = str(msg)[:300]
-            it["after_name"] = old
-            failed += 1
+            if it["action"] != "conflict" or it.get("after_name") not in ("", old):
+                it["after_name"] = old
 
     if pending_verify:
         try:
-            fresh = {d.get("device_id"): d for d in _fleet_devices()}
+            fresh = {str(d.get("device_id") or ""): d for d in (fresh_devices() or [])}
         except Exception as e:
             fresh = None
             for it in pending_verify:
                 it["result"] = "failed"
                 it["reason"] = it["error"] = ("verify_failed: cannot re-read fleet devices: %s"
                                                % str(e)[:200])
-                failed += 1
             pending_verify = []
         if fresh is not None:
             for it in pending_verify:
@@ -365,17 +473,18 @@ def _tool_fill_adb_serials(args):
                 it["after_name"] = actual
                 if actual == it["adb_serial"]:
                     it["result"] = "updated"
-                    if it["action"] == "conflict":
+                    if it["plan_action"] == "conflict":
                         it["overwritten"] = True
-                    applied += 1
                 else:
                     it["result"] = "failed"
+                    it["action"] = "conflict" if actual else "fill"
                     it["error"] = ("verify_failed: name after write is %r, expected %r"
                                    % (actual, it["adb_serial"]))
                     it["reason"] = it["error"]
-                    failed += 1
 
     counts = _count_actions(results)
+    applied = sum(1 for it in results if it.get("result") == "updated")
+    failed = sum(1 for it in results if it.get("result") == "failed")
     out = {"ok": True, "dry_run": dry_run, "overwrite": overwrite,
            "changed": applied, "applied": applied, "failed": failed,
            "counts": counts, "items": results}
@@ -447,7 +556,8 @@ TOOLS = [
         "name": "list_fleet_devices",
         "description": ("List fleet-web devices. Each device has at least device_id, name, note and approved (plus "
                         "model, online, app version). device_id is the APK Android ID (apk_device_id); `name` is the "
-                        "device name entered manually on the Web device page (max 32 chars); `note` max 120 chars."),
+                        "device name entered manually on the Web device page (max 32 chars); `note` max 120 chars. "
+                        "Only approved devices can have online=true; pending/revoked devices keep last_seen but online=false."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -473,8 +583,11 @@ TOOLS = [
                         "not_found / invalid. dry_run=true returns the plan only; otherwise each writable item "
                         "is POSTed to /api/v1/mcp/devices/name with expected_name and the fleet list is "
                         "re-read to verify after_name. Returns ok, dry_run, overwrite, changed, applied, "
-                        "failed, counts, items (device_id, adb_serial, before_name, after_name, action, "
-                        "reason, result)."),
+                        "failed, counts (by final result: updated/unchanged/failed/conflict/not_approved/"
+                        "not_found/invalid; dry_run: would_fill/would_overwrite; zero-filled), items (device_id, "
+                        "adb_serial, before_name, after_name, plan_action, action, reason, result). action is "
+                        "updated to reflect the final write/check, while plan_action preserves the planned category; "
+                        "counts, applied and failed always match final items."),
         "inputSchema": {
             "type": "object",
             "properties": {

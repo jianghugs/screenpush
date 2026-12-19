@@ -45,7 +45,7 @@ cat /opt/fleet/data/bootstrap-admin.txt
 | `ADMIN_PASSWORD` | 随机 14 位 | 初始管理员密码；不设则随机并写文件 |
 | `TRUSTED_PROXIES` | 空（仅回环） | 逗号分隔的代理 IP/CIDR；只有来自这些地址的请求才采信 `CF-Connecting-IP` / `X-Forwarded-For`。当前 compose 配 `192.168.0.59,127.0.0.1,::1` |
 
-数据全部落在 `DATA_DIR` 下的 `fleet.db`；启动时会自动做一份 `DATA_DIR/backups/fleet-<时间>.db`（保留最近 7 份）。
+数据全部落在 `DATA_DIR` 下的 `fleet.db`；已有库在迁移之前自动备份，启动末还会尝试一份基线（若与同日一次启动均成功，保留两份）。`DATA_DIR/backups/fleet-<时间>-<微秒/PID/随机>.db` 由 SQLite 在线备份写到唯一临时文件，关闭后原子发布（不覆盖旧文件），按真实 mtime 保留最近 7 份且保护刚成功发布者；待发布文件不算成功，失败会清理临时文件。迁移前备份失败不阻止本地 DDL，启动基线与自动备份失败不影响请求服务但不写成功时间；自动备份失败下一维护 tick 重试，手动备份和启动基线不占每日自动额度。
 
 ## 公网入口
 
@@ -108,7 +108,7 @@ cat /opt/fleet/data/bootstrap-admin.txt
 | POST | `/users/create` `/users/role` `/users/resetpw` `/users/toggle` `/me/password` | 用户管理 |
 | POST | `/sessions/kick` | 踢下线（`users` 权限 + 确认页）：删除 sessions 行，对应 cookie 立即失效；禁止踢当前会话 |
 | POST | `/mcp/token/rotate` | 轮换 MCP 令牌（`token` 权限 + 确认页）：新 `token_urlsafe(32)` 覆盖 `DATA/mcp-token`（0600），旧令牌立即 401 |
-| POST | `/alerts/webhook` `/alerts/webhook/test` | 设置（`token` 权限，仅 http/https 或空=关闭，写审计）/ 发送测试告警 Webhook |
+| POST | `/alerts/webhook` `/alerts/webhook/test` | 设置/测试（`token` 权限，仅公网 http/https 或空=关闭，写审计）。默认拒绝本机/私网/链路本地/多播/未指定地址以及解析到这些地址的域名；没有本机 relay 放行开关。保存、手测和后台发送使用相同校验；请求直连校验得到的 IP，不跟随重定向/环境代理，失败不回显原地址或令牌 |
 | POST | `/alerts/ack` | 需关注告警确认 / 静默（仅 `approve` 角色，`viewer` POST → 403）：`device_id` + `kinds` + `mode=ack|1h|24h`，写 `alert_ack.until` 并审计；到期自动恢复；`/m` 不提供该操作 |
 | POST | `/register-key` | 轮换设备注册密钥 |
 | POST | `/api/v1/register` `/api/v1/report` | 设备注册（`X-Register-Key`）/ 心跳上报（`Authorization: Bearer <设备令牌>`），见「设备 API」 |
@@ -216,14 +216,20 @@ settings.device_base（全局默认，/templates 页底部「全局默认」保�
 ## 批量操作与下发生效回执
 
 - 设备页勾选本页行或「全选筛选结果」按当前筛选展开（上限 20,000）；批量设分组、批量改备注、批量吊销、批量清覆盖、批量删除和清理已吊销均由服务端校验权限、当前命中集合和 CSRF，破坏性动作进确认页。分片事务只清理已吊销待认证设备的对应记录。
-- 配置待生效统一口径（设备页筛选/计数、CSV、详情徽标、下发后统计共用 `cfg_pending_sql`/`_cfg_pending_row`）：新版 APK 在 `/api/v1/report` 响应里收到 `cfg_version`，下次上报回传 `cfg_version`（应用成功的版本）记入 `devices.cfg_applied_version`；仅当当前 `cfg_version > cfg_applied_version` 才算待生效（按版本号比较，同秒/心跳先后不再误判）。当前已发布 APK 尚未回传该字段时走保守规则：只有 `last_seen < cfg_changed_at`（最后一次心跳严格早于变更）才算待生效，同秒或随后上报不标待生效。备注只改 `note`、不 bump 版本、不触发配置待生效。
+- 配置待生效统一口径（设备页筛选/计数、CSV、详情徽标、下发后统计共用 `cfg_pending_sql`/`_cfg_pending_row`）：新版 APK 在 `/api/v1/report` 响应里收到 `cfg_version`，下次上报回传**已成功应用**的 `cfg_version`（兼容 `applied_version`，同报 `cfg_version` 优先）记入单调的 `devices.cfg_applied_version`，新确认的 `cfg_acked_at` 记录服务端接收时间；响应 `cfg_ack_accepted` 表明该回执是否有效且推进了版本。服务端只接受 `0 < 回执 <= 当前 cfg_version` 的有限整数字面量，未来版本/猜测、非正数或非法值被忽略（指标仍可上报）；反复/旧回执不降级已应用版本/时间，也不能清除新版本待生效。当前 `cfg_version > cfg_applied_version` 才算新版式待生效。**限制**：版本号不能辨识配置内容换代；若领取 v2 后应用旧 v1，在 v2 已应用/Max 达 v2 时再收到旧 v1 亦不会回退（设备需重新取并应用当前配置）；服务端 bump v3 后则按 v3>v2 待生效。APK 未回传该字段（`cfg_applied_version=0`）时沿用保守规则：仅 `last_seen < cfg_changed_at` 确定尚未领取，同秒或随后上报不标待生效。备注/心跳不会 bump 版本。
 
 ## 登录会话、令牌与推送
 
 - 登录页 `/login` 无 header：主题变量由 `_send` 在最终 HTML 的 `</head>` 前注入 `id="theme-def"`（沿用 `THEMES` 安全过滤），`/theme` 切换深色主题后未登录页颜色同步变化；配色选择器浮动右上角。
 - `/users` 显示登录会话，`POST /sessions/kick`（`users` + 确认页）删除会话后旧 cookie 立即失效；当前登录会话不可踢。改密会轮换当前会话并使其他会话失效。
 - `/mcp` 的「轮换 MCP 令牌」走 `POST /mcp/token/rotate`（`token` + 确认页），旧令牌立即 401，需复制 `/mcp` 新配置并重启 DSH。
-- 告警确认/静默后立即从看板「需关注」与后台 Webhook 排除，到期自动恢复；`viewer` 只能读告警。`/alerts/webhook` 保存审计明细只记 `scheme://host[:port]`，看板仅 `token` 可读回完整地址；`/audit` 展示时统一脱敏旧「修改告警 Webhook」行，防查询串、令牌、路径泄露。测试告警的错误以 HTTP 状态或通用失败提示记录，不回显原始请求 URL。Webhook 发送状态机持久化在 `alert_sent`：`status=ok` 成功后冷却 30 分钟（`next_attempt_at=成功时刻+1800`）；`status=fail` 失败后冷却 10 分钟；`status=sending` 为发送中（20 秒租约，崩溃后过期可回收）。后台线程 / 并发 / 手动触发通过原子 `UPDATE ... WHERE next_attempt_at<=now AND status<>'sending'` 认领，同轮只发一次；成功/失败分别落 `status` 与各自到期时间，互不覆盖。企业微信/钉钉 HTTP 200 但 JSON `errcode != 0` 视为失败并记 10 分钟冷却；错误文案只留 errcode 与脱敏后的短 errmsg（不含 URL/token）。清理按实际当前时间。同轮最多 4 个并发、每条 2 秒超时。
+- 告警确认/静默后立即从看板「需关注」与后台 Webhook 排除，到期自动恢复；`viewer` 只能读告警。`/alerts/webhook` 保存审计明细只记 `scheme://host[:port]`，看板仅 `token` 可读回完整地址；`/audit` 展示时统一脱敏旧「修改告警 Webhook」行，防查询串、令牌、路径泄露。测试告警错误只记 HTTP 状态或固定失败类别，不回显 URL。Webhook 目标校验拒绝回环/私网/链路本地/多播/未指定/保留范围（含 IPv4 映射 IPv6、域名解析到这些范围、数字/十六进制等模糊主机名），DNS 结果也缓存在成功验证中；发送只用已验证 IP 并保留原始 Host/TLS SNI，不走环境代理，3xx 直接失败（不自动重定向；需要换地址应显式保存并重新校验）。Webhook 发送状态机持久化在 `alert_sent`：`status=ok` 成功后冷却 30 分钟（`next_attempt_at=成功时刻+1800`）；`status=fail` 失败后冷却 10 分钟；`status=sending` 为发送中（20 秒租约）。每次原子认领颁发新的随机 `lease_id`，失败/成功结算仅当仍为 `sending`、`lease_id` 匹配且租约未过期；过期后重新认领或新 attempt 结算后，旧 attempt 的迟到返回（即使失败/errcode 不同）不清除新租约、不写冷却/失败原因/成功审计。企业微信/钉钉 HTTP 200 但 JSON `errcode != 0` 视为失败并记 10 分钟冷却；错误文案只留 errcode 与脱敏后的短 errmsg（不含 URL/token）。清理按实际当前时间，已过租约的 sending 可回收。同轮最多 4 个并发、每条 2 秒超时。
+
+## 在线、批准与归档口径
+
+- `online` 统一要求已批准且心跳仍在活动窗口（默认 30 分钟或该设备配置的 2×上报间隔 + 300 秒）。因此 MCP `list_fleet_devices` 仍保留 `approved`、`last_seen` 字段，但待认证/已吊销 `online=false`；设备页待认证区仅显示「最后上报 … · 非在线」，详情页/CSV 同样不标在线。
+- 重新注册已认证设备会退回待认证并清空运行态（CPU/内存/存储/温电量、rx/tx、在线时长/码率及该设备的告警静默）；保留名称、备注、配置版本等管理信息。已吊销同样不算在线、不产生告警或自动 Webhook；看板需关注、统计列表、Webhook 始终只覆盖 `approved=1`。
+- 审计统计：`days>=7` 且关键词非空时只有无条件 `COUNT(*)` 对 `audit NOT INDEXED` 扫描；时间/结果/调度索引及去重统计在单次只读快照的普通 `audit` 上进行，不以无法列寻址的被排除表执行聚合。当前页仍走规划器 `audit` + `ORDER BY ts DESC, id DESC`；计数、日期、成功/失败保持 `ts` 范围与所有筛选条件一致。
 
 > 操作日志支持按结果（成功 / 失败）筛选，并可把当前筛选结果导出为 CSV；设备页支持把当前筛选结果导出为 CSV（均 UTF-8 BOM，Excel 可直接打开）。
 
@@ -240,7 +246,7 @@ settings.device_base（全局默认，/templates 页底部「全局默认」保�
 | `config_history` | 模板 / 全局默认配置快照（`kind`、`ref_id`、`name`、`json`、`actor`、`ts`，每种保留最近 50 条）；`/config-history` 查最近 200 条 |
 | `device_history` | 每次上报的 CPU/内存/存储/温度/电量/rx/tx 快照（保留 7 天，设备详情画近 24h 趋势；`devices.bitrate_kbps` 记录最近上报码率）。清理/过期会话/过期告警静默行由后台维护线程 `fleet-maint` 每 60 秒到点检查（`_purge_history` 每小时真正 DELETE 一次），上报请求路径不再触发；每日备份同样由维护线程到点触发（成功 24h 节流，失败下一分钟重试） |
 | `alert_ack` | 告警确认 / 静默：`(device_id, kind)` 主键 + `acked_by` + `until`；`until > now` 期间该告警从「需关注」与 Webhook 排除 |
-| `alert_sent` | 告警 Webhook 冷却去重状态：`(device_id, kind)` 主键 + `sent_at` + `status`(ok/fail/sending) + `next_attempt_at`（成功 30 分钟 / 失败 10 分钟）+ `lease_until`（发送租约 20 秒）+ `attempts` + `last_ok_at` + `last_err` + `updated_at`；旧库启动时 `ALTER TABLE` 自动加列并回填（旧行按 `sent_at+30m`）。持久化，重启不重复推送 |
+| `alert_sent` | 告警 Webhook 冷却去重状态：`(device_id, kind)` 主键 + `sent_at` + `status`(ok/fail/sending) + `next_attempt_at`（成功 30 分钟 / 失败 10 分钟）+ `lease_until`（发送租约 20 秒）+ 随机 `lease_id`（attempt fencing）+ `attempts` + `last_ok_at` + `last_err` + `updated_at`；旧库启动时 `ALTER TABLE` 自动加列并回填（旧行按 `sent_at+30m`）。持久化，重启不重复推送 |
 
 ## 备注
 
@@ -254,9 +260,9 @@ settings.device_base（全局默认，/templates 页底部「全局默认」保�
 - `GET /mcp`：登录后的 MCP 接入页（配置片段 + 工具说明 / 典型用法 / 权限边界）。
 - `POST /mcp-rpc`：Streamable HTTP MCP（JSON-RPC 2.0，无状态；GET 返回 405；JSON-RPC 数组 batch 最多 20 条）。只暴露 3 个工具：`list_fleet_devices`、`fill_adb_serials`、`set_device_note`（旧 `list_adb_devices` / `match_adb_serials` 不再提供，调用返回 unknown tool）；`initialize` 的 `protocolVersion` 只回白名单版本（`2025-11-25` / `2025-06-18` / `2025-03-26` / `2024-11-05` / `2024-10-07`），否则回服务端最高支持版本。
 - 统一语义：`fleet.device_id` 是 APK Android ID（`apk_device_id`）；`fleet.name` 是设备页的设备名（≤32 字符）；只操作 `approved=true` 设备；`note` ≤120 字符；超长/非法逐项返回原因，不截断。
-- `fill_adb_serials`：输入 `items`（可选，`[{device_id, adb_serial}]`）和/或 `mapping`（可选，`{"<device_id>":"<adb_serial>"}`），至少提供一个、合并去重（同一 `device_id` 不同 `adb_serial` 整次 `ok:false` 拒绝）；`dry_run` 默认 false、`overwrite` 默认 false、`additionalProperties: false`。只按调用方显式传入的 `adb_serial` 写 `devices.name`（服务端无 ADB 缓存、不运行 adb，绝不从 APK serial / Android ID 推断）；`adb_serial` 非空、≤32 字符、拒绝控制字符（超长/非法逐项 `invalid` 原因，不截断）；逐项 `action`：`already` / `fill`（空名、纯空白或 == device_id）/ `conflict`（仅 `overwrite=true` 覆盖）/ `not_approved` / `not_found` / `invalid`。写入用原子条件 `WHERE device_id=? AND COALESCE(name,'')=? AND approved=1`，bump `cfg_version` 并写审计；写后重读 fleet 列表填实际 `after_name`（不一致记 `failed` / `verify_failed`）。返回 `ok`、`dry_run`、`overwrite`、`changed`、`applied`、`failed`、`counts`（`already`/`fill`/`conflict`/`not_approved`/`not_found`/`invalid`）、`items`（至少 `device_id`、`adb_serial`、`before_name`、`after_name`、`action`、`reason`）。
+- `fill_adb_serials`：输入 `items`（可选数组，每项仅 `device_id` / `adb_serial`）和/或 `mapping`（可选对象字符串→字符串），至少提供一个、合并去重（同一 `device_id` 不同 `adb_serial` 整次 `ok:false` 拒绝）；`dry_run` 默认 false、`overwrite` 默认 false、`additionalProperties: false`。只按调用方显式传入的 `adb_serial` 写 `devices.name`（服务端无 ADB 缓存、不运行 adb，绝不从 APK serial / Android ID 推断）；`adb_serial` 非空、≤32 字符、拒绝控制字符（超长/非法逐项 `invalid` 原因，不截断）；`plan_action` / `action` 表示计划分类 `already` / `fill`（空名、纯空白或 == device_id）/ `conflict`（仅 `overwrite=true` 覆盖）/ `not_approved` / `not_found` / `invalid`；最终 `result` 为 `updated` / `unchanged` / `failed` / `conflict` / `not_approved` / `not_found` / `invalid`（dry_run 为 `would_fill` / `would_overwrite`）。写入用原子旧值守卫与批准校验，bump `cfg_version` 并写审计；写后重读 fleet 列表填实际 `after_name`（不一致记 `failed` / `verify_failed`）。最终 `action` 与 `result` 同步：并发改名/意外清名/取消批准导致验证失败时不再保留过时计划 `fill`，计划类别另存 `plan_action`。返回 `counts` 始终含所有 `RESULT_ACTIONS` 键，逐项从最终 `result` 累加；`applied`/`changed` 为 `updated` 数量、`failed` 为 `failed` 数量，均由最终 `items` 计算。stdio 与公网 HTTP MCP 共享此实现；若 `write_rate_limited` 或输入整单拒绝，返回 `items:[]`、`applied=changed=failed=0` 与全零计数。
 - `GET /api/v1/mcp/ping`
-- `GET /api/v1/mcp/devices`：返回设备列表（至少保证 device_id / name / note / approved，另有 model / online / app_ver 等）。
+- `GET /api/v1/mcp/devices`：返回设备列表（至少保证 device_id / name / note / approved，另有 model / online / last_seen / app_ver 等）；`online` 需 `approved=1`，待认证/已吊销（同工具列表）为 `false`。
 - `POST /api/v1/mcp/devices/name`：`{"device_id":"...","name":"...","expected_name":"..."}`；写设备 `name`（设备名，≤32 字符）。普通 REST 兼容保留，不依赖任何缓存；`fill_adb_serials` 的逐项写入也走这个接口。`expected_name` 是原子旧值守卫（`UPDATE ... WHERE COALESCE(name,'')=?`），不匹配返回 409；`device_id`/`name`/`expected_name` 必须为字符串；成功更新会 bump `cfg_version` 并写审计。响应带 `before_name` / `after_name`（成功、unchanged、409 均有，兼容旧字段）。
 - `POST /api/v1/mcp/devices/note`：`{"device_id":"...","note":"...","expected_note":"..."}`；写设备备注（≤120 字符、拒绝控制字符，空字符串清空），同样支持 `expected_note` 原子旧值守卫（不匹配 409，返回 `current_note`）；字段必须是字符串；响应带 `before_note` / `after_note`（成功、unchanged、409 均有）。
 - ADB 缓存 / 桥接 / 自动匹配填名已移除：`POST /api/v1/mcp/adb-sync` 不再存在（返回 404）；`list_adb_devices` / `match_adb_serials` 工具已移除（调用返回 unknown tool）；代码不再读写 `settings.adb_cache` / `settings.adb_cache_hosts`（已有数据库里的旧键不会自动清理，可手动 `DELETE FROM settings WHERE k IN ('adb_cache','adb_cache_hosts')`）。`fill_adb_serials` 工具保留，但只按调用方显式传入的 `items` / `mapping` 填名，不读 ADB 缓存、不运行 adb。设备名称仍可在 Web「设备」页手填。
