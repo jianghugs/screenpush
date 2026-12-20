@@ -831,6 +831,14 @@ def _apk_meta_write(items):
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump({"versions": items}, fh, ensure_ascii=False, indent=1)
+            fh.flush()
+            os.fsync(fh.fileno())
+        # 校验临时文件可解析且条目数一致后再发布，避免写半截的 JSON 覆盖好元数据
+        with open(tmp, encoding="utf-8") as chk:
+            _chk = json.load(chk)
+        if not isinstance(_chk, dict) or not isinstance(_chk.get("versions"), list) \
+                or len(_chk["versions"]) != len(items):
+            raise ValueError("versions.json verify failed")
         os.replace(tmp, APK_META_FILE)
     finally:
         try:
@@ -838,6 +846,127 @@ def _apk_meta_write(items):
                 os.remove(tmp)
         except Exception:
             pass
+
+
+def _apk_meta_restore(raw_bytes):
+    """把 versions.json 原样写回（临时文件 + 校验后 os.replace）；失败返回 False。"""
+    if raw_bytes is None:
+        # 原先没有 versions.json：删除临时/半截元数据文件
+        try:
+            if os.path.exists(APK_META_FILE):
+                os.remove(APK_META_FILE)
+            return True
+        except Exception:
+            return False
+    tmp = APK_META_FILE + ".restore-" + secrets.token_hex(6)
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(raw_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        with open(tmp, "rb") as chk:
+            if chk.read() != raw_bytes:
+                raise ValueError("versions.json restore verify failed")
+        os.replace(tmp, APK_META_FILE)
+        return True
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        return False
+
+
+def _apk_delete_old_version(file_name):
+    """删除一个已登记在 versions.json 的旧 APK 版本（文件 + 元数据），失败可回滚。
+
+    调用方须已持有 _APK_META_LOCK，并完成「存在 / 非当前」校验。
+    返回 (status, entry)：status ∈ ("deleted", "missing", "failed")；"failed" 时 APK 文件与
+    versions.json 必须恢复原状（或保持原状），绝不报告已删除。
+
+    步骤：
+      1. 把原 versions.json 读入内存并做同目录备份（保留旧元数据字节）；
+      2. 把旧 APK 改名为同目录 .del-* 备份（不直接删除，失败可 rename 放回）；
+      3. 写新元数据（_apk_meta_write：临时文件 + fsync + 校验后 os.replace）；
+      4. 元数据成功后删除 APK 备份；删除备份失败只留下不可见垃圾，不影响一致性。
+    任一步失败：删除/回滚新元数据并用原字节恢复 versions.json，再把 APK 备份放回原处。"""
+    items = _apk_meta_read()
+    e = next((x for x in items if x["file"] == file_name), None)
+    if not e:
+        return "missing", None
+    fp = os.path.join(APK_DIR, e["file"])
+    new_items = [x for x in items if x["file"] != e["file"]]
+
+    def _fail():
+        return "failed", e
+
+    # 1. 旧元数据字节（可能不存在：测试/迁移态）；同时做同目录备份
+    raw_old = None
+    try:
+        if os.path.isfile(APK_META_FILE):
+            with open(APK_META_FILE, "rb") as fh:
+                raw_old = fh.read()
+    except Exception:
+        raw_old = None
+    meta_backup = None
+    if raw_old is not None:
+        try:
+            meta_backup = APK_META_FILE + ".del-" + secrets.token_hex(6)
+            with open(meta_backup, "wb") as fh:
+                fh.write(raw_old)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except Exception:
+            meta_backup = None
+
+    # 2. 旧 APK 改名备份（文件不存在则跳过：只删幽灵元数据）
+    bak = None
+    if os.path.isfile(fp):
+        try:
+            os.makedirs(APK_DIR, exist_ok=True)
+            bak = fp + ".del-" + secrets.token_hex(6)
+            os.replace(fp, bak)
+        except Exception:
+            # 改名失败：原文件未动，清理元数据备份
+            if meta_backup:
+                try:
+                    os.remove(meta_backup)
+                except Exception:
+                    pass
+            return _fail()
+
+    # 3. 发布新元数据
+    try:
+        _apk_meta_write(new_items)
+    except Exception:
+        # 4. 回滚：APK 备份放回原处；versions.json 原字节恢复
+        if bak:
+            try:
+                if os.path.exists(bak):
+                    os.replace(bak, fp)
+            except Exception:
+                pass
+        _apk_meta_restore(raw_old)
+        if meta_backup:
+            try:
+                os.remove(meta_backup)
+            except Exception:
+                pass
+        return _fail()
+
+    # 5. 成功后清理 APK 备份与元数据备份
+    if bak:
+        try:
+            os.remove(bak)
+        except Exception:
+            pass
+    if meta_backup:
+        try:
+            os.remove(meta_backup)
+        except Exception:
+            pass
+    return "deleted", e
 
 
 def _apk_current_entry():
@@ -2573,8 +2702,12 @@ def _cfg_fmt(v, maxlen=120):
         return "（空）"
     return s if len(s) <= maxlen else (s[:maxlen] + "…")
 
-def config_history_add(kind, ref_id, name, json_text, actor, ts=None):
-    """写入一条配置快照（kind: template / global），同一 kind+ref 只保留最近 CFG_HISTORY_KEEP 条。"""
+def config_history_add(kind, ref_id, name, json_text, actor, ts=None, con=None, keep=None):
+    """写入一条配置快照（kind: template / global），同一 kind+ref 只保留最近 keep 条（默认 CFG_HISTORY_KEEP）。
+
+    con 非空：在调用方已开启的事务（BEGIN IMMEDIATE）里插入并裁剪，由调用方提交/回滚；
+    插入或裁剪失败直接抛出（事务回滚），不会留下「插入成功但裁剪失败」的半成品。
+    con 为空：独立连接单事务完成插入 + 裁剪。"""
     kind = str(kind or "").strip()[:32]
     ref_id = str(ref_id or "").strip()[:64]
     if kind not in ("template", "global") or not isinstance(json_text, str):
@@ -2583,15 +2716,40 @@ def config_history_add(kind, ref_id, name, json_text, actor, ts=None):
         ts = int(ts) if ts is not None else now()
     except Exception:
         ts = now()
-    qx("INSERT INTO config_history(kind,ref_id,name,json,actor,ts) VALUES(?,?,?,?,?,?)",
-       (kind, ref_id, _cut_text(name, 64), json_text, _cut_text(actor, 64), ts))
-    try:
-        qx("DELETE FROM config_history WHERE kind=? AND ref_id=? AND id NOT IN ("
+    keep_n = CFG_HISTORY_KEEP if keep is None else int(keep)
+    if keep_n < 0:
+        keep_n = 0
+    ins = ("INSERT INTO config_history(kind,ref_id,name,json,actor,ts) VALUES(?,?,?,?,?,?)",
+           (kind, ref_id, _cut_text(name, 64), json_text, _cut_text(actor, 64), ts))
+    # 裁剪按 id 稳定：保留最近 keep_n 条（ts 新优先，同 ts 取 id 大者），其余删除。
+    cut = ("DELETE FROM config_history WHERE kind=? AND ref_id=? AND id NOT IN ("
            "SELECT id FROM config_history WHERE kind=? AND ref_id=? ORDER BY ts DESC, id DESC LIMIT ?)",
-           (kind, ref_id, kind, ref_id, CFG_HISTORY_KEEP))
+           (kind, ref_id, kind, ref_id, keep_n))
+    if con is not None:
+        con.execute(*ins)
+        con.execute(*cut)
+        return 1
+    # 独立调用：尽力写入，不因历史失败影响主操作（与原行为一致）。
+    own = sqlite3.connect(DB, timeout=15)
+    try:
+        own.execute("PRAGMA busy_timeout=5000")
+        own.execute("PRAGMA synchronous=NORMAL")
+        own.execute("BEGIN IMMEDIATE")
+        own.execute(*ins)
+        own.execute(*cut)
+        own.commit()
+        return 1
     except Exception:
-        pass
-    return 1
+        try:
+            own.execute("ROLLBACK")
+        except Exception:
+            pass
+        return 0
+    finally:
+        try:
+            own.close()
+        except Exception:
+            pass
 
 # 操作日志页的聚合统计（总数 / 按日分组 / 24h 统计 / 动作候选 / 操作人候选）短 TTL 缓存：
 # 200k 行 × 180 天时同一筛选每 15 秒内只算一次；key 含全部筛选参数与本地自然日，避免筛选串用 / 跨日复用。
@@ -3647,7 +3805,7 @@ class H(BaseHTTPRequestHandler):
             dev_n = 0
             if grows:
                 gids = [int(r["id"]) for r in grows]
-                dev_n = q("SELECT COUNT(*) c FROM devices WHERE group_id IN (%s)" % ",".join("?" * len(gids)),
+                dev_n = q("SELECT COUNT(*) c FROM devices WHERE approved=1 AND group_id IN (%s)" % ",".join("?" * len(gids)),
                           tuple(gids), one=True)["c"]
             if grows:
                 gnames = "、".join(r["name"] for r in grows[:10]) + (" … 等" if len(grows) > 10 else "")
@@ -4470,8 +4628,10 @@ class H(BaseHTTPRequestHandler):
             _scan = "audit"
 
         def _audit_stats():
-            _snapshot = now()
-            _d1 = days_ago_ts(1)
+            # 必须用页面入口取的 now_t 而非重新 now()：缓存 key 按 now_t 的本地自然日分组，
+            # 若计算时重新取时可能跨日，导致同一 key 下的「今日 / 近 24 小时 / 7 天」落在不同日。
+            _snapshot = now_t
+            _d1 = now_t - 86400
             # 单遍只读快照：行/日/今日/成功/失败/去重数取同一版本。NOT INDEXED 绑定只接触 COUNT(*)，
             # ts/result/去重及列表等辅助查询均用有索引的真实表；日期桶用普通列表达式覆盖索引。
             _stat_con = sqlite3.connect(DB, timeout=15)
@@ -7617,11 +7777,23 @@ class H(BaseHTTPRequestHandler):
             if os.path.exists(dest):
                 _drop_tmp()
                 return self.redirect(_with_flash("/devices", "err", "目标文件 push-v%s.apk 已存在，请换一个版本号" % version))
+            _up_bak = None
+            if os.path.isfile(dest):
+                try:
+                    _up_bak = dest + ".old-" + secrets.token_hex(6)
+                    os.replace(dest, _up_bak)
+                except Exception:
+                    _up_bak = None
             try:
                 os.makedirs(APK_DIR, exist_ok=True)
                 os.replace(apk["tmp"], dest)
             except Exception:
                 _drop_tmp()
+                if _up_bak:
+                    try:
+                        os.replace(_up_bak, dest)
+                    except Exception:
+                        pass
                 return self.redirect(_with_flash("/devices", "err", "保存 APK 文件失败，请重试"))
             entry = {"version": version, "file": fname, "size": int(apk["size"]), "sha256": apk["sha256"],
                      "uploaded_by": u["username"], "uploaded_at": now(), "notes": notes, "ver_code": int(ver_code)}
@@ -7633,7 +7805,17 @@ class H(BaseHTTPRequestHandler):
                     os.remove(dest)
                 except Exception:
                     pass
+                if _up_bak:
+                    try:
+                        os.replace(_up_bak, dest)
+                    except Exception:
+                        pass
                 return self.redirect(_with_flash("/devices", "err", "写入版本元数据失败，未保存"))
+            if _up_bak:
+                try:
+                    os.remove(_up_bak)
+                except Exception:
+                    pass
             db_set_setting("dl_apk_current", fname)
             _apk_sync_compat(entry)
         detail = "push-v%s.apk · %.1f MB · SHA-256 %s" % (version, apk["size"] / 1048576.0, apk["sha256"])
@@ -7681,17 +7863,11 @@ class H(BaseHTTPRequestHandler):
             cur = _apk_current_entry()
             if cur and cur["file"] == e["file"]:
                 return self.redirect(_with_flash("/devices", "err", "当前版本不能删除，请先把别的版本设为当前"))
-            fp = os.path.join(APK_DIR, e["file"])
-            try:
-                if os.path.isfile(fp):
-                    os.remove(fp)
-            except Exception:
-                return self.redirect(_with_flash("/devices", "err", "删除版本文件失败（可能正被下载占用），未删除"))
-            new_items = [x for x in items if x["file"] != e["file"]]
-            try:
-                _apk_meta_write(new_items)
-            except Exception:
-                return self.redirect(_with_flash("/devices", "err", "写入版本元数据失败，未删除"))
+            status, e = _apk_delete_old_version(e["file"])
+            if status == "missing":
+                return self.redirect(_with_flash("/devices", "err", "版本不存在（可能已被删除），未删除"))
+            if status != "deleted":
+                return self.redirect(_with_flash("/devices", "err", "删除版本失败（写入版本元数据或文件失败），已回滚，未删除"))
         audit(u["username"], "删除 APK 旧版本", target="v%s" % e["version"],
               detail="删除 push-v%s.apk（%.1f MB）" % (e["version"], (e.get("size") or 0) / 1048576.0), ip=ip)
         return self.redirect(_with_flash("/devices", "info", "已删除旧版本 v%s" % e["version"]))
@@ -8515,13 +8691,21 @@ class H(BaseHTTPRequestHandler):
             if _cfg_json_clean(_cfg_json_obj(old_js)) == _cfg_json_clean(hobj):
                 return self.redirect(_with_flash(back, "info", "模板「%s」当前已是该版本配置，无需回滚" % tname))
             con = sqlite3.connect(DB, timeout=15)
+            n = 0
             try:
                 con.execute("PRAGMA busy_timeout=5000")
                 con.execute("PRAGMA synchronous=NORMAL")
                 con.execute("BEGIN IMMEDIATE")
-                con.execute("UPDATE templates SET json=?, updated_at=? WHERE id=?", (hjs, now(), tid))
-                con.execute("UPDATE devices SET cfg_version=cfg_version+1 WHERE group_id IN "
+                _upd = con.execute("UPDATE templates SET json=?, updated_at=? WHERE id=?", (hjs, now(), tid))
+                if (_upd.rowcount or 0) <= 0:
+                    con.execute("ROLLBACK")
+                    return self.redirect("/templates?err=" + quote("模板不存在（可能已被删除）"))
+                con.execute("UPDATE devices SET cfg_version=cfg_version+1 WHERE approved=1 AND group_id IN "
                             "(SELECT id FROM groups WHERE template_id=?)", (tid,))
+                # 回滚前（当前配置）+ 回滚后（恢复的配置）各记一条快照 → 历史里能再回滚回来；
+                # 与模板恢复同一事务，历史写入失败则整体回滚，不出现「已回滚但无历史」。
+                config_history_add("template", str(tid), tname, old_js, u["username"], con=con)
+                config_history_add("template", str(tid), tname, hjs, u["username"], con=con)
                 con.commit()
             except Exception:
                 try:
@@ -8534,11 +8718,8 @@ class H(BaseHTTPRequestHandler):
                     con.close()
                 except Exception:
                     pass
-            n = q("SELECT COUNT(*) c FROM devices WHERE group_id IN "
+            n = q("SELECT COUNT(*) c FROM devices WHERE approved=1 AND group_id IN "
                   "(SELECT id FROM groups WHERE template_id=?)", (tid,), one=True)["c"]
-            # 回滚前（当前配置）+ 回滚后（恢复的配置）各记一条快照 → 历史里能再回滚回来
-            config_history_add("template", str(tid), tname, old_js, u["username"])
-            config_history_add("template", str(tid), tname, hjs, u["username"])
             audit(u["username"], "回滚模板配置", target=tname,
                   detail="回滚到历史 #%d（%s · %s）· %d 台设备 cfg_version+1 · 下次心跳生效"
                   % (hid, _htxt, h["actor"] or "—", n), ip=ip)
@@ -8549,6 +8730,7 @@ class H(BaseHTTPRequestHandler):
         if _cfg_json_clean(_cfg_json_obj(cur_js)) == _cfg_json_clean(hobj):
             return self.redirect(_with_flash(back, "info", "全局默认当前已是该版本配置，无需回滚"))
         con = sqlite3.connect(DB, timeout=15)
+        n = 0
         try:
             con.execute("PRAGMA busy_timeout=5000")
             con.execute("PRAGMA synchronous=NORMAL")
@@ -8556,6 +8738,8 @@ class H(BaseHTTPRequestHandler):
             con.execute("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                         ("device_base", hjs))
             con.execute("UPDATE devices SET cfg_version=cfg_version+1 WHERE approved=1")
+            config_history_add("global", "", "全局默认", cur_js, u["username"], con=con)
+            config_history_add("global", "", "全局默认", hjs, u["username"], con=con)
             con.commit()
         except Exception:
             try:
@@ -8569,8 +8753,6 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 pass
         n = q("SELECT COUNT(*) c FROM devices WHERE approved=1", one=True)["c"]
-        config_history_add("global", "", "全局默认", cur_js, u["username"])
-        config_history_add("global", "", "全局默认", hjs, u["username"])
         audit(u["username"], "回滚全局默认", target="全局默认",
               detail="回滚到历史 #%d（%s · %s）· 全部已认证设备 %d 台 cfg_version+1 · 下次心跳生效"
               % (hid, _htxt, h["actor"] or "—", n), ip=ip)
@@ -8820,6 +9002,11 @@ class H(BaseHTTPRequestHandler):
                 con.execute("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                             ("device_base", new_js))
                 con.execute("UPDATE devices SET cfg_version=cfg_version+1 WHERE approved=1")
+                # 配置历史：旧 json 与新版不同时记旧快照 + 新快照（kind=global，ref_id 空）；与保存同事务
+                if old_base_js and _cfg_json_clean(_cfg_json_obj(old_base_js)) != _cfg_json_clean(cfg):
+                    config_history_add("global", "", "全局默认", old_base_js, u["username"], con=con)
+                if not old_base_js or _cfg_json_clean(_cfg_json_obj(old_base_js)) != _cfg_json_clean(cfg):
+                    config_history_add("global", "", "全局默认", new_js, u["username"], con=con)
                 con.commit()
             except Exception:
                 try:
@@ -8832,11 +9019,6 @@ class H(BaseHTTPRequestHandler):
                     con.close()
                 except Exception:
                     pass
-            # 配置历史：旧 json 与新版不同时记旧快照 + 新快照（kind=global，ref_id 空）
-            if old_base_js and _cfg_json_clean(_cfg_json_obj(old_base_js)) != _cfg_json_clean(cfg):
-                config_history_add("global", "", "全局默认", old_base_js, u["username"])
-            if not old_base_js or _cfg_json_clean(_cfg_json_obj(old_base_js)) != _cfg_json_clean(cfg):
-                config_history_add("global", "", "全局默认", new_js, u["username"])
             audit(u["username"], "修改全局默认", detail="%s · %dfps · %dkbps" % (cfg["rtmp"] or "(空)", cfg["fps"], cfg["bitrate_kbps"]), ip=ip)
             return self.redirect("/templates?info=" + quote("已保存全局默认，用全局默认的设备下次心跳生效"))
         if p == "/templates/save":
@@ -8851,39 +9033,67 @@ class H(BaseHTTPRequestHandler):
             _show = dict(self.base_full())
             _show.update(cfg)
             js = json.dumps(cfg, ensure_ascii=False)
-            dup = q("SELECT id FROM templates WHERE name=? AND id!=?", (name, tid), one=True)
-            if dup:
+            # 单连接单事务：模板改动 + 已认证设备 bump + 配置历史写入（含裁剪）一起提交/回滚。
+            # 历史 name 记操作时的模板名：旧快照记旧名（旧名缺失回退新名），新快照记新名。
+            con = sqlite3.connect(DB, timeout=15)
+            con.row_factory = sqlite3.Row
+            try:
+                con.execute("PRAGMA busy_timeout=5000")
+                con.execute("PRAGMA synchronous=NORMAL")
+                con.execute("BEGIN IMMEDIATE")
+                if con.execute("SELECT id FROM templates WHERE name=? AND id!=?", (name, tid)).fetchone():
+                    con.execute("ROLLBACK")
+                    return self.redirect("/templates?err=" + quote("模板名已存在：" + name))
+                if tid:
+                    old_tpl = con.execute("SELECT name, json FROM templates WHERE id=?", (tid,)).fetchone()
+                    if not old_tpl:
+                        con.execute("ROLLBACK")
+                        return self.redirect("/templates?err=" + quote("模板不存在（可能已被删除）"))
+                    con.execute("UPDATE templates SET name=?, json=?, updated_at=? WHERE id=?", (name, js, now(), tid))
+                    # 只 bump 绑定到该模板的分组里已认证设备；待认证/已吊销不 bump。
+                    con.execute("UPDATE devices SET cfg_version=cfg_version+1 WHERE approved=1 AND group_id IN "
+                                "(SELECT id FROM groups WHERE template_id=?)", (tid,))
+                    old_js = old_tpl["json"] or "{}"
+                    old_name = str(old_tpl["name"] or "").strip() or name
+                    if _cfg_json_clean(_cfg_json_obj(old_js)) != _cfg_json_clean(cfg):
+                        config_history_add("template", str(tid), old_name, old_js, u["username"], con=con)
+                        config_history_add("template", str(tid), name, js, u["username"], con=con)
+                    con.commit()
+                    _audit_act, _audit_target = "修改模板", name
+                else:
+                    cur = con.execute("INSERT INTO templates(name,json,updated_at) VALUES(?,?,?)",
+                                      (name, js, now()))
+                    nid = int(cur.lastrowid or 0)
+                    if nid:
+                        config_history_add("template", str(nid), name, js, u["username"], con=con)
+                    con.commit()
+                    _audit_act, _audit_target = "新建模板", name
+            except sqlite3.IntegrityError:
+                try:
+                    con.execute("ROLLBACK")
+                except Exception:
+                    pass
                 return self.redirect("/templates?err=" + quote("模板名已存在：" + name))
-            if tid:
-                old_tpl = q("SELECT name, json FROM templates WHERE id=?", (tid,), one=True)
-                if not old_tpl:
-                    return self.redirect("/templates?err=" + quote("模板不存在（可能已被删除）"))
-                n = qx("UPDATE templates SET name=?, json=?, updated_at=? WHERE id=?", (name, js, now(), tid))
-                if not n:
-                    return self.redirect("/templates?err=" + quote("模板不存在（可能已被删除）"))
-                audit(u["username"], "修改模板", target=name,
-                      detail="%s×%s · %dkbps · %dfps" % (_show["width"], _show["height"], _show["bitrate_kbps"], _show["fps"]), ip=ip)
-                # 只 bump 绑定到该模板的分组设备；新建（tid=0）时不能按 template_id=0 去命中未绑定分组
-                q("UPDATE devices SET cfg_version=cfg_version+1 WHERE group_id IN (SELECT id FROM groups WHERE template_id=?)", (tid,))
-                # 配置历史：旧 json 与新版不同时记旧快照 + 新快照（新版即回滚目标之一）
-                old_js = old_tpl["json"] or "{}"
-                if _cfg_json_clean(_cfg_json_obj(old_js)) != _cfg_json_clean(cfg):
-                    config_history_add("template", str(tid), name, old_js, u["username"])
-                    config_history_add("template", str(tid), name, js, u["username"])
-            else:
-                q("INSERT INTO templates(name,json,updated_at) VALUES(?,?,?)", (name, js, now()))
-                audit(u["username"], "新建模板", target=name,
-                      detail="%s×%s · %dkbps · %dfps" % (_show["width"], _show["height"], _show["bitrate_kbps"], _show["fps"]), ip=ip)
-                _nr = q("SELECT id FROM templates WHERE name=?", (name,), one=True)
-                if _nr:
-                    config_history_add("template", str(_nr["id"]), name, js, u["username"])
+            except Exception:
+                try:
+                    con.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+            audit(u["username"], _audit_act, target=_audit_target,
+                  detail="%s×%s · %dkbps · %dfps" % (_show["width"], _show["height"], _show["bitrate_kbps"], _show["fps"]), ip=ip)
             return self.redirect("/templates?info=" + quote("已保存模板：" + name))
         if p == "/templates/delete":
             tid = fint(form, "id")
             t = q("SELECT name FROM templates WHERE id=?", (tid,), one=True)
             if not t:
                 return self.redirect("/templates?err=" + quote("模板不存在"))
-            # 单连接单事务：解绑分组 + bump 组内设备 + 删除模板，要么全成、要么全不成
+            # 单连接单事务：解绑分组 + bump 组内已认证设备（approved=1）+ 删除模板，要么全成、要么全不成
             con = sqlite3.connect(DB, timeout=15)
             try:
                 con.execute("PRAGMA busy_timeout=5000")
@@ -8893,7 +9103,7 @@ class H(BaseHTTPRequestHandler):
                 n = len(gids)
                 con.execute("UPDATE groups SET template_id=0 WHERE template_id=?", (tid,))
                 if gids:
-                    con.execute("UPDATE devices SET cfg_version=cfg_version+1 WHERE group_id IN (%s)"
+                    con.execute("UPDATE devices SET cfg_version=cfg_version+1 WHERE approved=1 AND group_id IN (%s)"
                                 % ",".join("?" * len(gids)), gids)
                 con.execute("DELETE FROM templates WHERE id=?", (tid,))
                 con.commit()
@@ -8921,17 +9131,38 @@ class H(BaseHTTPRequestHandler):
             src = str(t["name"] or "").strip() or "模板"
             suffix = " 副本"
             base = src[:max(1, 32 - len(suffix))].rstrip() or "模板"[:1]
-            cand = (base + suffix)[:32]
-            k = 2
-            while q("SELECT id FROM templates WHERE name=?", (cand,), one=True) and k < 10000:
-                tail = " " + str(k)
-                room = max(1, 32 - len(suffix) - len(tail))
-                cand = (base[:room].rstrip() + suffix + tail)[:32]
-                k += 1
-            q("INSERT INTO templates(name,json,updated_at) VALUES(?,?,?)", (cand, t["json"], now()))
-            _nr = q("SELECT id FROM templates WHERE name=?", (cand,), one=True)
-            if _nr:
-                config_history_add("template", str(_nr["id"]), cand, t["json"] or "{}", u["username"])
+            # 单事务：查重名 → 插入副本 → 写配置历史；历史失败则副本不落库（不出现无历史的副本）
+            src_json = t["json"] or "{}"
+            con = sqlite3.connect(DB, timeout=15)
+            cand = ""
+            try:
+                con.execute("PRAGMA busy_timeout=5000")
+                con.execute("PRAGMA synchronous=NORMAL")
+                con.execute("BEGIN IMMEDIATE")
+                cand = (base + suffix)[:32]
+                k = 2
+                while con.execute("SELECT 1 FROM templates WHERE name=?", (cand,)).fetchone() and k < 10000:
+                    tail = " " + str(k)
+                    room = max(1, 32 - len(suffix) - len(tail))
+                    cand = (base[:room].rstrip() + suffix + tail)[:32]
+                    k += 1
+                cur = con.execute("INSERT INTO templates(name,json,updated_at) VALUES(?,?,?)",
+                                  (cand, t["json"], now()))
+                nid = int(cur.lastrowid or 0)
+                if nid:
+                    config_history_add("template", str(nid), cand, src_json, u["username"], con=con)
+                con.commit()
+            except Exception:
+                try:
+                    con.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                try:
+                    con.close()
+                except Exception:
+                    pass
             audit(u["username"], "复制模板", target=cand, detail="来自 " + src, ip=ip)
             return self.redirect("/templates?info=" + quote("已复制模板：" + cand))
         return self._send(404, "not found", "text/plain; charset=utf-8")

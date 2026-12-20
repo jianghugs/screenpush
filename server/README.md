@@ -79,7 +79,7 @@ cat /opt/fleet/data/bootstrap-admin.txt
 | GET | `/devices.csv` | 按当前筛选导出设备清单 CSV（UTF-8 BOM，最多 5000 行；含 APK 版本/重连/自适应列）。与 `/devices` 共用 `_devices_where`，保留 `q`/`fgroup`/`st`/`fver`/`fcfg`/`alert`/`sort`/`dir`；`alert=hot/temp/low/offline/any` 与页面同一告警语义（`hot`/`temp`/`low`=在线且对应 kind 未确认；`offline`=离线未确认；`any`=全部未确认） |
 | GET | `/device?id=<device_id>` | 设备详情：指标、近 24h 趋势、当前生效配置及来源、配置层级、最近事件（需 audit 权限）；可用 JSON 编辑/清除单设备覆盖，也可直接编辑分组/ADB 序列号/备注，具备 `token` 权限时还有「删除设备」按钮；`?auto=30|60|120` 自动刷新 |
 | GET | `/dispatch` | 按模板下发：选模板后勾分组（批量）/ 勾单台或多台设备 |
-| GET | `/config-history?kind=template&id=<tid>` | 配置历史与字段差异：模板（`kind=template` 必须指定 `id`）或全局默认（`kind=global`），最近 200 条供查看；当前时间取全局 `config_history WHERE kind='global'` 的 `MAX(ts)`，无记录为 `0` 展示「—」。展示/确认/回滚/去重统一归一（`_cfg_norm_dict`：空键、`null`、空串等于缺省键，键序无关；`_cfg_diff` 与 `_cfg_json_clean` 同规范，显示「一致」即回滚判定「无需回滚」）。仅 `dispatch` 角色可走回滚表单 |
+| GET | `/config-history?kind=template&id=<tid>` | 配置历史与字段差异：模板（`kind=template` 必须指定 `id`）或全局默认（`kind=global`），最近 200 条供查看；当前时间取全局 `config_history WHERE kind='global'` 的 `MAX(ts)`，无记录为 `0` 展示「—」。展示/确认/回滚/去重统一归一（`_cfg_norm_dict`：空键、`null`、空串等于缺省键，键序无关；`_cfg_diff` 与 `_cfg_json_clean` 同规范，显示「一致」即回滚判定「无需回滚」）。快照 `name` 记写入当时的模板名：改名/改配置时旧快照保留旧名、新快照记新名。历史插入与裁剪（`config_history_add`，按 `ts DESC, id DESC` 稳定保留最近 `CFG_HISTORY_KEEP`=50 条；裁剪失败与插入同滚动）与模板/全局默认保存、回滚在同一 `BEGIN IMMEDIATE` 事务内提交或回滚。仅 `dispatch` 角色可走回滚表单 |
 | GET | `/groups` `/templates` | 分组管理、配置模板管理 |
 | GET | `/audit` `/users` `/me` | 操作日志（`?q=` 对操作人/动作/对象/内容/IP 模糊搜索）、用户管理、改密 |
 | GET | `/audit.csv` | 按当前筛选（含 `q` 关键词）导出操作日志 CSV（UTF-8 BOM，最多 5000 行） |
@@ -100,7 +100,7 @@ cat /opt/fleet/data/bootstrap-admin.txt
 | POST | `/devices/rotate-dlkey` | 更换 APK 下载码（16 位 hex，旧下载链接立即失效） |
 | POST | `/devices/apk/upload` | 上传新的 APK 版本（仅 `token` 权限 + CSRF；`multipart/form-data`：`apk` 文件、`version`（如 4.5）、可选 `ver_code`、可选 `notes`）。**该路由单独放开大 body（≤256MB）并走专用流式 multipart 解析**（不整包进内存、不影响其它路由的 256KB 上限）；校验 ZIP 魔数 `PK\x03\x04`；保存为 `DATA/dl/versions/push-v<version>.apk`，写 `versions.json` 元数据（版本/大小/sha256/上传人/时间/ver_code/备注），自动设为当前版本并同步 `push.apk` 兼容入口，写审计（不含下载码） |
 | POST | `/devices/apk/switch` | 把版本列表里的某个版本设为当前（仅 `token`，走确认页 + CSRF；`file=push-v<版本>.apk`）；切换后 `/push.apk` 与旧链接立即返回该版本，写审计 |
-| POST | `/devices/apk/delete` | 删除一个旧版本（仅 `token`，走确认页 + CSRF）；当前版本不可删（服务端校验）；删除 `versions/<file>` 与 `versions.json` 记录，写审计 |
+| POST | `/devices/apk/delete` | 删除一个旧版本（仅 `token`，走确认页 + CSRF）；当前版本不可删（服务端校验）；删除 `versions/<file>` 与 `versions.json` 记录，写审计。原子回滚：先备份 `versions.json` 原字节并把旧 APK 改名为同目录 `.del-*`，新元数据（临时文件 + fsync + 校验后 `os.replace`）发布成功后再清理备份；任一步失败则恢复 APK 与元数据并提示「已回滚，未删除」，不会出现「文件已删但元数据仍在」或同版本因幽灵条目被拒 |
 | POST | `/devices/clear-cfg` | 清除某台设备的单设备覆盖（回退到分组模板 / 全局默认）；仅 `approved=1`，事务内二次校验并写审计；未认证/已吊销明确错误、不 bump `cfg_version` |
 | POST | `/dispatch/apply` | 按模板下发：`group_ids`（可多个，设为组默认模板）+ `device_ids`（可多个，写单设备覆盖）。同一次同时选分组 G 和显式设备 D（D∈G）时**显式设备优先**：分组清覆盖排除本次显式选中的设备，随后为 D 整体写入本次模板覆盖（不保留 D 旧独有字段）；分组清覆盖与 bump 只针对 `approved=1`，未认证/已吊销的覆盖不动。确认页「将清除」计数/文案与最终一致 |
 | POST | `/groups/save` `/groups/apply` `/groups/delete` `/groups/move` | 分组增改、设分组默认模板、删除、上移/下移排序（写 groups.sort） |
@@ -135,7 +135,8 @@ cat /opt/fleet/data/bootstrap-admin.txt
   重复版本号拒绝（需先删除旧版本）。上传成功自动设为当前版本。
 - 切换 / 删除：版本列表里每个非当前版本有「设为当前」「删除」按钮（仅 `token` 可见），
   都先走 `confirm.html` 确认页（`_CONFIRM_PATHS` 已登记 `/devices/apk/switch`、`/devices/apk/delete`，
-  影响说明在 `_confirm_spec`）；删除当前版本会被服务端拒绝。
+  影响说明在 `_confirm_spec`）；删除当前版本会被服务端拒绝。删除/上传的元数据发布失败都会回滚到原文件与
+  原元数据，不报已删除/未保存；成功后才记审计。
 - 审计：`上传 APK 版本` / `切换 APK 当前版本` / `删除 APK 旧版本` / `下载 APK`；
   下载审计记版本、文件、大小、方式（login/key）、来源 IP、UA，**不记录下载码明文**。
 - 版本分布：设备页「APK 版本分布」卡按已认证设备的 `app_ver` 分组（`未知` 单列），显示台数 / 占比 /
@@ -208,7 +209,8 @@ settings.device_base（全局默认，/templates 页底部「全局默认」保�
 
 ## 配置历史、回滚与单设备覆盖
 
-- `/templates` 与 `/groups` 的配置修改会记 `config_history` 快照；`/config-history` 展示当前配置与历史快照的字段差异。
+- `/templates` 与 `/groups` 的配置修改会记 `config_history` 快照；`/config-history` 展示当前配置与历史快照的字段差异。模板保存/改名、模板删除、全局默认保存以及两种回滚都会 bump `cfg_version`，且**只 bump 已认证设备（`approved=1`）**——待认证/已吊销设备不 bump；模板保存/回滚只 bump 绑定到该模板的分组内已认证设备。
+- 配置历史写入（含裁剪）与上述状态变更在同一事务内：历史插入或裁剪失败时整个保存/回滚回滚，不会出现「模板已改但无历史」或「插入成功但裁剪失败」。
 - `POST /config-history/rollback`（`dispatch` + 服务端确认页）：提交 `history_id`，按快照恢复模板/全局默认，并使关联设备 `cfg_version` 前进；历史页显示的是差异和回滚状态，不会修改 `app/`。
 - 设备详情页可编辑**单设备覆盖 JSON**（`POST /device/override`，`dispatch`）。只接受白名单键和范围内的值，单次 JSON ≤16KB；清除单设备覆盖用 `/devices/clear-cfg`，批量清除用 `/devices/bulk-clear-cfg`。
 - 配置变更读 `devices.cfg_version`/`cfg_changed_at`；`_alert_scan` 的告警不是配置下发，不因备注写入新增待生效设备。备注只改 `note`，写入仍走原子旧值守卫并留审计；`name` / `group_id` 真实变更及模板/全局默认/分组应用/下发路径继续 bump 版本。
@@ -229,7 +231,7 @@ settings.device_base（全局默认，/templates 页底部「全局默认」保�
 
 - `online` 统一要求已批准且心跳仍在活动窗口（默认 30 分钟或该设备配置的 2×上报间隔 + 300 秒）。因此 MCP `list_fleet_devices` 仍保留 `approved`、`last_seen` 字段，但待认证/已吊销 `online=false`；设备页待认证区仅显示「最后上报 … · 非在线」，详情页/CSV 同样不标在线。
 - 重新注册已认证设备会退回待认证并清空运行态（CPU/内存/存储/温电量、rx/tx、在线时长/码率及该设备的告警静默）；保留名称、备注、配置版本等管理信息。已吊销同样不算在线、不产生告警或自动 Webhook；看板需关注、统计列表、Webhook 始终只覆盖 `approved=1`。
-- 审计统计：`days>=7` 且关键词非空时只有无条件 `COUNT(*)` 对 `audit NOT INDEXED` 扫描；时间/结果/调度索引及去重统计在单次只读快照的普通 `audit` 上进行，不以无法列寻址的被排除表执行聚合。当前页仍走规划器 `audit` + `ORDER BY ts DESC, id DESC`；计数、日期、成功/失败保持 `ts` 范围与所有筛选条件一致。
+- 审计统计：`days>=7` 且关键词非空时只有无条件 `COUNT(*)` 对 `audit NOT INDEXED` 扫描；时间/结果/调度索引及去重统计在单次只读快照的普通 `audit` 上进行，不以无法列寻址的被排除表执行聚合。当前页仍走规划器 `audit` + `ORDER BY ts DESC, id DESC`；计数、日期、成功/失败保持 `ts` 范围与所有筛选条件一致。统计缓存 key 与统计计算共用页面入口取的同一 `now_t`（近 24 小时边界、今日日期、7 天趋势、动作/操作人候选均以它为基准），不在 `_audit_stats` 内重新 `now()`，跨零点不会出现同一 key 混用两天口径。
 
 > 操作日志支持按结果（成功 / 失败）筛选，并可把当前筛选结果导出为 CSV；设备页支持把当前筛选结果导出为 CSV（均 UTF-8 BOM，Excel 可直接打开）。
 
