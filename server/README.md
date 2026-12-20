@@ -209,10 +209,10 @@ settings.device_base（全局默认，/templates 页底部「全局默认」保�
 
 ## 配置历史、回滚与单设备覆盖
 
-- `/templates` 与 `/groups` 的配置修改会记 `config_history` 快照；`/config-history` 展示当前配置与历史快照的字段差异。模板保存/改名、模板删除、全局默认保存以及两种回滚都会 bump `cfg_version`，且**只 bump 已认证设备（`approved=1`）**——待认证/已吊销设备不 bump；模板保存/回滚只 bump 绑定到该模板的分组内已认证设备。
+- `/templates` 与 `/groups` 的配置修改会记 `config_history` 快照；`/config-history?kind=template&id=<tid>` 展示当前配置与历史快照的字段差异。列表显示各快照名（`name`，旧库为空时仅显示时回退当前模板名 / `ref_id`，不改写旧行）与 `ref_id`；模板改名或删除后仍可按历史引用查看，不用当前模板名替换历史名。目标不存在时不标「与当前一致」、不提供回滚入口，只显示不可回滚原因。全局默认快照名为「全局默认」。模板保存/改名、模板删除、全局默认保存以及两种回滚都会 bump `cfg_version`，且**只 bump 已认证设备（`approved=1`）**——待认证/已吊销设备不 bump；模板保存/回滚只 bump 绑定到该模板的分组内已认证设备。
 - 配置历史写入（含裁剪）与上述状态变更在同一事务内：历史插入或裁剪失败时整个保存/回滚回滚，不会出现「模板已改但无历史」或「插入成功但裁剪失败」。
-- `POST /config-history/rollback`（`dispatch` + 服务端确认页）：提交 `history_id`，按快照恢复模板/全局默认，并使关联设备 `cfg_version` 前进；历史页显示的是差异和回滚状态，不会修改 `app/`。
-- 设备详情页可编辑**单设备覆盖 JSON**（`POST /device/override`，`dispatch`）。只接受白名单键和范围内的值，单次 JSON ≤16KB；清除单设备覆盖用 `/devices/clear-cfg`，批量清除用 `/devices/bulk-clear-cfg`。
+- `POST /config-history/rollback`（`dispatch` + 服务端确认页）：确认页只展示准确的当前模板名（若存在）及历史快照名；实际提交在 `BEGIN IMMEDIATE` 后重读 `config_history` 的目标 id/类型/引用和当前模板（全局默认读取当前值）。模板已删除、快照不存在/已裁剪/非法 JSON 时给出明确错误，整单回滚，不 bump、不写历史；恢复、bump、回滚前后两条历史（含裁剪）任一失败也整单回滚。不会修改 `app/`。
+- 设备详情页可编辑**单设备覆盖 JSON**（`POST /device/override`，`dispatch`）。白名单与范围校验、16KB 上限不变，兼容含旧字段的 JSON，仍按整份覆盖保存记录。编辑表单和保存回执明确标示 `codec=h265`、`screen_off` 为 **APK 当前不读取、仅保存记录（未生效）**，与模板/设备页提示一致；不更改下发协议、配置数据格式或 APK。其余字段继续按心跳下发规则生效，不因保存记录推断新能力已生效。清除单设备覆盖用 `/devices/clear-cfg`，批量清除用 `/devices/bulk-clear-cfg`。
 - 配置变更读 `devices.cfg_version`/`cfg_changed_at`；`_alert_scan` 的告警不是配置下发，不因备注写入新增待生效设备。备注只改 `note`，写入仍走原子旧值守卫并留审计；`name` / `group_id` 真实变更及模板/全局默认/分组应用/下发路径继续 bump 版本。
 
 ## 批量操作与下发生效回执
@@ -223,6 +223,7 @@ settings.device_base（全局默认，/templates 页底部「全局默认」保�
 ## 登录会话、令牌与推送
 
 - 登录页 `/login` 无 header：主题变量由 `_send` 在最终 HTML 的 `</head>` 前注入 `id="theme-def"`（沿用 `THEMES` 安全过滤），`/theme` 切换深色主题后未登录页颜色同步变化；配色选择器浮动右上角。
+- 登录 CSRF 使用现有 `lcsrf` 隐藏字段及 `fleet_lcsrf` Cookie，使用常量时间比较；`Origin` / `Referer` 同源检查仍在，但**不能替代**匹配的表单 token + cookie，缺任一项或不匹配均 403。每次渲染登录页（GET、401/400/429/403 错误页）生成新随机 token 并覆盖 cookie。登录 POST 各退出路径先撤销旧 cookie（`Max-Age=0`，HTTPS 同步带 `Secure`），成功 303 清除该 cookie，需重新 GET 登录页取得下一枚 token；限速计数和会话策略不变。校验依赖浏览器携带的 Cookie，服务端不保存一次性令牌清单，多进程共用同一轮换语义。
 - `/users` 显示登录会话，`POST /sessions/kick`（`users` + 确认页）删除会话后旧 cookie 立即失效；当前登录会话不可踢。改密会轮换当前会话并使其他会话失效。
 - `/mcp` 的「轮换 MCP 令牌」走 `POST /mcp/token/rotate`（`token` + 确认页），旧令牌立即 401，需复制 `/mcp` 新配置并重启 DSH。
 - 告警确认/静默后立即从看板「需关注」与后台 Webhook 排除，到期自动恢复；`viewer` 只能读告警。`/alerts/webhook` 保存审计明细只记 `scheme://host[:port]`，看板仅 `token` 可读回完整地址；`/audit` 展示时统一脱敏旧「修改告警 Webhook」行，防查询串、令牌、路径泄露。测试告警错误只记 HTTP 状态或固定失败类别，不回显 URL。Webhook 目标校验拒绝回环/私网/链路本地/多播/未指定/保留范围（含 IPv4 映射 IPv6、域名解析到这些范围、数字/十六进制等模糊主机名），DNS 结果也缓存在成功验证中；发送只用已验证 IP 并保留原始 Host/TLS SNI，不走环境代理，3xx 直接失败（不自动重定向；需要换地址应显式保存并重新校验）。Webhook 发送状态机持久化在 `alert_sent`：`status=ok` 成功后冷却 30 分钟（`next_attempt_at=成功时刻+1800`）；`status=fail` 失败后冷却 10 分钟；`status=sending` 为发送中（20 秒租约）。每次原子认领颁发新的随机 `lease_id`，失败/成功结算仅当仍为 `sending`、`lease_id` 匹配且租约未过期；过期后重新认领或新 attempt 结算后，旧 attempt 的迟到返回（即使失败/errcode 不同）不清除新租约、不写冷却/失败原因/成功审计。企业微信/钉钉 HTTP 200 但 JSON `errcode != 0` 视为失败并记 10 分钟冷却；错误文案只留 errcode 与脱敏后的短 errmsg（不含 URL/token）。清理按实际当前时间，已过租约的 sending 可回收。同轮最多 4 个并发、每条 2 秒超时。

@@ -24,6 +24,7 @@
 .htbl th{font:11px var(--mono);color:var(--dim2);text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);font-weight:500;background:var(--panel2);white-space:nowrap}
 .htbl td{padding:8px 10px;border-bottom:1px solid var(--line2);vertical-align:top;font-size:12px}
 .htbl td.mono{font:11px var(--mono);color:var(--dim);white-space:nowrap}
+.htbl td.snapname{color:var(--fg);font-weight:500;overflow-wrap:anywhere}
 .htbl td.summ{font:11px var(--mono);color:var(--dim);min-width:220px;max-width:420px;overflow-wrap:anywhere;line-height:1.65}
 .htbl td.opc{white-space:nowrap}
 .htbl .emptycell{padding:24px 14px;text-align:center;color:var(--dim2);font-size:12px}
@@ -57,17 +58,20 @@ button.primary:hover{background:color-mix(in srgb,var(--acc) 33%,var(--bg))}
 <section class="card">
 <h2>{{HEAD_TITLE}}<span class="r">最近 200 条 · 每个对象保留最近 50 条 · 差异 = 快照 → 当前配置</span></h2>
 <div class="curbox">
-<div class="cur-l">当前配置摘要</div>
+<div class="cur-l">{{CUR_LABEL}}</div>
+<div class="cur-v">{{CUR_STATE}}</div>
+<details{{CUR_JSON_HIDE}}><summary>当前配置摘要</summary>
 <div class="cur-v">{{CUR_SUMMARY}}</div>
 <div class="cur-t">最近更新：{{CUR_TS}}</div>
+</details>
 </div>
 <div class="wrapx">
 <table class="htbl">
 <caption class="sr">配置历史快照列表</caption>
-<thead><tr><th scope="col">历史</th><th scope="col">时间</th><th scope="col">操作人</th><th scope="col">快照摘要</th><th scope="col">与当前配置的字段差异（快照 → 当前）</th><th scope="col">操作</th></tr></thead>
+<thead><tr><th scope="col">历史</th><th scope="col">快照名</th><th scope="col">ref_id</th><th scope="col">时间</th><th scope="col">操作人</th><th scope="col">快照摘要</th><th scope="col">与当前配置的字段差异（快照 → 当前）</th><th scope="col">操作</th></tr></thead>
 <tbody>{{ROWS}}</tbody>
 </table>
 </div>
-<details class="curjson"><summary>查看当前配置 JSON</summary><pre>{{CUR_JSON}}</pre></details>
+<details class="curjson"{{CUR_JSON_HIDE}}><summary>查看当前配置 JSON</summary><pre>{{CUR_JSON}}</pre></details>
 </section>
 </main></body></html>

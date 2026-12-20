@@ -2751,6 +2751,13 @@ def config_history_add(kind, ref_id, name, json_text, actor, ts=None, con=None, 
         except Exception:
             pass
 
+def config_history_label(row, current_name=""):
+    """历史快照名优先；仅旧库无名时回退当前模板名 / ref_id，不回写旧行。"""
+    name = str(row["name"] or "").strip()
+    if name:
+        return name
+    return str(current_name or "").strip() or str(row["ref_id"] or "") or "（未记录名称）"
+
 # 操作日志页的聚合统计（总数 / 按日分组 / 24h 统计 / 动作候选 / 操作人候选）短 TTL 缓存：
 # 200k 行 × 180 天时同一筛选每 15 秒内只算一次；key 含全部筛选参数与本地自然日，避免筛选串用 / 跨日复用。
 _AUDIT_STAT_CACHE = {}
@@ -2874,6 +2881,11 @@ class H(BaseHTTPRequestHandler):
                          "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         for k, v in extra:
             self.send_header(k, v)
+        if self.command == "POST" and urlparse(self.path or "").path.rstrip("/") == "/login":
+            # 所有回给登录 POST 的响应只留一枚登录 CSRF Set-Cookie：失败页面为新 token，其余清旧。
+            if not any(k.lower() == "set-cookie" and str(v).lstrip().startswith(LOGIN_CSRF_COOKIE + "=") for k, v in extra):
+                for k, v in self._login_csrf_clear:
+                    self.send_header(k, v)
         self.end_headers()
         self._resp_sent = True
         if self.command != "HEAD":
@@ -3019,6 +3031,9 @@ class H(BaseHTTPRequestHandler):
                 pass
 
     def redirect(self, loc, extra=None):
+        # 登录 POST 的 303（包括成功）也要清除旧登录令牌，和 _send 的错误页保持同一语义。
+        if self.command == "POST" and urlparse(self.path or "").path.rstrip("/") == "/login":
+            extra = list(extra or []) + self._login_csrf_clear
         # 防 CRLF 响应头注入 / 非 latin-1 头崩溃：非法 Location 退化成 /
         if not isinstance(loc, str) or any(c in loc for c in "\r\n") or "\\" in loc:
             loc = "/"
@@ -3088,19 +3103,16 @@ class H(BaseHTTPRequestHandler):
         return ""
 
     def send_login(self, code=200, msg="", locked="", username="", retry_after=None):
-        """渲染登录页并保证浏览器持有本次登录表单的一次性 CSRF cookie。
+        """每次渲染登录页都生成新 token 并覆盖 cookie，POST 的各退出路径也须替换或清除它。
         部分浏览器隐私模式会给同站表单发 Origin: null 且不带 Referer，靠这个 token 仍可验证来源。"""
-        tok = self.login_csrf_cookie()
-        extra = None
-        if not tok or len(tok) < 16:
-            tok = secrets.token_urlsafe(24)
-            ck = "%s=%s; Path=/; Max-Age=3600; HttpOnly; SameSite=Lax" % (LOGIN_CSRF_COOKIE, tok)
-            if self.is_https():
-                ck += "; Secure"
-            extra = [("Set-Cookie", ck)]
+        tok = secrets.token_urlsafe(24)
+        ck = "%s=%s; Path=/; Max-Age=3600; HttpOnly; SameSite=Lax" % (LOGIN_CSRF_COOKIE, tok)
+        if self.is_https():
+            ck += "; Secure"
+        extra = [("Set-Cookie", ck)]
         if retry_after is not None:
             try:
-                extra = (extra or []) + [("Retry-After", str(max(1, int(retry_after))))]
+                extra.append(("Retry-After", str(max(1, int(retry_after)))))
             except Exception:
                 pass
         try:
@@ -3109,6 +3121,12 @@ class H(BaseHTTPRequestHandler):
             _brand = "models.jianghugs.shop"
         return self._send(code, page_login(msg, locked, username, lcsrf=tok, brand=_brand),
                           "text/html; charset=utf-8", extra)
+
+    def login_csrf_clear(self):
+        ck = "%s=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax" % LOGIN_CSRF_COOKIE
+        if self.is_https():
+            ck += "; Secure"
+        return [("Set-Cookie", ck)]
 
     def session(self):
         sid = self.cookie_sid()
@@ -3894,6 +3912,7 @@ class H(BaseHTTPRequestHandler):
                 n = q("SELECT COUNT(*) c FROM devices WHERE approved=1", one=True)["c"]
             hs = _cfg_norm_dict(_cfg_json_obj(h["json"]))
             ds = _cfg_diff(hs, _cfg_json_obj(cur_json))
+            hname = config_history_label(h, t["name"] if kind == "template" else "")
             parts = []
             for k, va, vb in ds[:12]:
                 parts.append("%s：%s → %s" % (k, _cfg_fmt(va, 60), _cfg_fmt(vb, 60)))
@@ -3910,7 +3929,7 @@ class H(BaseHTTPRequestHandler):
                         "回滚前会先把当前配置记一条历史快照，回滚后也会再记一条，仍可再回滚回来。",
                 "impacts": [
                     ("目标", target_line),
-                    ("回滚到", "历史 #%d · %s · 操作人 %s" % (hid, stxt, h["actor"] or "—")),
+                    ("回滚到", "历史 #%d · 快照名「%s」· %s · 操作人 %s" % (hid, hname, stxt, h["actor"] or "—")),
                     ("字段差异（快照 → 当前）", dline),
                     ("影响", "%d 台设备 cfg_version+1，下次心跳生效" % n),
                 ],
@@ -4202,7 +4221,8 @@ class H(BaseHTTPRequestHandler):
                 self._send(500, json.dumps({"code": 500, "msg": "internal error"}, ensure_ascii=False),
                            "application/json; charset=utf-8")
             else:
-                self._send(500, "500 internal server error", "text/plain; charset=utf-8")
+                self._send(500, "500 internal server error", "text/plain; charset=utf-8",
+                           self._login_csrf_clear() if p.rstrip("/") == "/login" else None)
         except Exception:
             pass
 
@@ -4251,8 +4271,6 @@ class H(BaseHTTPRequestHandler):
                 ck += "; Secure"
             return self.redirect(nxt, [("Set-Cookie", ck)])
         if p == "/login":
-            if self.current():
-                return self.redirect("/")
             return self.send_login()
         if p == "/api/v1/config":
             return self.api_config()
@@ -4307,6 +4325,7 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self._resp_sent = False
+        self._login_csrf_clear = []
         try:
             return self._do_POST()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -4365,6 +4384,9 @@ class H(BaseHTTPRequestHandler):
 
     def _do_POST(self):
         p = urlparse(self.path).path.rstrip("/") or "/"
+        if p == "/login":
+            # 从 POST 入口就撤销旧 cookie；成功、错误及未发出响应的异常路径都不能保留旧令牌。
+            self._login_csrf_clear = self.login_csrf_clear()
         # 请求走私防护：带 Transfer-Encoding 或重复 / 多值 Content-Length 直接拒绝并断连
         _cl_all = self.headers.get_all("Content-Length") or []
         if (self.headers.get("Transfer-Encoding") is not None or len(_cl_all) > 1
@@ -4515,11 +4537,16 @@ class H(BaseHTTPRequestHandler):
         return False
 
     def do_login(self, form):
-        ltok = (form.get("lcsrf") or [""])[0]
-        lck = self.login_csrf_cookie()
-        token_ok = bool(ltok and lck) and ct_eq(ltok, lck)
-        if not token_ok and not self.same_origin():
-            return self.send_login(403, "来源校验失败，请刷新页面后重试")
+        # 以下各次渲染都会生成新 token；成功则清除旧 cookie，异常时 _do_POST 入口记下的清理仍会发出。
+        try:
+            ltok = (form.get("lcsrf") or [""])[0]
+            lck = self.login_csrf_cookie()
+            token_ok = bool(ltok and lck) and ct_eq(ltok, lck)
+            if not token_ok:
+                return self.send_login(403, "来源校验失败，请刷新页面后重试")
+        except Exception:
+            self._login_csrf_clear = self.login_csrf_clear()
+            raise
         ip = client_ip(self)
         username = (form.get("username") or [""])[0].strip()
         password = (form.get("password") or [""])[0]
@@ -8545,31 +8572,51 @@ class H(BaseHTTPRequestHandler):
             return html.escape(str(v if v is not None else ""))
 
         ref = ""
+        cur_name = ""
+        t = None
+        cur_ts = 0
         if kind == "template":
             try:
                 tid = int((qs.get("id") or ["0"])[0] or 0)
             except Exception:
                 tid = 0
             t = q("SELECT id, name, json, updated_at FROM templates WHERE id=?", (tid,), one=True) if tid > 0 else None
-            if not t:
-                return self.redirect("/templates?err=" + quote("模板不存在或已删除，无法查看配置历史"))
-            cur_name = str(t["name"] or "")
-            cur_json = t["json"] or "{}"
             ref = str(tid)
-            hist = q("SELECT * FROM config_history WHERE kind='template' AND ref_id=? "
-                     "ORDER BY ts DESC, id DESC LIMIT 200", (ref,))
-            back_url = "/templates#tpl-%d" % tid
-            head_title = "配置历史 · 模板「%s」" % cur_name
-            kind_label = "模板 #%d" % tid
-            cur_ts = int(t["updated_at"] or 0)
+            if tid > 0:
+                hist = q("SELECT * FROM config_history WHERE kind='template' AND ref_id=? "
+                         "ORDER BY ts DESC, id DESC LIMIT 200", (ref,))
+            else:
+                hist = []
         else:
-            cur_name = "全局默认"
-            cur_json = self.setting("device_base") or "{}"
             hist = q("SELECT * FROM config_history WHERE kind='global' AND ref_id='' "
                      "ORDER BY ts DESC, id DESC LIMIT 200")
-            back_url = "/templates"
+        cur_name = str(t["name"] or "") if t else ""
+        cur_json = (t["json"] if t else self.setting("device_base")) or "{}"
+        if kind == "template":
+            cur_ts = int(t["updated_at"] or 0) if t else 0
+            # 以各历史行自身的名称与 ref_id 为锚点；不回退到当前模板名，也不因模板改名/删除丢弃快照。
+            snap_name = config_history_label(hist[0], cur_name) if hist else ""
+            if tid <= 0:
+                head_title = "配置历史 · 无有效模板引用"
+                kind_label = "无有效模板引用"
+            elif snap_name:
+                head_title = "配置历史 · 历史「%s」" % snap_name
+                kind_label = "模板 #%d（ref_id %s）" % (tid, ref)
+            else:
+                head_title = "配置历史 · 模板 #%d" % tid
+                kind_label = "模板 #%d（ref_id %s）" % (tid, ref)
+            if t:
+                cur_state = "当前模板仍存在；快照名称保留各次保存时的历史名称"
+            elif hist:
+                cur_state = "当前模板不存在或已删除；仅保留历史快照，不可回滚或对比当前配置"
+            else:
+                cur_state = "当前模板不存在或已删除；没有与 #%d 关联的历史快照" % tid
+            back_url = ("/templates#tpl-%d" % tid) if t else "/templates"
+        else:
             head_title = "配置历史 · 全局默认"
             kind_label = "全局默认"
+            cur_state = "当前全局默认配置"
+            back_url = "/templates"
             _g = q("SELECT MAX(ts) AS ts FROM config_history WHERE kind='global'", one=True)
             cur_ts = int((_g["ts"] if _g else None) or 0)
         cur_obj = _cfg_json_obj(cur_json)
@@ -8591,11 +8638,14 @@ class H(BaseHTTPRequestHandler):
 
         hrows = []
         for h in hist:
+            snap_name = config_history_label(h, cur_name if kind == "template" else "")
             hs = _cfg_norm_dict(_cfg_json_obj(h["json"]))
-            ds = _cfg_diff(hs, cur_obj)
+            ds = _cfg_diff(hs, cur_obj) if (kind == "global" or t) else []
             hts = int(h["ts"] or 0)
             tstr = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(hts)) if hts else "—"
-            if ds:
+            if kind == "template" and not t:
+                dhtml = '<span class="dim">目标模板已删除或不存在，无法对比当前配置</span>'
+            elif ds:
                 dhtml = "".join(
                     '<div class="df"><span class="dk">%s</span><span class="do">%s</span>'
                     '<span class="ar" aria-hidden="true">→</span><span class="dn">%s</span></div>'
@@ -8606,7 +8656,9 @@ class H(BaseHTTPRequestHandler):
                 dhtml = '<div class="diffs">' + dhtml + '</div>'
             else:
                 dhtml = '<span class="same">与当前配置一致</span>'
-            if not can_rollback:
+            if kind == "template" and not t:
+                op = '<span class="dim">目标模板已删除或不存在，不可回滚</span>'
+            elif not can_rollback:
                 op = '<span class="dim">只读角色</span>'
             elif not ds:
                 op = '<span class="dim">当前即此版</span>'
@@ -8621,12 +8673,12 @@ class H(BaseHTTPRequestHandler):
                       '<button class="mini primary" title="把当前配置整体恢复为该快照的 JSON（需二次确认）">回滚到本版</button>'
                       '</form>' % (csrf, int(h["id"]), esc(kind), esc(ref), html.escape(_bk)))
             hrows.append(
-                '<tr><td class="mono">#%d</td><td class="mono">%s</td><td>%s</td><td class="summ">%s</td>'
+                '<tr><td class="mono">#%d</td><td class="snapname">%s</td><td class="mono">%s</td><td class="mono">%s</td><td>%s</td><td class="summ">%s</td>'
                 '<td>%s</td><td class="opc">%s</td></tr>'
-                % (int(h["id"]), html.escape(tstr), esc(h["actor"] or "—"),
+                % (int(h["id"]), esc(snap_name), esc(h["ref_id"] or ""), html.escape(tstr), esc(h["actor"] or "—"),
                    esc(_summ(hs)), dhtml, op))
         if not hrows:
-            hrows.append('<tr><td colspan="6" class="emptycell">还没有历史快照：保存模板 / 全局默认（或执行一次回滚）后，'
+            hrows.append('<tr><td colspan="8" class="emptycell">还没有历史快照：保存模板 / 全局默认（或执行一次回滚）后，'
                          '这里会记录每次修改前后的配置，可逐字段对比并一键回滚。</td></tr>')
         cur_ts_s = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(cur_ts)) if cur_ts else "—"
         try:
@@ -8641,9 +8693,12 @@ class H(BaseHTTPRequestHandler):
             "HEAD_TITLE": html.escape(head_title),
             "KIND_LABEL": html.escape(kind_label),
             "CUR_NAME": html.escape(cur_name),
+            "CUR_LABEL": html.escape("当前配置摘要" if t or kind == "global" else "当前配置状态"),
+            "CUR_STATE": html.escape(cur_state),
             "CUR_SUMMARY": html.escape(_summ(cur_obj)),
             "CUR_TS": html.escape(cur_ts_s),
-            "CUR_JSON": html.escape(cur_pretty),
+            "CUR_JSON": html.escape(cur_pretty) if t or kind == "global" else "",
+            "CUR_JSON_HIDE": "" if t or kind == "global" else " hidden",
             "COUNT": str(len(hist)),
             "ROWS": "".join(hrows),
             "BACK_URL": html.escape(back_url),
@@ -8651,7 +8706,7 @@ class H(BaseHTTPRequestHandler):
         return self._send(200, body)
 
     def do_config_history_rollback(self, form, u):
-        """POST /config-history/rollback：把模板 / 全局默认恢复为某条历史快照（确认页由 _maybe_confirm 先渲染）。"""
+        """POST /config-history/rollback：确认页仅展示；在写锁内重读目标并校验快照，再原子回滚。"""
         if "dispatch" not in PERM.get(u["role"], set()):
             return self._send(403, "forbidden", "text/plain; charset=utf-8")
         ip = client_ip(self)
@@ -8664,83 +8719,71 @@ class H(BaseHTTPRequestHandler):
         if kind not in ("template", "global"):
             return self.redirect("/templates?err=" + quote("无效的历史类型"))
         ref = ref if kind == "template" else ""
-        h = q("SELECT * FROM config_history WHERE id=? AND kind=? AND ref_id=?", (hid, kind, ref), one=True)
-        if not h:
-            return self.redirect("/templates?err=" + quote("历史快照不存在"))
-        hobj = _cfg_json_obj(h["json"])
-        try:
-            json.loads(h["json"] or "{}")
-        except Exception:
-            return self.redirect("/templates?err=" + quote("历史快照内容不是合法 JSON"))
-        hobj = _cfg_norm_dict(hobj)
-        hjs = json.dumps(hobj, ensure_ascii=False)
         hback = "/config-history?" + urlencode([("kind", kind)] + ([("id", ref)] if kind == "template" else []))
         back = self._confirm_back(form, hback, ("/config-history", "/templates", "/"))
-        _hts = int(h["ts"] or 0)
-        _htxt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(_hts)) if _hts else "—"
         if kind == "template":
             try:
                 tid = int(ref)
             except Exception:
                 tid = 0
-            t = q("SELECT id, name, json FROM templates WHERE id=?", (tid,), one=True)
-            if not t:
-                return self.redirect("/templates?err=" + quote("模板不存在（可能已被删除）"))
-            old_js = t["json"] or "{}"
-            tname = str(t["name"] or ("#" + str(tid)))
-            if _cfg_json_clean(_cfg_json_obj(old_js)) == _cfg_json_clean(hobj):
-                return self.redirect(_with_flash(back, "info", "模板「%s」当前已是该版本配置，无需回滚" % tname))
-            con = sqlite3.connect(DB, timeout=15)
-            n = 0
-            try:
-                con.execute("PRAGMA busy_timeout=5000")
-                con.execute("PRAGMA synchronous=NORMAL")
-                con.execute("BEGIN IMMEDIATE")
-                _upd = con.execute("UPDATE templates SET json=?, updated_at=? WHERE id=?", (hjs, now(), tid))
-                if (_upd.rowcount or 0) <= 0:
-                    con.execute("ROLLBACK")
-                    return self.redirect("/templates?err=" + quote("模板不存在（可能已被删除）"))
-                con.execute("UPDATE devices SET cfg_version=cfg_version+1 WHERE approved=1 AND group_id IN "
-                            "(SELECT id FROM groups WHERE template_id=?)", (tid,))
-                # 回滚前（当前配置）+ 回滚后（恢复的配置）各记一条快照 → 历史里能再回滚回来；
-                # 与模板恢复同一事务，历史写入失败则整体回滚，不出现「已回滚但无历史」。
-                config_history_add("template", str(tid), tname, old_js, u["username"], con=con)
-                config_history_add("template", str(tid), tname, hjs, u["username"], con=con)
-                con.commit()
-            except Exception:
-                try:
-                    con.execute("ROLLBACK")
-                except Exception:
-                    pass
-                raise
-            finally:
-                try:
-                    con.close()
-                except Exception:
-                    pass
-            n = q("SELECT COUNT(*) c FROM devices WHERE approved=1 AND group_id IN "
-                  "(SELECT id FROM groups WHERE template_id=?)", (tid,), one=True)["c"]
-            audit(u["username"], "回滚模板配置", target=tname,
-                  detail="回滚到历史 #%d（%s · %s）· %d 台设备 cfg_version+1 · 下次心跳生效"
-                  % (hid, _htxt, h["actor"] or "—", n), ip=ip)
-            return self.redirect(_with_flash(back, "info",
-                                             "已回滚模板「%s」到历史 #%d，%d 台相关设备下次心跳生效" % (tname, hid, n)))
-        # kind == global
-        cur_js = json.dumps(self.base_cfg(), ensure_ascii=False)
-        if _cfg_json_clean(_cfg_json_obj(cur_js)) == _cfg_json_clean(hobj):
-            return self.redirect(_with_flash(back, "info", "全局默认当前已是该版本配置，无需回滚"))
         con = sqlite3.connect(DB, timeout=15)
-        n = 0
+        con.row_factory = sqlite3.Row
+        err = None
         try:
             con.execute("PRAGMA busy_timeout=5000")
             con.execute("PRAGMA synchronous=NORMAL")
             con.execute("BEGIN IMMEDIATE")
-            con.execute("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                        ("device_base", hjs))
-            con.execute("UPDATE devices SET cfg_version=cfg_version+1 WHERE approved=1")
-            config_history_add("global", "", "全局默认", cur_js, u["username"], con=con)
-            config_history_add("global", "", "全局默认", hjs, u["username"], con=con)
-            con.commit()
+            # 确认页到提交之间，快照可能被保存/回滚裁剪，模板也可能被删改；写锁内重读并验证，不能用旧页数据。
+            h = con.execute("SELECT * FROM config_history WHERE id=? AND kind=? AND ref_id=?",
+                            (hid, kind, ref)).fetchone()
+            t = None
+            if kind == "template":
+                t = con.execute("SELECT id, name, json FROM templates WHERE id=?", (tid,)).fetchone() if tid > 0 else None
+            if not h:
+                err = "历史快照 #%d 不存在（可能已被删除或裁剪），未执行回滚" % hid
+            elif kind == "template" and not t:
+                err = "模板 #%d 不存在（可能已被删除），无法回滚；历史快照 #%d 仍保留" % (tid, hid)
+            else:
+                try:
+                    hraw = json.loads(h["json"] or "{}")
+                except Exception:
+                    hraw = None
+                if not isinstance(hraw, dict):
+                    err = "历史快照 #%d 内容不是合法 JSON 对象，未执行回滚" % hid
+            if err:
+                con.execute("ROLLBACK")
+            else:
+                hobj = _cfg_norm_dict(hraw)
+                hjs = json.dumps(hobj, ensure_ascii=False)
+                _hts = int(h["ts"] or 0)
+                _htxt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(_hts)) if _hts else "—"
+                if kind == "template":
+                    old_js = t["json"] or "{}"
+                    tname = str(t["name"] or ("#" + str(tid)))
+                    if _cfg_json_clean(_cfg_json_obj(old_js)) == _cfg_json_clean(hobj):
+                        con.execute("ROLLBACK")
+                        return self.redirect(_with_flash(back, "info", "模板「%s」当前已是该版本配置，无需回滚" % tname))
+                    con.execute("UPDATE templates SET json=?, updated_at=? WHERE id=?", (hjs, now(), tid))
+                    con.execute("UPDATE devices SET cfg_version=cfg_version+1 WHERE approved=1 AND group_id IN "
+                                "(SELECT id FROM groups WHERE template_id=?)", (tid,))
+                    # 历史写锁内记回滚前后两份配置；任一条插入/裁剪失败则连同模板与版本一起回滚。
+                    config_history_add("template", str(tid), tname, old_js, u["username"], con=con)
+                    config_history_add("template", str(tid), tname, hjs, u["username"], con=con)
+                    n = con.execute("SELECT COUNT(*) FROM devices WHERE approved=1 AND group_id IN "
+                                    "(SELECT id FROM groups WHERE template_id=?)", (tid,)).fetchone()[0]
+                else:
+                    cur_js = con.execute("SELECT v FROM settings WHERE k='device_base'").fetchone()
+                    cur_js = (cur_js["v"] if cur_js else "") or "{}"
+                    if _cfg_json_clean(_cfg_json_obj(cur_js)) == _cfg_json_clean(hobj):
+                        con.execute("ROLLBACK")
+                        return self.redirect(_with_flash(back, "info", "全局默认当前已是该版本配置，无需回滚"))
+                    con.execute("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                                ("device_base", hjs))
+                    con.execute("UPDATE devices SET cfg_version=cfg_version+1 WHERE approved=1")
+                    config_history_add("global", "", "全局默认", cur_js, u["username"], con=con)
+                    config_history_add("global", "", "全局默认", hjs, u["username"], con=con)
+                    n = con.execute("SELECT COUNT(*) FROM devices WHERE approved=1").fetchone()[0]
+                con.commit()
         except Exception:
             try:
                 con.execute("ROLLBACK")
@@ -8752,7 +8795,14 @@ class H(BaseHTTPRequestHandler):
                 con.close()
             except Exception:
                 pass
-        n = q("SELECT COUNT(*) c FROM devices WHERE approved=1", one=True)["c"]
+        if err:
+            return self.redirect(_with_flash(back, "err", err))
+        if kind == "template":
+            audit(u["username"], "回滚模板配置", target=tname,
+                  detail="回滚到历史 #%d（%s · %s）· %d 台设备 cfg_version+1 · 下次心跳生效"
+                  % (hid, _htxt, h["actor"] or "—", n), ip=ip)
+            return self.redirect(_with_flash(back, "info",
+                                             "已回滚模板「%s」到历史 #%d，%d 台相关设备下次心跳生效" % (tname, hid, n)))
         audit(u["username"], "回滚全局默认", target="全局默认",
               detail="回滚到历史 #%d（%s · %s）· 全部已认证设备 %d 台 cfg_version+1 · 下次心跳生效"
               % (hid, _htxt, h["actor"] or "—", n), ip=ip)
@@ -9091,14 +9141,17 @@ class H(BaseHTTPRequestHandler):
         if p == "/templates/delete":
             tid = fint(form, "id")
             t = q("SELECT name FROM templates WHERE id=?", (tid,), one=True)
-            if not t:
-                return self.redirect("/templates?err=" + quote("模板不存在"))
             # 单连接单事务：解绑分组 + bump 组内已认证设备（approved=1）+ 删除模板，要么全成、要么全不成
             con = sqlite3.connect(DB, timeout=15)
+            con.row_factory = sqlite3.Row
             try:
                 con.execute("PRAGMA busy_timeout=5000")
                 con.execute("PRAGMA synchronous=NORMAL")
                 con.execute("BEGIN IMMEDIATE")
+                t = con.execute("SELECT name FROM templates WHERE id=?", (tid,)).fetchone()
+                if not t:
+                    con.execute("ROLLBACK")
+                    return self.redirect("/templates?err=" + quote("模板不存在"))
                 gids = [int(r[0]) for r in con.execute("SELECT id FROM groups WHERE template_id=?", (tid,))]
                 n = len(gids)
                 con.execute("UPDATE groups SET template_id=0 WHERE template_id=?", (tid,))
@@ -9125,20 +9178,23 @@ class H(BaseHTTPRequestHandler):
                 tid = fint(form, "id")
             except Exception:
                 tid = 0
-            t = q("SELECT name, json FROM templates WHERE id=?", (tid,), one=True)
-            if not t:
-                return self.redirect("/templates?err=" + quote("模板不存在"))
-            src = str(t["name"] or "").strip() or "模板"
-            suffix = " 副本"
-            base = src[:max(1, 32 - len(suffix))].rstrip() or "模板"[:1]
-            # 单事务：查重名 → 插入副本 → 写配置历史；历史失败则副本不落库（不出现无历史的副本）
-            src_json = t["json"] or "{}"
+            # 单事务：读源模板快照 → 查重名 → 插入副本 → 写配置历史；源/历史缺失或失败则副本不落库。
             con = sqlite3.connect(DB, timeout=15)
+            con.row_factory = sqlite3.Row
             cand = ""
+            src = ""
             try:
                 con.execute("PRAGMA busy_timeout=5000")
                 con.execute("PRAGMA synchronous=NORMAL")
                 con.execute("BEGIN IMMEDIATE")
+                t = con.execute("SELECT name, json FROM templates WHERE id=?", (tid,)).fetchone()
+                if not t:
+                    con.execute("ROLLBACK")
+                    return self.redirect("/templates?err=" + quote("模板不存在"))
+                src = str(t["name"] or "").strip() or "模板"
+                suffix = " 副本"
+                base = src[:max(1, 32 - len(suffix))].rstrip() or "模板"[:1]
+                src_json = t["json"] or "{}"
                 cand = (base + suffix)[:32]
                 k = 2
                 while con.execute("SELECT 1 FROM templates WHERE name=?", (cand,)).fetchone() and k < 10000:
@@ -9147,7 +9203,7 @@ class H(BaseHTTPRequestHandler):
                     cand = (base[:room].rstrip() + suffix + tail)[:32]
                     k += 1
                 cur = con.execute("INSERT INTO templates(name,json,updated_at) VALUES(?,?,?)",
-                                  (cand, t["json"], now()))
+                                  (cand, src_json, now()))
                 nid = int(cur.lastrowid or 0)
                 if nid:
                     config_history_add("template", str(nid), cand, src_json, u["username"], con=con)
@@ -10786,6 +10842,9 @@ class H(BaseHTTPRequestHandler):
                 '数值范围：width / height 64–4096 · fps 1–60 · bitrate_kbps 100–50000 · gop 1–60 · '
                 'report_sec 30–86400 · cpu_limit 1–100 · temp_limit 20–100 · battery_stop 0–100；'
                 'codec 仅 h264 / h265；auto_start / reconnect / screen_off 为 true / false；rtmp 为字符串（≤512）。'
+                '<div class="ov-cap" role="note"><b>字段能力提示</b>：以上是保存与校验范围，不代表 APK 全部读取。'
+                '<br><code>codec=h265</code>、<code>screen_off</code>：APK 当前不读取，仅保存记录（未生效）。'
+                '<br>其余字段仍按心跳下发规则生效；仅保存的记录不会使该能力在 APK 中生效。</div>'
                 '留空或 {} 不会保存（要删除覆盖请用上方「清除单设备覆盖」）。保存会以整份 JSON 覆盖原单设备覆盖'
                 '（version+1、cfg_version+1），设备下次心跳生效。</div>'
                 '<button class="primary save" type="submit">保存单设备覆盖</button>'
@@ -11291,11 +11350,14 @@ class H(BaseHTTPRequestHandler):
         if err_msg:
             audit(u["username"], "保存单设备覆盖", target=did, detail=err_msg, result="拒绝", ip=ip)
             return self.redirect(_with_flash(back, "err", err_msg))
+        saved_note = ""
+        if obj.get("codec") == "h265" or "screen_off" in obj:
+            saved_note = "；codec=h265 / screen_off 为 APK 当前不读取、仅保存记录（未生效）的字段"
         audit(u["username"], "保存单设备覆盖", target=did,
-              detail="保存 %d 个字段（%s）· 覆盖 v%d，cfg_version+1，下次心跳生效"
-                     % (len(obj), "、".join(obj.keys()), ver), ip=ip)
+              detail="保存 %d 个字段（%s）· 覆盖 v%d，cfg_version+1，下次心跳生效%s"
+                     % (len(obj), "、".join(obj.keys()), ver, saved_note), ip=ip)
         return self.redirect(_with_flash(back, "info",
-                                         "已保存单设备覆盖（%d 个字段，v%d），设备下次心跳生效" % (len(obj), ver)))
+                                         "已保存单设备覆盖（%d 个字段，v%d），设备下次心跳生效%s" % (len(obj), ver, saved_note)))
 
 
     def export_devices(self, _u=None):
