@@ -199,39 +199,6 @@ main.dash{max-width:2240px;display:flex;flex-direction:column;gap:12px}
 .qi.bad{color:var(--bad)} .qi.bad i{background:var(--bad)}
 .qi.warn{color:var(--warn)} .qi.warn i{background:var(--warn)}
 .qi.off{color:var(--dim2)}
-/* ---------- 布局 ---------- */
-.dash-split{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:12px;align-items:start}
-.col-main,.col-side{display:flex;flex-direction:column;gap:12px;min-width:0}
-.col-side{position:sticky;top:100px}
-/* ---------- 设备表 ---------- */
-.ds-bar{display:flex;gap:8px;padding:10px 15px;align-items:center;flex-wrap:wrap;border-bottom:1px solid var(--line2);background:var(--panel2)}
-.ds-bar input[type=text]{width:280px;min-width:150px;max-width:100%;padding:6px 9px}
-.ds-bar select{width:auto;min-width:112px;padding:6px 9px}
-.ds-reset{font:11.5px var(--mono);color:var(--dim);border-bottom:1px dashed var(--dim2);margin-left:2px}
-.ds-reset:hover{color:var(--fg);border-bottom-color:var(--acc)}
-.ds-wrap{overflow-x:auto;max-width:100%}
-.ds-wrap:focus-visible{outline:2px solid var(--acc);outline-offset:2px;border-radius:6px}
-table.ds-tbl{min-width:980px;font-size:12px}
-table.ds-tbl th{padding:7px 9px;font-size:10.5px;letter-spacing:.2px}
-table.ds-tbl td{padding:6px 9px}
-table.ds-tbl tbody tr:hover td{background:color-mix(in srgb,var(--acc) 15%,var(--bg))}
-table.ds-tbl td.num{font-size:11px}
-.ds-s{display:inline-flex;align-items:center;gap:3px;color:var(--dim2);white-space:nowrap}
-table.ds-tbl th a.ds-s:hover{color:var(--fg)}
-a.ds-s.on{color:var(--acc)}
-.ds-arrow{font-size:9px;line-height:1;opacity:.35}
-a.ds-s.on .ds-arrow{opacity:1}
-.ds-sub{font-size:10.5px}
-.ds-note{display:inline-block;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom;font-size:11px;color:var(--dim2)}
-.ds-apk{display:block;margin-top:2px;font:10.5px var(--mono);color:var(--dim2);white-space:nowrap}
-.ds-none{padding:24px 15px;color:var(--dim2);text-align:center}
-.tv.ok{color:var(--fg)} .tv.warn{color:var(--warn)} .tv.bad{color:var(--bad)} .tv.none{color:var(--dim2)}
-.ds-pgbar{display:flex;gap:5px;align-items:center;flex-wrap:wrap;padding:10px 15px;border-top:1px solid var(--line2)}
-.ds-pginfo{font:11px var(--mono);color:var(--dim2);margin-right:4px}
-.ds-pgb{display:inline-block;font:11px var(--mono);color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:4px 9px;background:var(--panel2);text-decoration:none}
-a.ds-pgb:hover{color:var(--fg);border-color:var(--acc)}
-.ds-pgb.on{color:var(--acc);border-color:var(--acc);background:color-mix(in srgb,var(--acc) 8%,transparent)}
-.ds-pgb.off{color:var(--dim2);opacity:.45}
 /* ---------- 右侧模板卡 ---------- */
 .side-sec{margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)}
 .ss-h{display:flex;align-items:center;gap:7px;margin-bottom:9px;min-width:0}
@@ -251,15 +218,6 @@ a.ds-pgb:hover{color:var(--fg);border-color:var(--acc)}
   .dists{grid-template-columns:repeat(2,minmax(0,1fr));gap:16px 24px}
   .trend{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
-@media (max-width:1400px) and (min-width:1181px){
-  .dash-split{grid-template-columns:minmax(0,1fr) 300px}
-  table.ds-tbl{min-width:0}
-  table.ds-tbl th,table.ds-tbl td{padding:5px 6px}
-  table.ds-tbl td.num .bar{width:34px;min-width:34px}
-  table.ds-tbl .pill{padding:2px 5px;font-size:10px}
-  table.ds-tbl .ds-note{max-width:150px}
-  .ds-bar input[type=text]{width:220px}
-}
 @media (min-width:2000px){
   .g-wrap{max-width:152px}
   .g-num b{font-size:34px}
@@ -268,8 +226,6 @@ a.ds-pgb:hover{color:var(--fg);border-color:var(--acc)}
 }
 @media (max-width:1180px){
   .ov-body{grid-template-columns:minmax(0,1fr);gap:14px}
-  .dash-split{grid-template-columns:minmax(0,1fr)}
-  .col-side{position:static}
 }
 @media (max-width:860px){
   .dists{grid-template-columns:minmax(0,1fr)}
@@ -280,14 +236,10 @@ a.ds-pgb:hover{color:var(--fg);border-color:var(--acc)}
   .wt-act{grid-column:1 / -1;justify-content:flex-start}
   .watch>.wt-row:first-child{border-top:1px solid var(--line2)}
 }
-.ds-dev{color:var(--fg);text-decoration:none}
-.ds-dev:hover{color:var(--acc);text-decoration:underline}
 .auto-links{font:11px var(--mono);color:var(--dim2);margin-left:10px;white-space:nowrap}
 .auto-links a{color:var(--dim);text-decoration:none;border-bottom:1px dotted var(--line)}
 .auto-links a:hover{color:var(--acc);border-color:var(--acc)}
 .auto-links .on{color:var(--acc)}
-.ds-detail{font:10.5px var(--mono);color:var(--dim2);margin-left:6px;text-decoration:none}
-.ds-detail:hover{color:var(--acc)}
 @media (max-width:620px){
   .ov-rings{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
   .wt-row{grid-template-columns:minmax(0,1fr)}
@@ -321,32 +273,24 @@ body{background:
 .drow:hover .dc{transform:scale(1.1);color:var(--fg)}
 .wt-row{transition:background-color .15s ease,box-shadow .15s ease,transform .15s ease}
 .wt-row:hover{transform:translateX(2px);box-shadow:inset 3px 0 0 var(--acc)}
-.ds-wrap{max-height:520px;overflow:auto;border:1px solid var(--line2);border-radius:11px}
-table.ds-tbl thead th{position:sticky;top:0;z-index:2;
-  background:color-mix(in srgb,var(--panel2) 94%, var(--panel));box-shadow:0 1px 0 var(--line)}
-table.ds-tbl tbody tr{transition:background-color .14s ease,box-shadow .14s ease}
-table.ds-tbl tbody tr:hover{box-shadow:inset 3px 0 0 var(--acc)}
-table.ds-tbl tbody tr:nth-child(even) td{background:color-mix(in srgb,var(--fg) 2.2%, transparent)}
-.ds-tbl .ds-dev{font-weight:600}
-.ds-pgb{border-radius:999px;transition:background-color .14s ease,transform .12s ease,border-color .14s ease}
-.ds-pgb:hover{transform:translateY(-1px)}
-.ds-pgb.on{box-shadow:0 4px 12px -8px var(--acc)}
 .tab{position:relative}
 .tab.on::after{content:"";position:absolute;left:9px;right:9px;bottom:0;height:2px;border-radius:2px;
   background:linear-gradient(90deg,var(--acc),color-mix(in srgb,var(--acc) 30%, transparent))}
 .wt-whf input[type=password]{width:220px;max-width:100%;padding:4px 7px;font-size:11px;font-family:var(--mono)}
 .wt-whf .wh-clr{display:inline-flex;align-items:center;gap:4px}
 .wt-whf .wh-en{display:inline-flex;align-items:center;gap:4px;color:var(--fg);font:11px var(--mono);white-space:nowrap}
+.gtpl-pad{padding:12px 15px 14px}
+.gtpl-pad>.side-sec,.gtpl-pad>.linkbtn,.gtpl-pad>.side-note,.gtpl-pad>form{max-width:640px}
 @keyframes v2-rise{from{opacity:0;transform:translateY(10px)} to{opacity:1;transform:none}}
 @media (prefers-reduced-motion: no-preference){
-  .dash>section.card,.dash>.card.rail,.dash>.dash-split{animation:v2-rise .46s cubic-bezier(.22,1,.36,1) both}
+  .dash>section.card,.dash>.card.rail{animation:v2-rise .46s cubic-bezier(.22,1,.36,1) both}
   .dash>section.card:nth-of-type(1){animation-delay:.03s}
   .dash>section.card:nth-of-type(2){animation-delay:.07s}
   .dash>.card.rail{animation-delay:.1s}
   .dash>section.card:nth-of-type(3){animation-delay:.13s}
   .dash>section.card:nth-of-type(4){animation-delay:.17s}
   .dash>section.card:nth-of-type(5){animation-delay:.21s}
-  .dash>.dash-split{animation-delay:.26s}
+  .dash>section.card:nth-of-type(6){animation-delay:.25s}
 }
 </style></head><body>
 <header><h1>手机集群 · 负载监控</h1>{{BANNER}}
@@ -390,23 +334,9 @@ table.ds-tbl tbody tr:nth-child(even) td{background:color-mix(in srgb,var(--fg) 
 <div class="watch">{{WATCH_LIST}}</div>
 {{ALERT_WEBHOOK_BOX}}
 </section>
-<div class="dash-split">
-<div class="col-main">
-<div class="card">
-<h2><span class="eb">06 / Devices</span><span class="t">设备负载</span><span class="r" title="表格与分页仅作用于筛选结果（{{MATCH_COUNT}} 台），不影响上方统计与图表">{{RESULT_INFO}}</span></h2>
-<form class="ds-bar" method="get" action="/" role="search" aria-label="筛选设备">{{F_HIDDEN}}
-<input type="text" name="q" value="{{F_Q}}" placeholder="搜索 ADB 序列号 / APK 设备号 / 备注 / 机型 / APK 版本" maxlength="120" aria-label="关键词搜索">
-<select name="st" aria-label="状态筛选">{{F_ST_OPTS}}</select>
-<button class="mini primary">筛选</button>{{RESET_LINK}}
-</form>
-<div class="ds-wrap" tabindex="0" role="region" aria-label="设备负载表格，可横向滚动">
-<table class="ds-tbl"><caption class="sr">设备负载</caption><thead><tr>{{THEAD}}</tr></thead>
-<tbody>{{DEVROWS}}</tbody></table></div>
-<div class="ds-pgbar">{{PAGER}}</div>
-</div>
-</div>
-<div class="col-side">
-<div class="card"><h2><span class="eb">07 / Template</span><span class="t">分组默认模板</span><span class="r">只作用于当前查看的分组</span></h2><div class="pad">
+<section class="card" id="gtpl">
+<h2><span class="eb">06 / Template</span><span class="t">分组默认模板</span><span class="r">只作用于当前查看的分组</span></h2>
+<div class="pad gtpl-pad">
 {{G_TPL_FORM}}
 <div class="side-sec">
 <div class="ss-h"><span class="eb">Effective</span><b class="gname">{{G_NAME}}</b></div>
@@ -419,7 +349,6 @@ table.ds-tbl tbody tr:nth-child(even) td{background:color-mix(in srgb,var(--fg) 
 </div>
 {{DISPATCH_LINK}}
 <div class="side-note">分组在「设备」页手动指定 · 每次下发都记入操作日志</div>
-</div></div>
 </div>
-</div>
+</section>
 </main><script src="/static/app.js" defer></script></body></html>

@@ -6505,13 +6505,6 @@ class H(BaseHTTPRequestHandler):
             gid = 0
         if gid < 0:
             gid = 0
-        kw = (qp.get("q") or [""])[0].strip()[:100]
-        st = (qp.get("st") or [""])[0].strip().lower()
-        if st not in ("online", "offline"):
-            st = ""
-        alert = (qp.get("alert") or [""])[0].strip().lower()
-        if alert not in ("hot", "temp", "low", "offline", "any"):
-            alert = ""
         watch_all = (qp.get("watch") or [""])[0].strip().lower() == "all"
         try:
             auto = int((qp.get("auto") or ["0"])[0])
@@ -6519,20 +6512,6 @@ class H(BaseHTTPRequestHandler):
             auto = 0
         if auto not in (30, 60, 120):
             auto = 0
-        sort_cols = ("name", "group", "cpu", "mem", "disk", "temp", "battery", "state", "last_seen")
-        sort_labels = {"name": "ADB 序列号", "group": "分组", "cpu": "CPU", "mem": "内存", "disk": "存储",
-                       "temp": "温度", "battery": "电量", "state": "状态", "last_seen": "上次上报"}
-        sort = (qp.get("sort") or ["group"])[0].strip().lower()
-        if sort not in sort_cols:
-            sort = "group"
-
-        def _defdir(k):
-            return "asc" if k in ("name", "group", "state") else "desc"
-
-        _raw_dir = (qp.get("dir") or [""])[0].strip().lower()
-        sdir = _raw_dir if _raw_dir in ("asc", "desc") else _defdir(sort)
-        per = 50
-
         def _live(r):
             return _device_online((r["approved"] if "approved" in r.keys() else 1), r["last_seen"], r["online_win"], tnow)
 
@@ -6566,7 +6545,7 @@ class H(BaseHTTPRequestHandler):
                     "WHERE d.approved=1 ORDER BY d.last_seen DESC, d.device_id")
         devs = [r for r in allrows if (r["gid"] or 0) == gid] if gid else list(allrows)
         # 每台设备生效告警阈值（与 cfg_for 同优先级：全局默认 → 分组模板 → 单设备覆盖）。
-        # 只算当前范围 devs（不是 allrows），且要在表格筛选前算好，供 alert=hot|temp|low 过滤复用。
+        # 只算当前范围 devs（不是 allrows）。
         limits = self.eff_limits([r["device_id"] for r in devs])
 
         def _lim(did):
@@ -6574,73 +6553,12 @@ class H(BaseHTTPRequestHandler):
                                        "src_cpu_limit": "全局默认", "src_temp_limit": "全局默认",
                                        "src_battery_stop": "全局默认"}
 
-        # 表格筛选（只影响表格/分页，不影响 KPI 与图表）
-        filt = list(devs)
-        if kw:
-            kk = kw.casefold()
-            filt = [r for r in filt
-                    if any(kk in _txt(r, f).casefold() for f in ("name", "device_id", "note", "model", "app_ver"))]
-        if st == "online":
-            filt = [r for r in filt if _live(r)]
-        elif st == "offline":
-            filt = [r for r in filt if not _live(r)]
-        # 告警小卡下钻：只留「在线且达各自生效阈值」的设备，与卡片计数口径一致
-        if alert == "hot":
-            filt = [r for r in filt if _live(r) and r["cpu"] is not None and r["cpu"] >= _lim(r["device_id"])["cpu_limit"]]
-        elif alert == "temp":
-            filt = [r for r in filt if _live(r) and r["temp"] is not None and r["temp"] >= _lim(r["device_id"])["temp_limit"]]
-        elif alert == "low":
-            filt = [r for r in filt if _live(r) and r["battery"] is not None and r["battery"] < _lim(r["device_id"])["battery_stop"]]
-        elif alert in ("offline", "any"):
-            # Same effective thresholds, online window and alert_ack filters as _alert_scan (status/cancel).
-            _watch_map = {it["device_id"]: it for it in _alert_scan(tnow=tnow, group_id=gid)["items"]}
-            filt = [r for r in filt if r["device_id"] in _watch_map and (alert == "any" or not _watch_map[r["device_id"]]["online"])]
-
-        # 排序：白名单列；空值/未分组始终排最后
-        filt.sort(key=lambda r: (-(r["last_seen"] or 0), _txt(r, "device_id")))
-        if sort in ("cpu", "mem", "disk", "temp", "battery"):
-            def _sk(r):
-                return r[sort]
-            _has = [r for r in filt if r[sort] is not None]
-            _nil = [r for r in filt if r[sort] is None]
-        elif sort == "last_seen":
-            def _sk(r):
-                return r["last_seen"]
-            _has = [r for r in filt if r["last_seen"]]
-            _nil = [r for r in filt if not r["last_seen"]]
-        elif sort == "state":
-            def _sk(r):
-                return 0 if _live(r) else 1
-            _has, _nil = filt, []
-        elif sort == "name":
-            def _sk(r):
-                return ((r["name"] or "").strip() or _txt(r, "device_id")).casefold()
-            _has, _nil = filt, []
-        else:
-            def _sk(r):
-                return (r["gname"] or "").casefold()
-            _has = [r for r in filt if r["gname"]]
-            _nil = [r for r in filt if not r["gname"]]
-        _has.sort(key=_sk, reverse=(sdir == "desc"))
-        filt = _has + _nil
-
-        total = len(filt)
-        pages = max(1, (total + per - 1) // per)
-        try:
-            page = int((qp.get("page") or ["1"])[0])
-        except Exception:
-            page = 1
-        if page < 1:
-            page = 1
-        if page > pages:
-            page = pages
-        prows = filt[(page - 1) * per: page * per]
-
         def _url(**over):
-            d = {"q": kw, "st": st, "alert": alert, "g": gid, "sort": sort, "dir": sdir, "page": page, "auto": auto, "watch": ("all" if watch_all else "")}
+            """看板内链接只带 g / auto / watch 三个参数（06 设备表格已移除，q/st/sort/page 不再用）。"""
+            d = {"g": gid, "auto": auto, "watch": ("all" if watch_all else "")}
             d.update(over)
             out = []
-            for k in ("q", "st", "alert", "g", "sort", "dir", "page", "auto", "watch"):
+            for k in ("g", "auto", "watch"):
                 v = d.get(k)
                 if k == "g":
                     try:
@@ -6656,44 +6574,12 @@ class H(BaseHTTPRequestHandler):
                         v = 0
                     if v <= 0:
                         continue
-                elif k == "page":
-                    try:
-                        v = int(v)
-                    except Exception:
-                        v = 1
-                    if v <= 1:
-                        continue
-                elif k in ("sort", "dir"):
-                    v = str(v)
                 else:
                     v = str(v or "")
                     if not v:
                         continue
                 out.append((k, v))
             return ("/?" + urlencode(out)) if out else "/"
-
-        def _th(label, key, num=False):
-            c = ' class="num"' if num else ''
-            if not key:
-                return '<th%s scope="col">%s</th>' % (c, label)
-            if sort == key:
-                nd = "desc" if sdir == "asc" else "asc"
-                arrow = "▲" if sdir == "asc" else "▼"
-                ac = "ds-s on"
-                aria = ' aria-sort="%s"' % ("ascending" if sdir == "asc" else "descending")
-            else:
-                nd = _defdir(key)
-                arrow = "↕"
-                ac = "ds-s"
-                aria = ""
-            href = html.escape(_url(sort=key, dir=nd, page=1))
-            return ('<th%s%s scope="col"><a class="%s" href="%s" title="按%s排序">%s <span class="ds-arrow">%s</span></a></th>'
-                    % (c, aria, ac, href, sort_labels.get(key, key), label, arrow))
-
-        thead = (_th("设备", "name") + _th("分组", "group") + _th("机型", "") +
-                 _th("CPU", "cpu", True) + _th("内存", "mem", True) + _th("存储", "disk", True) +
-                 _th("温度", "temp", True) + _th("电量", "battery", True) + _th("状态", "state") +
-                 _th("上次上报", "last_seen", True))
 
         # ===== 统计口径：当前范围内全部已批准设备 devs，不受 q/st 影响 =====
         on = [r for r in devs if _live(r)]
@@ -6804,9 +6690,9 @@ class H(BaseHTTPRequestHandler):
 
         _thr_tip = "阈值按每台设备生效配置：全局默认 → 分组模板 → 单设备覆盖（各设备可不同）"
         alert_cards = "".join([
-            _acard("高负载", hot, "在线 · " + _thr_txt("cpu_limit", "%", "≥"), "warn", _url(q="", st="", alert="hot", sort="cpu", dir="desc", page=1), _thr_tip),
-            _acard("过热", hot_t, "在线 · " + _thr_txt("temp_limit", "°C", "≥"), "bad", _url(q="", st="", alert="temp", sort="temp", dir="desc", page=1), _thr_tip),
-            _acard("低电量", low, "在线 · " + _thr_txt("battery_stop", "%", "<"), "warn", _url(q="", st="", alert="low", sort="battery", dir="asc", page=1), _thr_tip),
+            _acard("高负载", hot, "在线 · " + _thr_txt("cpu_limit", "%", "≥"), "warn", "#alerts", _thr_tip),
+            _acard("过热", hot_t, "在线 · " + _thr_txt("temp_limit", "°C", "≥"), "bad", "#alerts", _thr_tip),
+            _acard("低电量", low, "在线 · " + _thr_txt("battery_stop", "%", "<"), "warn", "#alerts", _thr_tip),
             _acard("待认证", pend,
                    ("全库 · 含已吊销 %d 台（需重新注册）" % pend_revoked) if pend_revoked else "全库 · 等待管理员批准",
                    "acc", "/devices"),
@@ -7069,7 +6955,7 @@ class H(BaseHTTPRequestHandler):
                     '<div class="gc-cell"><span>平均温度</span><b class="%s">%s</b></div>'
                     '<div class="gc-cell"><span>最高温</span><b class="%s">%s</b></div>'
                     '</div></a>'
-                    % (" on" if gid == g["id"] else "", _esc(_url(g=g["id"], page=1)), gname_,
+                    % (" on" if gid == g["id"] else "", _esc(_url(g=g["id"])), gname_,
                        gname_, gname_, n, r_cls, grate, n_on, n,
                        ("%d%%" % int(round(grate))) if n else "—",
                        _cls_pct(a_cpu), ("—" if a_cpu is None else "%d%%" % int(round(a_cpu))),
@@ -7219,84 +7105,13 @@ class H(BaseHTTPRequestHandler):
         else:
             state_badge = '<span class="pg-state warn"><i></i>%d 台离线</span>' % n_off
 
-        # ---------- 5. 设备表格 ----------
-        rows = []
-        for r in prows:
-            live = _live(r)
-            age = _age(r["last_seen"])
-            atitle = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["last_seen"])) if r["last_seen"] else ""
-            grp = ('<span class="pill">%s</span>' % _esc(r["gname"])) if r["gname"] else '<span class="pill off">未分组</span>'
-            _lr = _lim(_txt(r, "device_id"))
-            if r["temp"] is not None:
-                temp = '<span class="tv %s">%s°C</span>' % (_cls_tmp_d(r["temp"], _lr["temp_limit"]), _esc(r["temp"]))
-            else:
-                temp = '<span class="tv none">—</span>'
-            if r["battery"] is not None:
-                bat = '<span class="tv %s">%s%%</span>' % (_cls_bat_d(r["battery"], _lr["battery_stop"]), _esc(r["battery"]))
-            else:
-                bat = '<span class="tv none">—</span>'
-            nm = (r["name"] or "").strip()
-            _did = _txt(r, "device_id")
-            _dhref = _esc("/device?id=" + quote(_did, safe=""))
-            if nm:
-                dl = ('<a class="ds-dev" href="%s" title="查看设备详情">%s</a>'
-                      '<br><span class="dim mono ds-sub">%s</span>'
-                      '<a class="ds-detail" href="%s" title="查看设备详情">详情</a>'
-                      % (_dhref, _esc(nm), _esc(_did), _dhref))
-            else:
-                dl = ('<a class="ds-dev mono" href="%s" title="查看设备详情">%s</a>'
-                      '<a class="ds-detail" href="%s" title="查看设备详情">详情</a>'
-                      % (_dhref, _esc(_did), _dhref))
-            note = _txt(r, "note").strip()
-            if note:
-                dl += '<br><span class="ds-note" title="' + _esc(note) + '">' + _esc(note) + '</span>'
-            _apk_v = str(r["app_ver"] or "").strip()
-            apk_line = (('<br><span class="ds-apk">APK %s</span>' % _esc(_apk_v)) if _apk_v
-                        else '<br><span class="ds-apk">APK 未知</span>')
-            rows.append('<tr><td class="nm">' + dl + '</td><td>' + grp + '</td>'
-                        '<td class="dim">' + _esc(r["model"] or "") + apk_line + '</td>'
-                        '<td class="num">' + self.pct(r["cpu"]) + '</td>'
-                        '<td class="num">' + self.pct(r["mem"]) + '</td>'
-                        '<td class="num">' + self.pct(r["disk"]) + '</td>'
-                        '<td class="num">' + temp + '</td><td class="num">' + bat + '</td>'
-                        '<td><span class="pill ' + ("ok" if live else "off") + '">' + ("在线" if live else "离线") + '</span></td>'
-                        '<td class="num dim"' + (' title="' + _esc(atitle) + '"' if atitle else '') + '>' + age + '</td></tr>')
-        if not rows:
-            if not devs:
-                msg = "当前分组还没有已认证设备上报（APK 接入后自动出现）"
-            elif not total:
-                msg = "没有匹配的设备：换个关键词，或把状态筛选切回「全部状态」"
-            else:
-                msg = "本页没有数据"
-            rows.append('<tr><td colspan="10" class="dim ds-none">' + msg + '</td></tr>')
-        devrows = "".join(rows)
-
-        # 分页条
-        def _pl(pn, label):
-            return '<a class="ds-pgb" href="%s">%s</a>' % (html.escape(_url(page=pn)), label)
-
-        pgr = ['<span class="ds-pginfo">第 %d / %d 页 · 共 %d 条 · 每页 %d</span>' % (page, pages, total, per)]
-        pgr.append(_pl(1, "« 首页") if page > 1 else '<span class="ds-pgb off">« 首页</span>')
-        pgr.append(_pl(page - 1, "上一页") if page > 1 else '<span class="ds-pgb off">上一页</span>')
-        _lo = max(1, page - 2)
-        _hi = min(pages, page + 2)
-        if _lo > 1:
-            pgr.append('<span class="ds-pgb off">…</span>')
-        for pn in range(_lo, _hi + 1):
-            pgr.append('<span class="ds-pgb on">%d</span>' % pn if pn == page else _pl(pn, str(pn)))
-        if _hi < pages:
-            pgr.append('<span class="ds-pgb off">…</span>')
-        pgr.append(_pl(page + 1, "下一页") if page < pages else '<span class="ds-pgb off">下一页</span>')
-        pgr.append(_pl(pages, "尾页 »") if page < pages else '<span class="ds-pgb off">尾页 »</span>')
-        pager = "".join(pgr)
-
-        # 分组 tabs（保留 q/st/sort/dir）
+        # 分组 tabs
         chips = ['<a class="tab%s" href="%s"><span>全部</span><b>%d</b></a>'
-                 % (" on" if not gid else "", html.escape(_url(g=0, page=1)), len(allrows))]
+                 % (" on" if not gid else "", html.escape(_url(g=0)), len(allrows))]
         for g in glist:
             n = gcnt.get(int(g["id"]), 0)
             chips.append('<a class="tab%s" href="%s" title="切换到 %s"><span>%s</span><b>%d</b></a>' % (
-                " on" if gid == g["id"] else "", html.escape(_url(g=g["id"], page=1)),
+                " on" if gid == g["id"] else "", html.escape(_url(g=g["id"])),
                 html.escape(g["name"]), html.escape(g["name"]), n))
         chips.append('<a class="tab%s" href="/devices"><span>待认证</span><b>%d</b></a>'
                      % (" pend-hot" if pend else "", pend))
@@ -7325,16 +7140,6 @@ class H(BaseHTTPRequestHandler):
         if not allrows:
             banner += '<span class="chip warn">预览模式 · 等待设备上报</span>'
 
-        f_hidden = ('<input type="hidden" name="sort" value="%s"><input type="hidden" name="dir" value="%s">'
-                    % (html.escape(sort), html.escape(sdir)))
-        if gid:
-            f_hidden += '<input type="hidden" name="g" value="%d">' % gid
-        if auto:
-            f_hidden += '<input type="hidden" name="auto" value="%d">' % auto
-        if watch_all:
-            f_hidden += '<input type="hidden" name="watch" value="all">'
-        if alert:
-            f_hidden += '<input type="hidden" name="alert" value="%s">' % html.escape(alert)
         _auto_links = []
         for _av, _al in ((0, "关"), (30, "30s"), (60, "60s"), (120, "2m")):
             if _av == auto:
@@ -7343,19 +7148,7 @@ class H(BaseHTTPRequestHandler):
                 _auto_links.append('<a href="%s">%s</a>' % (html.escape(_url(auto=_av)), _al))
         auto_html = '<span class="auto-links">自动刷新：%s</span>' % " · ".join(_auto_links)
         auto_meta = ('<meta http-equiv="refresh" content="%d; url=%s">' % (auto, html.escape(_strip_flash(self.path)))) if auto else ""
-        f_st_opts = "".join('<option value="%s"%s>%s</option>' % (v, " selected" if st == v else "", lab)
-                            for v, lab in (("", "全部状态"), ("online", "在线"), ("offline", "离线")))
-        reset_link = ""
-        if kw or st or alert:
-            reset_link = '<a class="ds-reset" href="%s">清空搜索/状态/告警筛选</a>' % html.escape(_url(q="", st="", alert="", page=1))
-        _alert_lab = {"hot": "高负载（在线且 ≥ CPU 上限）", "temp": "过热（在线且 ≥ 温度上限）",
-                      "low": "低电量（在线且 < 低电量阈值）", "offline": "离线（已排除已确认/静默）",
-                      "any": "任一未静默告警（与需关注同口径）"}.get(alert, "")
-        result_info = ('匹配 <b>%d</b> 台 / 范围 %d 台 · 排序 %s %s%s'
-                       % (total, len(devs), sort_labels.get(sort, sort), "↑" if sdir == "asc" else "↓",
-                          (" · 告警筛选：" + _alert_lab) if _alert_lab else ""))
-
-        caliber_title = ("环形仪表与分布图按当前分组内全部已认证设备统计，不受下方搜索 / 状态 / 告警筛选影响；"
+        caliber_title = ("环形仪表与分布图按当前分组内全部已认证设备统计；"
                          "平均值只统计近 2×上报间隔（默认 30 分钟）内有心跳（在线）且该指标有上报的设备。分布分档：CPU / 内存 60% 起偏高、80% 起很高；"
                          "温度 40°C 起偏高、45°C 起很高（直方图仅示意分布，不是告警阈值）。"
                          "告警（高负载 / 过热 / 低电量）与「需关注」按每台设备生效阈值 cpu_limit / temp_limit / battery_stop 判定，"
@@ -7453,9 +7246,6 @@ class H(BaseHTTPRequestHandler):
             "WATCH_INFO": watch_info, "WATCH_LIST": watch_html,
             "ALERT_WEBHOOK_BOX": alert_webhook_box,
             "G_CHIPS": "".join(chips),
-            "F_HIDDEN": f_hidden, "F_Q": html.escape(kw), "F_ST_OPTS": f_st_opts, "RESET_LINK": reset_link,
-            "RESULT_INFO": result_info, "MATCH_COUNT": str(total),
-            "THEAD": thead, "DEVROWS": devrows, "PAGER": pager,
             "G_NAME": gname,
             "G_TPL_FORM": g_tpl_form, "DISPATCH_LINK": dispatch_link,
             "V_RTMP": html.escape(str(cfg.get("rtmp") or "（未设置）")),
