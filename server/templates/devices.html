@@ -237,7 +237,6 @@ a.fchip.clr:hover{border-color:transparent;background:transparent;color:var(--ac
 <input type="hidden" name="sort" value="{{SORT}}">
 <input type="hidden" name="dir" value="{{DIR}}">
 <input type="hidden" name="auto" value="{{AUTO}}">
-<input type="hidden" name="alert" value="{{F_ALERT}}">
 <div class="searchbox">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true" focusable="false"><circle cx="11" cy="11" r="6.5"/><path d="M15.8 15.8L20 20"/></svg>
 <input type="text" name="q" value="{{FQ}}" maxlength="64" placeholder="搜索 ADB 序列号 / APK 设备号 / 备注 / 机型 / APK 版本" aria-label="关键词搜索">
@@ -297,4 +296,15 @@ a.fchip.clr:hover{border-color:transparent;background:transparent;color:var(--ac
 </div>
 </section>
 </div>
-</main></body></html>
+</main>
+<script>
+(function () {
+  var f = document.querySelector('form.filters');
+  if (!f) return;
+  var sels = f.querySelectorAll('select');
+  for (var i = 0; i < sels.length; i++) {
+    sels[i].addEventListener('change', function () { f.submit(); });
+  }
+})();
+</script>
+</body></html>

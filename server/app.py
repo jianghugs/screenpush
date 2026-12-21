@@ -3402,6 +3402,11 @@ USERMENU = ('<div class="umenu"><span class="un"><b>%s</b></span><span>%s</span>
             '<button type="submit" class="out">登出</button></form></div>')
 
 # ---------- 请求处理 ----------
+# 设备页筛选下拉自动提交用的内联脚本（templates/devices.html 里唯一的 <script>）：
+# CSP 其余页面仍是 script-src 'none'；这里只放行这一份脚本的 sha256（CSP 哈希精确匹配）。
+_CSP_SCRIPT_SRC = "script-src 'sha256-2wrOr1olG6YAmWYYkgcKdmt08UJ6VcmoJKrjVTcJC5A='"
+
+
 class H(BaseHTTPRequestHandler):
     server_version = "fleet"
     sys_version = ""
@@ -3477,7 +3482,8 @@ class H(BaseHTTPRequestHandler):
         self.send_header("X-Robots-Tag", "noindex, nofollow")
         self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         self.send_header("Content-Security-Policy",
-                         "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+                         "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                         + _CSP_SCRIPT_SRC + "; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         for k, v in extra:
             self.send_header(k, v)
         if self.command == "POST" and urlparse(self.path or "").path.rstrip("/") == "/login":

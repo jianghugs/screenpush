@@ -103,7 +103,7 @@ python tools/migrate_sqlite_to_mysql.py --sqlite fleet_snapshot.db --host 192.16
   明文 HTTP（局域网直连）下浏览器会拒收 `__Host-` 前缀，自动回退为普通 Cookie `fleet`（HttpOnly + SameSite=Lax，无 Secure）；
   服务端只存 sid 的 sha256，默认 12 小时、勾「保持登录」7 天。
 - 每会话 CSRF token，所有 POST 表单校验；同一 IP + 同一账号 15 分钟内连续失败 5 次锁定 15 分钟。
-- 安全头：CSP(`script-src 'none'`)、HSTS、X-Frame-Options DENY、nosniff、Referrer-Policy、noindex。
+- 安全头：CSP（默认 `script-src 'none'`；仅设备页放行一段内联脚本的 sha256 哈希，用于筛选下拉选中即自动提交，见 `app.py` 的 `_CSP_SCRIPT_SRC` 与 `templates/devices.html` 末尾 `<script>`——改脚本必须同步更新哈希）、HSTS、X-Frame-Options DENY、nosniff、Referrer-Policy、noindex。
 - 所有写操作进 `audit` 表（操作人 / 动作 / 对象 / 明细 / 结果 / IP），页面不可编辑不可删除。
 
 ## 页面路由
