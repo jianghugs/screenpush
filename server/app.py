@@ -12528,5 +12528,12 @@ def main():
     print("[fleet] listening on :%d  db=%s" % (PORT, DB), flush=True)
     srv.serve_forever()
 
+# 给 MCP 业务模块注入宿主全局（q/qx/audit/client_ip/_mcp_write_hit）
+_MCP_BUSINESS.q = q
+_MCP_BUSINESS.qx = qx
+_MCP_BUSINESS.audit = audit
+_MCP_BUSINESS.client_ip = client_ip
+_MCP_BUSINESS._mcp_write_hit = _mcp_write_hit
+
 if __name__ == "__main__":
     main()
