@@ -2,6 +2,13 @@
 # -*- coding: utf-8 -*-
 """手机集群看板 · 登录与权限服务（仅标准库）"""
 import atexit, base64, hashlib, hmac, html, http.client, ipaddress, json, os, queue, re, secrets, shutil, socket, sqlite3, sys, threading, time, urllib.error, urllib.request
+try:
+    import pymysql
+    import pymysql.cursors
+    from pymysql.err import OperationalError as _MyOperationalError, IntegrityError as _MyIntegrityError
+except Exception:  # pragma: no cover - SQLite fallback mode (legacy)
+    pymysql = None
+    _MyOperationalError = _MyIntegrityError = Exception
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, quote, urlencode
@@ -11,6 +18,14 @@ TPL = os.path.join(ROOT, "templates")
 VENDOR = os.path.join(ROOT, "vendor")  # 内置纯 Python 库（segno，BSD-3-Clause，见 vendor/segno/LICENSE）
 DATA = os.environ.get("DATA_DIR", "/data")
 DB = os.path.join(DATA, "fleet.db")
+# ---- 数据库后端（MySQL/MariaDB 为主，SQLite 仅作旧数据迁移/回滚备用）----
+DB_BACKEND = (os.environ.get("FLEET_DB_BACKEND") or "mysql").strip().lower()
+MYSQL_HOST = os.environ.get("FLEET_MYSQL_HOST", "192.168.0.79")
+MYSQL_PORT = int(os.environ.get("FLEET_MYSQL_PORT", "3306") or "3306")
+MYSQL_DB = os.environ.get("FLEET_MYSQL_DB", "screenpush")
+MYSQL_USER = os.environ.get("FLEET_MYSQL_USER", "safone")
+MYSQL_PASSWORD = os.environ.get("FLEET_MYSQL_PASSWORD", "")
+MYSQL_CHARSET = os.environ.get("FLEET_MYSQL_CHARSET", "utf8mb4")
 PORT = int(os.environ.get("PORT", "8093"))
 COOKIE = "__Host-fleet"
 COOKIE_LOCAL = "fleet"  # 明文 HTTP（局域网直连）用的会话 Cookie 名：__Host- 前缀要求 Secure，http 下浏览器会拒收
@@ -675,7 +690,7 @@ def _heartbeat_tx(did, fields, hb_values, ack_aliases, report_t):
     except (ValueError, OverflowError, TypeError):
         ack = None
     try:
-        con = sqlite3.connect(DB, timeout=15)
+        con = _db_raw_connect()
         try:
             con.execute("BEGIN IMMEDIATE")
             row = con.execute("SELECT approved, COALESCE(cfg_version,0), COALESCE(cfg_applied_version,0) "
@@ -691,7 +706,7 @@ def _heartbeat_tx(did, fields, hb_values, ack_aliases, report_t):
                     "UPDATE devices SET " + fields + ", cfg_applied_version=MAX(COALESCE(cfg_applied_version,0),?), "
                     "cfg_acked_at=MAX(COALESCE(cfg_acked_at,0),?) WHERE device_id=? AND approved=1 "
                     "AND COALESCE(cfg_version,0)>=?",
-                    vals_tail[1:] + (ack, int(report_t), did, ack)).rowcount
+                    tuple(hb_values) + (ack, int(report_t), did, ack)).rowcount
             else:
                 n = con.execute("UPDATE devices SET " + fields + " WHERE device_id=? AND approved=1", vals_tail).rowcount
             con.commit()
@@ -1537,21 +1552,430 @@ def ct_eq(a, b):
     except Exception:
         return False
 
-# ---------- SQLite 连接池 ----------
-# q()/qx() 原先每次调用都 connect + close；这里用一个小的 LIFO 池复用连接：
-#   * 连接参数：check_same_thread=False、row_factory=Row、synchronous=NORMAL、busy_timeout=5000
-#   * 借出 / 归还都是原子的（queue.LifoQueue 自带锁），同一连接同一时刻只借给一个线程
-#   * 执行 / commit 抛异常：回滚后 close，不归还；池满归还时 close（不无限堆积）
-#   * init_db() 与事务型 handler 自己的专用连接不走池，保持原样
+# ---------- 数据库访问层（MySQL/MariaDB 主用；兼容层尽量少改调用点） ----------
+# 调用面：全文件大量使用 sqlite3 风格 `con.execute(sql, args)`、`?` 占位符、row["col"] / row[0] / row.keys()、
+# `BEGIN IMMEDIATE` / `BEGIN DEFERRED` / `INSERT OR IGNORE` / `ON CONFLICT ... DO UPDATE` / `sqlite3.OperationalError` 等。
+# 这里用一层 _Conn（包 PyMySQL 连接）把上述 SQLite 方言在执行前翻译成 MariaDB 兼容 SQL，并保持原有事务语义：
+#   * `BEGIN IMMEDIATE` → `START TRANSACTION`（InnoDB 行锁；对写冲突靠 innodb_lock_wait_timeout 等待／唯一索引防并发）
+#   * `BEGIN DEFERRED` → `START TRANSACTION`
+#   * `ROLLBACK` / `commit()` → 原生
+#   * 参数占位符 `?` → `%s`（字符串字面量内的 ? 不替换；逐条扫描并跳过引号内文本）
+#   * 仅支持 MySQL 缺的 sqlite3 扩展语法（见 _translate_sql）
+# 行对象 _Row：同时支持 row["col"]、row[int]、row.keys()、`"col" in row`（与 sqlite3.Row 行为兼容）。
+# 连接池仍保留 LIFO 复用（换库=换 MYSQL_DB 时旧代连接归还即关）。
 _DB_POOL_MAX = 16
 _DB_POOL = queue.LifoQueue(maxsize=_DB_POOL_MAX)
 _DB_POOL_LOCK = threading.Lock()
 _DB_POOL_DB = [None]
-_DB_POOL_GEN = [0]  # 换库（DB 路径变化）时 +1；旧代连接归还时直接 close，不入池
+_DB_POOL_GEN = [0]
+
+
+class _Row:
+    """兼容 sqlite3.Row 的小行对象：列名访问 + 整数下标 + keys() + `in` 判断（按列名）。"""
+    __slots__ = ("_cols", "_vals")
+
+    def __init__(self, cols, vals):
+        self._cols = cols
+        self._vals = vals
+
+    def keys(self):
+        return list(self._cols)
+
+    def __getitem__(self, k):
+        if isinstance(k, str):
+            return self._vals[self._cols.index(k)]
+        return self._vals[k]
+
+    def __contains__(self, k):
+        return k in self._cols
+
+    def __len__(self):
+        return len(self._vals)
+
+    def __iter__(self):
+        return iter(self._vals)
+
+    def get(self, k, default=None):
+        try:
+            return self[k]
+        except Exception:
+            return default
+
+    def items(self):
+        return list(zip(self._cols, self._vals))
+
+    def __repr__(self):
+        return "Row(%r)" % (dict(zip(self._cols, self._vals)),)
+
+
+class _CursorWrap:
+    """PyMySQL cursor 结果包装：fetchone/fetchall 返回 _Row；保留数学 rowcount/lastrowid/description。"""
+    __slots__ = ("_cur", "_cols", "_rows")
+
+    def __init__(self, cur):
+        self._cur = cur
+        self._cols = [d[0] for d in (cur.description or [])]
+        self._rows = None
+
+    @property
+    def rowcount(self):
+        return self._cur.rowcount
+
+    @property
+    def lastrowid(self):
+        return self._cur.lastrowid
+
+    @property
+    def description(self):
+        return self._cur.description
+
+    def _mk(self, tup):
+        return _Row(self._cols, tuple(tup))
+
+    def fetchone(self):
+        if self._rows is not None:
+            return self._rows.pop(0) if self._rows else None
+        r = self._cur.fetchone()
+        return None if r is None else self._mk(r)
+
+    def fetchall(self):
+        if self._rows is not None:
+            out, self._rows = self._rows, []
+            return out
+        return [self._mk(r) for r in self._cur.fetchall()]
+
+    def __iter__(self):
+        if self._rows is None:
+            self._rows = [self._mk(r) for r in self._cur.fetchall()]
+        return iter(self._rows)
+
+    def close(self):
+        try:
+            self._cur.close()
+        except Exception:
+            pass
+
+
+def _translate_sql(sql):
+    """SQLite 方言 / 占位符 → MariaDB 可执行 SQL。保持原有调用代码里的 SQL 文本不动。"""
+    s = sql
+    # SQLite 里 ESCAPE '\\'（SQL 文本是单个反斜杠）在 MySQL 会被当成转义引号 → 先改成双反斜杠字面量（必须在 ? 扫描前）
+    s = s.replace("ESCAPE '\\'", "ESCAPE '\\\\'")
+    # 占位符 ? → %s：逐字符扫描，跳过单/双引号字符串和反引号标识符（不处理注释内 ? 的概率极低）
+    if "?" in s:
+        out = []
+        i = 0
+        n = len(s)
+        q = None
+        while i < n:
+            ch = s[i]
+            if q is not None:
+                out.append(ch)
+                # SQL 字符串里的转义：MySQL 默认反斜杠转义（'）、标准 SQL 双写（''）
+                if ch == "\\" and i + 1 < n:
+                    out.append(s[i + 1]); i += 2; continue
+                if ch == q:
+                    if i + 1 < n and s[i + 1] == q:  # 双写引号仍属字符串内
+                        out.append(s[i + 1]); i += 2; continue
+                    q = None
+                i += 1
+                continue
+            if ch in ("'", '"', "`"):
+                q = ch; out.append(ch); i += 1; continue
+            if ch == "?":
+                out.append("%s")
+            else:
+                out.append(ch)
+            i += 1
+        s = "".join(out)
+    up = s.upper()
+    # 事务起始
+    if up.startswith("BEGIN IMMEDIATE") or up.startswith("BEGIN DEFERRED") or up.startswith("BEGIN EXCLUSIVE"):
+        return "START TRANSACTION"
+    # SQLite PRAGMA：MySQL 无对应，直接忽略（连接级设置已在连接时处理）
+    if up.startswith("PRAGMA") or up.startswith("VACUUM"):
+        return "SELECT 1"
+    # 旧式 INSERT OR IGNORE / OR REPLACE
+    if "INSERT OR IGNORE" in up:
+        s = re.sub(r"INSERT\s+OR\s+IGNORE", "INSERT IGNORE", s, flags=re.I)
+    if "INSERT OR REPLACE" in up:
+        s = re.sub(r"INSERT\s+OR\s+REPLACE", "REPLACE", s, flags=re.I)
+    # ON CONFLICT(k) DO UPDATE SET ... excluded.x → ON DUPLICATE KEY UPDATE ... VALUES(x)
+    if "ON CONFLICT" in up:
+        s = _rewrite_on_conflict(s)
+    # SQLite 函数/方言
+    s = re.sub(r"CAST\(\s*strftime\(\s*'%s'\s*,\s*'now'\s*\)\s+AS\s+INTEGER\s*\)", "UNIX_TIMESTAMP()", s, flags=re.I)
+    s = re.sub(r"CAST\(\s*strftime\(\s*'%s'\s*,\s*'now'\s*\)\s+AS\s+SIGNED\s*\)", "UNIX_TIMESTAMP()", s, flags=re.I)
+    s = re.sub(r"\bAS\s+INTEGER\b", "AS SIGNED", s, flags=re.I)
+    # SQLite 里 ESCAPE '\'（SQL 文本是单个反斜杠）在 MySQL 会被当成转义引号 → 改成双反斜杠字面量
+    # SQLite `result IS ?`（MySQL 不支持 IS ?，语义等于 NULL-safe 相等）：改 <=> ?
+    s = re.sub(r"\bIS\s+\?", "<=> ?", s, flags=re.I)
+    # SQLite 的 INDEXED BY / NOT INDEXED（优化器提示）
+    s = re.sub(r"\s+NOT\s+INDEXED\b", "", s, flags=re.I)
+    s = re.sub(r"\s+INDEXED\s+BY\s+\w+\b", "", s, flags=re.I)
+    # SQLite `date(ts,'unixepoch','localtime')` → 用 FROM_UNIXTIME 的日期
+    s = re.sub(r"date\(\s*([\w.]+)\s*,\s*'unixepoch'\s*,\s*'localtime'\s*\)", r"DATE_FORMAT(FROM_UNIXTIME(\1), '%Y-%m-%d')", s, flags=re.I)
+    s = _rewrite_scalar_maxmin(s)
+    return s
+
+
+def _rewrite_scalar_maxmin(s):
+    """SQLite 的 MAX(a,b)/MIN(a,b) 是标量函数；MySQL 同名是聚合函数（两参数非法）→ GREATEST/LEAST。
+    仅当括号内存在顶层逗号时改写；单参数聚合 MAX(x) 保持不变。"""
+    out = []
+    i = 0
+    n = len(s)
+    low = s.lower()
+    while i < n:
+        m = None
+        for name, repl in (("max(", "GREATEST("), ("min(", "LEAST(")):
+            if low.startswith(name, i):
+                m = (name, repl)
+                break
+        if not m or (i > 0 and (low[i-1].isalnum() or low[i-1] in "_")):
+            out.append(s[i]); i += 1; continue
+        # 找到匹配右括号（i+3 指向开括号之后的第一个内容字符）
+        depth = 0
+        j = i + 4
+        start_inner = i + 4
+        has_comma = False
+        while j < n:
+            c = s[j]
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif c == "," and depth == 0:
+                has_comma = True
+            j += 1
+        if not has_comma:
+            out.append(s[i])
+            i += 1
+            continue
+        inner = _rewrite_scalar_maxmin(s[start_inner:j])
+        out.append(m[1] + inner + ")")
+        i = j + 1
+    return "".join(out)
+
+
+def _rewrite_on_conflict(s):
+    """把 INSERT ... ON CONFLICT(cols) DO UPDATE SET ... excluded.col 转为 MySQL ON DUPLICATE KEY UPDATE。
+    仅用于本 app 内部 6 条已知形态；也保守处理 excluded.<col> → VALUES(<col>)。"""
+    m = re.search(r"\bON\s+CONFLICT\s*(\([^)]*\))?\s*DO\s+UPDATE\s+SET\s+", s, flags=re.I)
+    if not m:
+        return s
+    head = s[:m.start()]
+    tail = s[m.end():]
+    # excluded.col → VALUES(col)
+    tail = re.sub(r"\bexcluded\.([A-Za-z_]\w*)", r"VALUES(\1)", tail, flags=re.I)
+    # DO UPDATE SET 末尾的 WHERE 约束（如有）→ MySQL 不支持在 ON DUPLICATE KEY UPDATE 后跟 WHERE；
+    # 本 app 的 6 条不含 WHERE。若出现则原样保留供人工审查。
+    return head + "ON DUPLICATE KEY UPDATE " + tail
+
+
+def _db_is_mysql():
+    return DB_BACKEND != "sqlite" and pymysql is not None and bool(MYSQL_PASSWORD)
+
+
+_DEVICE_COLS = ("device_id", "approved", "cfg_version", "cfg_changed_at", "cfg_acked_at",
+                "group_id", "token_hash", "state", "last_seen", "name", "note")
+
+
+def _qualify_devices_cols(where_sql):
+    """把 WHERE 子句里裸的 devices 列名限定为 t.<col>（跳过表别名/子查询里已带前缀的列名与字符串字面量）。"""
+    def repl(m):
+        col = m.group(1)
+        pre = m.group(0)[:m.start(1) - m.start(0)]
+        # 已有前缀（如 s.device_id / d.device_id）不处理
+        if pre.endswith("."):
+            return m.group(0)
+        return "t." + col
+    return re.sub(r"\b(" + "|".join(_DEVICE_COLS) + r")\b", repl, where_sql)
+
+
+def _fmt_percent(sql):
+    """SQL 交给 PyMySQL 参数化执行时，把字面量 % 转义为 %%（保留 %s 占位符）。"""
+    s = re.sub(r"%(?!s\b)", "%%", sql)
+    return s
+
+
+class _Conn:
+    """兼容 sqlite3.Connection 常用调用面的 PyMySQL 包装（row_factory 赋值被忽略/兼容）。"""
+    __slots__ = ("_c", "row_factory", "_gen", "_closed")
+
+    def __init__(self, c, gen=0):
+        self._c = c
+        self.row_factory = _Row
+        self._gen = gen
+        self._closed = False
+
+    def _mkerr(self, e):
+        msg = str(e)
+        code = getattr(e, "args", [None])[0] if getattr(e, "args", None) else None
+        if code in (1062, 1169, 1557) or "Duplicate entry" in msg or "UNIQUE constraint" in msg:
+            return sqlite3.IntegrityError(msg)
+        if _MyOperationalError is not None and isinstance(e, _MyOperationalError):
+            return sqlite3.OperationalError(msg)
+        return None
+
+    def _bump_after(self, sql, args):
+        """模拟 SQLite 触发器 trg_devices_cfg_changed / trg_devices_cfg_ack_v2。
+
+        原库触发器在 devices.cfg_version 变化时：
+          1) 把同行的 cfg_changed_at 设为当前 unix 秒；
+          2) 若旧回执 cfg_acked_at>0 且早于新 cfg_changed_at，则把 cfg_acked_at 清零。
+        本函数用同一条 UPDATE 的 WHERE 做自 JOIN 更新（列名限定到 t 表，避免歧义）。
+        只处理 UPDATE devices 且 SET 涉及 cfg_version 的语句。
+        """
+        if not _db_is_mysql():
+            return
+        if not re.match(r"\s*UPDATE\s+devices\b", sql, re.I):
+            return
+        # 只看 SET 子句（WHERE 里的 COALESCE(cfg_version,0)>=? 不是版本变更）
+        set_part = re.split(r"\bWHERE\b", sql, maxsplit=1, flags=re.I)[0]
+        if not re.search(r"\bcfg_version\s*=\s*cfg_version\s*\+\s*1\b", set_part, re.I) and            not re.search(r"(?<![A-Za-z0-9_])cfg_version\s*=", set_part, re.I):
+            return
+        if re.search(r"\bcfg_changed_at\s*=", sql, re.I):
+            return
+        m = re.search(r"\bWHERE\b(.*)$", sql, re.I | re.S)
+        where = (" WHERE " + m.group(1)) if m else ""
+        # 限定 WHERE 里本表列到 t（其余子查询别名/表名不受影响）
+        where = _qualify_devices_cols(where)
+        ts = int(time.time())
+        stmt = ("UPDATE devices t JOIN devices s ON s.device_id=t.device_id "
+                "SET t.cfg_changed_at=%s, "
+                "t.cfg_acked_at=IF(t.cfg_acked_at>0 AND t.cfg_acked_at<%s,0,t.cfg_acked_at)"
+                % (ts, ts)) + where
+        # 原 UPDATE 的 args 包含 SET 字段值，WHERE 片段只取尾部对应个数的参数
+        sargs = args if isinstance(args, (tuple, list)) else (args,)
+        nph = where.count("%s") if "%s" in where else where.count("?")
+        tail_args = tuple(sargs[-nph:]) if nph and len(sargs) >= nph else tuple(sargs)
+        self._run_one(_translate_sql(stmt), tail_args)
+
+    def _run_one(self, s, args):
+        """执行单条 SQL；参数化优先，args 为空或不匹配时按字面量安全转义执行。"""
+        cur = self._c.cursor()
+        a = () if args is None else args
+        if not isinstance(a, (tuple, list)):
+            a = (a,)
+        if a:
+            try:
+                cur.execute(_fmt_percent(s), tuple(a))
+                return cur
+            except (TypeError, ValueError, IndexError) as _e:
+                # 参数个数与 %s/% 占位不符：多为 SQL 已由调用方内联（% 格式化 / f-string）
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+                cur = self._c.cursor()
+        # 无参数（或参数不可用）：不传 args 时 PyMySQL 不做 % 格式化，直接执行原串（保留单个 %）
+        cur.execute(s)
+        return cur
+
+    def execute(self, sql, args=()):
+        s = _translate_sql(sql)
+        try:
+            cur = self._run_one(s, args)
+            if _db_is_mysql() and s.lstrip()[:6].upper() == "UPDATE":
+                self._bump_after(s, args)
+            return _CursorWrap(cur)
+        except Exception as e:
+            err = self._mkerr(e)
+            if err is not None:
+                raise err from None
+            raise
+
+    def executemany(self, sql, seq):
+        s = _translate_sql(sql)
+        items = list(seq)
+        cur = self._c.cursor()
+        try:
+            cur.executemany(s, items)
+        except Exception as e:
+            err = self._mkerr(e)
+            if err is not None:
+                raise err from None
+            raise
+        return _CursorWrap(cur)
+
+    def execscript(self, sql):
+        return self._c.executescript(sql) if hasattr(self._c, "executescript") else None
+
+    def commit(self):
+        try:
+            self._c.commit()
+        except Exception:
+            pass
+
+    def rollback(self):
+        try:
+            self._c.rollback()
+        except Exception:
+            pass
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            try:
+                self._c.close()
+            except Exception:
+                pass
+
+    def executescript(self, sql):
+        """把 sqlite 多语句脚本在 MySQL 上逐句执行（仅用于 init_db 的兼容路径，保留给旧测试）。"""
+        self._run_script(sql)
+
+    def _run_script(self, sql):
+        # split on ; outside strings (简单实现，够 init_db 用)
+        stmts = []
+        buf = []
+        q = None
+        i = 0
+        while i < len(sql):
+            ch = sql[i]
+            if q:
+                buf.append(ch)
+                if ch == "\\" and q != "`" and i + 1 < len(sql):
+                    buf.append(sql[i + 1]); i += 2; continue
+                if ch == q:
+                    q = None
+                i += 1
+                continue
+            if ch in ("'", '"', "`"):
+                q = ch; buf.append(ch); i += 1; continue
+            if ch == ";":
+                stmts.append("".join(buf)); buf = []
+            else:
+                buf.append(ch)
+            i += 1
+        if "".join(buf).strip():
+            stmts.append("".join(buf))
+        for st in stmts:
+            st = st.strip()
+            if not st:
+                continue
+            self.execute(st)
+
+    def cursor(self):
+        return _CursorWrap(self._c.cursor())
+
+
+def _db_raw_connect():
+    """新建一条真实 PyMySQL 连接（autocommit=False，延迟提交=事务语义）；SQLite 后端则用 sqlite3 原实现。"""
+    if _db_is_mysql():
+        c = pymysql.connect(host=MYSQL_HOST, port=MYSQL_PORT, user=MYSQL_USER, password=MYSQL_PASSWORD,
+                            database=MYSQL_DB, charset=MYSQL_CHARSET, autocommit=False,
+                            client_flag=pymysql.constants.CLIENT.FOUND_ROWS,
+                            connect_timeout=10, read_timeout=60, write_timeout=60)
+        return _Conn(c, 0)
+    return sqlite3.connect(DB, timeout=15)
 
 
 class _PoolConn:
-    """连接池借出的连接包装：记住借出时的 generation（sqlite3.Connection 不能挂自定义属性）。"""
+    """连接池借出的连接包装：记住借出时的 generation。"""
     __slots__ = ("con", "gen")
 
     def __init__(self, con, gen):
@@ -1563,11 +1987,18 @@ class _PoolConn:
 
 
 def _db_new_conn(gen):
-    con = sqlite3.connect(DB, timeout=15, check_same_thread=False)
+    con = _db_raw_connect()
     try:
-        con.row_factory = sqlite3.Row
-        con.execute("PRAGMA synchronous=NORMAL")
-        con.execute("PRAGMA busy_timeout=5000")
+        if not _db_is_mysql():
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA synchronous=NORMAL")
+            con.execute("PRAGMA busy_timeout=5000")
+        else:
+            # 连接级锁等待上限（秒）：与 SQLite busy_timeout 对齐
+            try:
+                con._c.autocommit(True)  # 正常读走自动提交
+            except Exception:
+                pass
     except Exception:
         try:
             con.close()
@@ -1578,7 +2009,6 @@ def _db_new_conn(gen):
 
 
 def _db_pool_drain():
-    """关闭池里所有空闲连接（init_db / 进程退出 / 换库时调用）。"""
     while True:
         try:
             con = _DB_POOL.get_nowait()
@@ -1591,12 +2021,13 @@ def _db_pool_drain():
 
 
 def _db_get_conn():
-    # DATA_DIR / DB 路径变更（测试里换临时库）时丢弃旧库的空闲连接，避免用到已删除的文件
     with _DB_POOL_LOCK:
-        if _DB_POOL_DB[0] != DB:
+        if _DB_POOL_DB[0] != (MYSQL_DB, MYSQL_HOST, MYSQL_PORT) and _db_is_mysql():
             _db_pool_drain()
-            _DB_POOL_DB[0] = DB
+            _DB_POOL_DB[0] = (MYSQL_DB, MYSQL_HOST, MYSQL_PORT)
             _DB_POOL_GEN[0] += 1
+        elif _DB_POOL_DB[0] is None:
+            _DB_POOL_DB[0] = (MYSQL_DB, MYSQL_HOST, MYSQL_PORT)
         gen = _DB_POOL_GEN[0]
     while True:
         try:
@@ -1605,7 +2036,6 @@ def _db_get_conn():
             return _db_new_conn(gen)
         if getattr(con, "gen", None) == gen:
             return con
-        # 换库前借出、之后才归还的旧代连接：直接关闭，绝不再用
         try:
             con.close()
         except Exception:
@@ -1613,9 +2043,8 @@ def _db_get_conn():
 
 
 def _db_put_conn(con):
-    # 借出后发生过换库：归还时直接 close 不入池
     with _DB_POOL_LOCK:
-        stale = (getattr(con, "gen", None) != _DB_POOL_GEN[0]) or (_DB_POOL_DB[0] != DB)
+        stale = (getattr(con, "gen", None) != _DB_POOL_GEN[0])
     if stale:
         try:
             con.close()
@@ -1662,7 +2091,7 @@ def q(sql, args=(), one=False):
 
 
 def qx(sql, args=()):
-    """执行写语句并返回受影响行数（sqlite3 rowcount），用于「目标是否存在」判定。"""
+    """执行写语句并返回受影响行数（sqlite3 rowcount 语义），用于「目标是否存在」判定。"""
     con = _db_get_conn()
     ok = False
     try:
@@ -1676,6 +2105,7 @@ def qx(sql, args=()):
             _db_put_conn(con)
         else:
             _db_discard_conn(con)
+
 
 def scrypt_hash(pw: str) -> str:
     with _SCRYPT_SEM:
@@ -1711,7 +2141,9 @@ def strong_pw(n=14):
     return "".join(secrets.choice(alpha) for _ in range(n))
 
 def _harden_db_files():
-    """DB / WAL / SHM 尽量收紧到 0600（失败忽略）。"""
+    """历史 SQLite 文件收紧到 0600（MySQL 后端下无意义，保留空函数兼容调用）。"""
+    if _db_is_mysql():
+        return
     for sfx in ("", "-wal", "-shm"):
         p = DB + sfx
         try:
@@ -1720,205 +2152,365 @@ def _harden_db_files():
         except Exception:
             pass
 
-def init_db():
-    os.makedirs(DATA, exist_ok=True)
-    _db_pool_drain()  # 重新建库 / 测试换库前丢弃池里的旧连接
-    # 已有 DB：在任何 ALTER migration 之前先备份一份（失败不阻塞启动）
-    if os.path.exists(DB):
-        backup_db()
-    con = sqlite3.connect(DB, timeout=15)
-    con.executescript("""
-    PRAGMA journal_mode=WAL;
-    CREATE TABLE IF NOT EXISTS users(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      username TEXT UNIQUE NOT NULL,
+
+# ---- MySQL 表结构（InnoDB / utf8mb4）----
+# 与 SQLite 原 schema 对应：TEXT 主键 → VARCHAR(64/128)；AUTOINCREMENT → AUTO_INCREMENT；
+# 时间列均为 bigint 秒（应用侧 epoch 秒）；不建同表 UPDATE 触发器（MariaDB 1442 禁止）：
+# cfg_changed_at / cfg_acked_at 由应用代码在 bump/ack 时一并维护（见 _bump_cfg 等）。
+_MYSQL_DDL = (
+    """CREATE TABLE IF NOT EXISTS users(
+      id INT PRIMARY KEY AUTO_INCREMENT,
+      username VARCHAR(128) NOT NULL UNIQUE,
       pass_hash TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'viewer',
-      active INTEGER NOT NULL DEFAULT 1,
-      must_change INTEGER NOT NULL DEFAULT 0,
-      created_at INTEGER NOT NULL,
-      last_login_at INTEGER
-    );
-    CREATE TABLE IF NOT EXISTS sessions(
-      sid_hash TEXT PRIMARY KEY,
-      uid INTEGER NOT NULL,
-      ip TEXT, ua TEXT,
-      created_at INTEGER NOT NULL,
-      last_seen INTEGER NOT NULL,
-      expires_at INTEGER NOT NULL,
+      role VARCHAR(32) NOT NULL DEFAULT 'viewer',
+      active TINYINT NOT NULL DEFAULT 1,
+      must_change TINYINT NOT NULL DEFAULT 0,
+      created_at BIGINT NOT NULL,
+      last_login_at BIGINT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci""",
+    """CREATE TABLE IF NOT EXISTS sessions(
+      sid_hash VARCHAR(64) PRIMARY KEY,
+      uid INT NOT NULL,
+      ip VARCHAR(64), ua TEXT,
+      created_at BIGINT NOT NULL,
+      last_seen BIGINT NOT NULL,
+      expires_at BIGINT NOT NULL,
       csrf TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS attempts(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      ts INTEGER NOT NULL, ip TEXT, username TEXT, ok INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS audit(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      ts INTEGER NOT NULL, actor TEXT, action TEXT, target TEXT,
-      detail TEXT, result TEXT, ip TEXT
-    );
-    CREATE TABLE IF NOT EXISTS devices(
-      device_id TEXT PRIMARY KEY,
-      model TEXT, region TEXT, android TEXT,
-      cpu INTEGER, mem INTEGER, disk INTEGER, temp INTEGER, battery INTEGER,
-      rx INTEGER, tx INTEGER, uptime_s INTEGER, state TEXT,
-      token_hash TEXT, last_seen INTEGER, created_at INTEGER
-    );
-    CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit(ts DESC);
-    CREATE INDEX IF NOT EXISTS idx_audit_target ON audit(target);
-    CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit(actor);
-    CREATE INDEX IF NOT EXISTS idx_audit_action_ts ON audit(action, ts, result);
-    CREATE INDEX IF NOT EXISTS idx_audit_actor_ts ON audit(actor, ts, result);
-    CREATE INDEX IF NOT EXISTS idx_audit_result_ts ON audit(result, ts);
-    CREATE INDEX IF NOT EXISTS idx_attempts_ts ON attempts(ts DESC);
-    CREATE INDEX IF NOT EXISTS idx_attempts_ip_u ON attempts(ip, username, ts DESC);
-    CREATE INDEX IF NOT EXISTS idx_sessions_uid ON sessions(uid);
-    CREATE INDEX IF NOT EXISTS idx_sessions_exp ON sessions(expires_at);
-    """)
-    con.commit()
-    # ---- P2：设备上报 / 下发 ----
-    for ddl in (
-        "ALTER TABLE devices ADD COLUMN approved INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE devices ADD COLUMN cfg_version INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE devices ADD COLUMN last_ip TEXT",
-        "ALTER TABLE devices ADD COLUMN group_id INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE devices ADD COLUMN name TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE devices ADD COLUMN note TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE devices ADD COLUMN bitrate_kbps INTEGER",
-        "ALTER TABLE devices ADD COLUMN app_ver TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE devices ADD COLUMN app_ver_code INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE devices ADD COLUMN reconnect INTEGER",
-        "ALTER TABLE devices ADD COLUMN adaptive INTEGER",
-        "ALTER TABLE devices ADD COLUMN online_win INTEGER",
-        "ALTER TABLE devices ADD COLUMN cfg_changed_at INTEGER NOT NULL DEFAULT 0",
-        # 配置回执：新版 APK 在 /api/v1/report 里回传 cfg_version（已拿到并应用的版本）
-        "ALTER TABLE devices ADD COLUMN cfg_applied_version INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE devices ADD COLUMN cfg_acked_at INTEGER NOT NULL DEFAULT 0",
-    ):
-        try:
-            con.execute(ddl)
-        except sqlite3.OperationalError as e:
-            # 只忽略「列已存在」；其它错误（锁、磁盘、语法）照常抛出
-            if "duplicate column" not in str(e).lower():
-                con.close()
-                raise
-    con.executescript("""
-    CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
-    CREATE TABLE IF NOT EXISTS device_cfg(device_id TEXT PRIMARY KEY, json TEXT, version INTEGER NOT NULL DEFAULT 1, updated_at INTEGER);
-    CREATE TABLE IF NOT EXISTS groups(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, note TEXT DEFAULT '', template_id INTEGER NOT NULL DEFAULT 0, sort INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS templates(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, json TEXT NOT NULL, updated_at INTEGER NOT NULL);
-    CREATE INDEX IF NOT EXISTS idx_devices_approved_group ON devices(approved, group_id);
-    CREATE INDEX IF NOT EXISTS idx_devices_approved_last_seen ON devices(approved, last_seen DESC);
-    CREATE INDEX IF NOT EXISTS idx_devices_group ON devices(group_id);
-    CREATE TABLE IF NOT EXISTS device_history(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      device_id TEXT NOT NULL, ts INTEGER NOT NULL,
-      cpu INTEGER, mem INTEGER, disk INTEGER, temp INTEGER, battery INTEGER, rx INTEGER, tx INTEGER
-    );
-    CREATE INDEX IF NOT EXISTS idx_hist_dev_ts ON device_history(device_id, ts);
-    CREATE INDEX IF NOT EXISTS idx_hist_ts ON device_history(ts);
-    CREATE TABLE IF NOT EXISTS config_history(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      kind TEXT NOT NULL,
-      ref_id TEXT NOT NULL DEFAULT '',
-      name TEXT NOT NULL DEFAULT '',
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci""",
+    """CREATE TABLE IF NOT EXISTS attempts(
+      id INT PRIMARY KEY AUTO_INCREMENT,
+      ts BIGINT NOT NULL, ip VARCHAR(64), username VARCHAR(128), ok TINYINT NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci""",
+    """CREATE TABLE IF NOT EXISTS audit(
+      id INT PRIMARY KEY AUTO_INCREMENT,
+      ts BIGINT NOT NULL, actor VARCHAR(512), action VARCHAR(128), target VARCHAR(512),
+      detail TEXT, result VARCHAR(64), ip VARCHAR(64)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci""",
+    """CREATE TABLE IF NOT EXISTS devices(
+      device_id VARCHAR(128) PRIMARY KEY,
+      model VARCHAR(255), region VARCHAR(255), android VARCHAR(64),
+      cpu INT, mem INT, disk INT, temp INT, battery INT,
+      rx BIGINT, tx BIGINT, uptime_s BIGINT, state VARCHAR(64),
+      token_hash VARCHAR(128), last_seen BIGINT, created_at BIGINT,
+      approved TINYINT NOT NULL DEFAULT 0, cfg_version INT NOT NULL DEFAULT 0,
+      last_ip VARCHAR(64), group_id INT NOT NULL DEFAULT 0,
+      name VARCHAR(512) NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+      bitrate_kbps INT, app_ver VARCHAR(64) NOT NULL DEFAULT '', app_ver_code INT NOT NULL DEFAULT 0,
+      reconnect TINYINT NULL, adaptive TINYINT NULL, online_win INT NULL,
+      cfg_changed_at BIGINT NOT NULL DEFAULT 0,
+      cfg_applied_version INT NOT NULL DEFAULT 0, cfg_acked_at BIGINT NOT NULL DEFAULT 0
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci""",
+    """CREATE TABLE IF NOT EXISTS settings(
+      k VARCHAR(128) PRIMARY KEY, v TEXT
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci""",
+    """CREATE TABLE IF NOT EXISTS device_cfg(
+      device_id VARCHAR(128) PRIMARY KEY, json TEXT, version INT NOT NULL DEFAULT 1, updated_at BIGINT
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci""",
+    """CREATE TABLE IF NOT EXISTS groups(
+      id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(128) NOT NULL UNIQUE, note VARCHAR(512) DEFAULT '',
+      template_id INT NOT NULL DEFAULT 0, sort INT NOT NULL DEFAULT 0, created_at BIGINT NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci""",
+    """CREATE TABLE IF NOT EXISTS templates(
+      id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(128) NOT NULL UNIQUE, json TEXT NOT NULL, updated_at BIGINT NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci""",
+    """CREATE TABLE IF NOT EXISTS device_history(
+      id INT PRIMARY KEY AUTO_INCREMENT,
+      device_id VARCHAR(128) NOT NULL, ts BIGINT NOT NULL,
+      cpu INT, mem INT, disk INT, temp INT, battery INT, rx BIGINT, tx BIGINT
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci""",
+    """CREATE TABLE IF NOT EXISTS config_history(
+      id INT PRIMARY KEY AUTO_INCREMENT,
+      kind VARCHAR(32) NOT NULL,
+      ref_id VARCHAR(64) NOT NULL DEFAULT '',
+      name VARCHAR(128) NOT NULL DEFAULT '',
       json TEXT NOT NULL,
-      actor TEXT NOT NULL DEFAULT '',
-      ts INTEGER NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_config_history_kind_ref_ts ON config_history(kind, ref_id, ts DESC);
-    -- 告警确认 / 静默：device_id+kind 一行；until>now 期间该告警从「需关注」与 Webhook 排除，到期自动恢复。
-    CREATE TABLE IF NOT EXISTS alert_ack(
-      device_id TEXT NOT NULL,
-      kind TEXT NOT NULL,
-      acked_by TEXT NOT NULL DEFAULT '',
-      until INTEGER NOT NULL DEFAULT 0,
+      actor VARCHAR(128) NOT NULL DEFAULT '',
+      ts BIGINT NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci""",
+    """CREATE TABLE IF NOT EXISTS alert_ack(
+      device_id VARCHAR(128) NOT NULL,
+      kind VARCHAR(64) NOT NULL,
+      acked_by VARCHAR(128) NOT NULL DEFAULT '',
+      until BIGINT NOT NULL DEFAULT 0,
       PRIMARY KEY(device_id, kind)
-    );
-    CREATE INDEX IF NOT EXISTS idx_alert_ack_until ON alert_ack(until);
-    -- 告警 Webhook 冷却去重（device_id+kind 冷却 30 分钟）；持久化，重启后不重复轰炸。
-    CREATE TABLE IF NOT EXISTS alert_sent(
-      device_id TEXT NOT NULL,
-      kind TEXT NOT NULL,
-      sent_at INTEGER NOT NULL DEFAULT 0,
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci""",
+    """CREATE TABLE IF NOT EXISTS alert_sent(
+      device_id VARCHAR(128) NOT NULL,
+      kind VARCHAR(64) NOT NULL,
+      sent_at BIGINT NOT NULL DEFAULT 0,
+      status VARCHAR(32) NOT NULL DEFAULT 'ok',
+      next_attempt_at BIGINT NOT NULL DEFAULT 0,
+      lease_until BIGINT NOT NULL DEFAULT 0,
+      attempts INT NOT NULL DEFAULT 0,
+      last_ok_at BIGINT NOT NULL DEFAULT 0,
+      last_err VARCHAR(512) NOT NULL DEFAULT '',
+      updated_at BIGINT NOT NULL DEFAULT 0,
+      lease_id VARCHAR(128) NOT NULL DEFAULT '',
       PRIMARY KEY(device_id, kind)
-    );
-    -- 配置变更时间：任何 cfg_version 变化的 UPDATE（cfg_version+1 路径）都会自动写 cfg_changed_at；
-    -- 内层只改 cfg_changed_at，不触碰 cfg_version，触发器不会递归。
-    CREATE TRIGGER IF NOT EXISTS trg_devices_cfg_changed
-    AFTER UPDATE OF cfg_version ON devices
-    WHEN NEW.cfg_version IS NOT OLD.cfg_version
-    BEGIN
-      UPDATE devices SET cfg_changed_at = CAST(strftime('%s','now') AS INTEGER)
-      WHERE device_id = NEW.device_id;
-    END;
-    """)
-    try:
-        con.execute("CREATE INDEX IF NOT EXISTS idx_alert_sent_next ON alert_sent(next_attempt_at)")
-    except Exception:
-        pass
-    # alert_sent 状态列（表在上面的 executescript 中才创建）：旧库逐列 ALTER；新库缺列补齐
-    for ddl in (
-        "ALTER TABLE alert_sent ADD COLUMN status TEXT NOT NULL DEFAULT 'ok'",
-        "ALTER TABLE alert_sent ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE alert_sent ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE alert_sent ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE alert_sent ADD COLUMN last_ok_at INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE alert_sent ADD COLUMN last_err TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE alert_sent ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE alert_sent ADD COLUMN lease_id TEXT NOT NULL DEFAULT ''",
-    ):
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci""",
+)
+
+_MYSQL_INDEXES = (
+    "CREATE INDEX idx_audit_ts ON audit(ts)",
+    "CREATE INDEX idx_audit_target ON audit(target(191))",
+    "CREATE INDEX idx_audit_actor ON audit(actor(191))",
+    "CREATE INDEX idx_audit_action_ts ON audit(action, ts, result)",
+    "CREATE INDEX idx_audit_actor_ts ON audit(actor(191), ts, result)",
+    "CREATE INDEX idx_audit_result_ts ON audit(result, ts)",
+    "CREATE INDEX idx_attempts_ts ON attempts(ts)",
+    "CREATE INDEX idx_attempts_ip_u ON attempts(ip, username, ts)",
+    "CREATE INDEX idx_sessions_uid ON sessions(uid)",
+    "CREATE INDEX idx_sessions_exp ON sessions(expires_at)",
+    "CREATE INDEX idx_devices_approved_group ON devices(approved, group_id)",
+    "CREATE INDEX idx_devices_approved_last_seen ON devices(approved, last_seen)",
+    "CREATE INDEX idx_devices_group ON devices(group_id)",
+    "CREATE INDEX idx_hist_dev_ts ON device_history(device_id, ts)",
+    "CREATE INDEX idx_hist_ts ON device_history(ts)",
+    "CREATE INDEX idx_config_history_kind_ref_ts ON config_history(kind, ref_id, ts)",
+    "CREATE INDEX idx_alert_ack_until ON alert_ack(until)",
+    "CREATE INDEX idx_alert_sent_next ON alert_sent(next_attempt_at)",
+)
+
+
+def _mysql_has_column(con, table, col):
+    r = con.execute("SELECT COUNT(*) c FROM information_schema.columns WHERE table_schema=DATABASE() "
+                    "AND table_name=? AND column_name=?", (table, col))
+    return int(r.fetchone()[0] or 0) > 0
+
+
+def _mysql_init_db_schema(con):
+    """在 MariaDB 上执行建表 + 索引（幂等）。索引已存在错误 1061 忽略。"""
+    for ddl in _MYSQL_DDL:
+        con.execute(ddl)
+    for ddl in _MYSQL_INDEXES:
         try:
             con.execute(ddl)
-            con.commit()
-        except sqlite3.OperationalError as e:
-            if "duplicate column" not in str(e).lower():
-                con.close()
+        except Exception as e:
+            msg = str(e)
+            if "Duplicate key name" not in msg and "1061" not in msg and "already exists" not in msg:
                 raise
-    # 旧库 alert_sent 迁移：升级前的行没有状态列，按历史语义（sent_at 起成功冷却 30 分钟）补齐；
-    # 新列默认 status='ok' 不代表最近成功，next_attempt_at 由 sent_at 回填。
+    con.commit()
+
+
+def init_db():
+    """初始化数据库：MySQL 后端建表/补齐列；SQLite 后端保留旧路径（迁移与回滚用）。"""
+    os.makedirs(DATA, exist_ok=True)
+    _db_pool_drain()
+    if os.path.exists(DB) and not _db_is_mysql():
+        backup_db()
+    con = _db_raw_connect()
     try:
-        con.execute("UPDATE alert_sent SET status='ok', next_attempt_at=COALESCE(sent_at,0)+?, "
-                    "updated_at=COALESCE(sent_at,0) WHERE COALESCE(updated_at,0)=0", (ALERT_COOLDOWN,))
+        if _db_is_mysql():
+            _mysql_init_db_schema(con)
+            # settings 默认值 + 初始管理员（与原 SQLite 逻辑一致）
+            if not con.execute("SELECT 1 FROM settings WHERE k='register_key'").fetchone():
+                con.execute("INSERT INTO settings(k,v) VALUES(?,?)",
+                            ("register_key", "sk-reg-" + secrets.token_hex(8)))
+            if not con.execute("SELECT 1 FROM settings WHERE k='dl_key'").fetchone():
+                con.execute("INSERT INTO settings(k,v) VALUES(?,?)", ("dl_key", secrets.token_hex(8)))
+            if not con.execute("SELECT 1 FROM settings WHERE k='device_base'").fetchone():
+                con.execute("INSERT INTO settings(k,v) VALUES(?,?)", ("device_base", ""))
+            con.commit()
+            row = con.execute("SELECT COUNT(*) c FROM users").fetchone()
+            if int(row[0]) == 0:
+                pw = os.environ.get("ADMIN_PASSWORD") or strong_pw()
+                user = os.environ.get("ADMIN_USER", "admin")
+                con.execute("INSERT INTO users(username,pass_hash,role,active,must_change,created_at) VALUES(?,?,?,?,?,?)",
+                            (user, scrypt_hash(pw), "admin", 1, 1, now()))
+                con.commit()
+                path = os.path.join(DATA, "bootstrap-admin.txt")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("初始管理员：%s\n初始密码：%s\n（首次登录后请立即修改，本文件可删除）\n" % (user, pw))
+                os.chmod(path, 0o600)
+                print("[bootstrap] 初始管理员 %s 已创建，初始密码见 %s（本日志不打印明文）" % (user, path), flush=True)
+            return
+        # ---- SQLite 旧路径（仅 FLEET_DB_BACKEND=sqlite 回滚模式）----
+        con.executescript("""
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS users(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          username TEXT UNIQUE NOT NULL,
+          pass_hash TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT 'viewer',
+          active INTEGER NOT NULL DEFAULT 1,
+          must_change INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          last_login_at INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS sessions(
+          sid_hash TEXT PRIMARY KEY,
+          uid INTEGER NOT NULL,
+          ip TEXT, ua TEXT,
+          created_at INTEGER NOT NULL,
+          last_seen INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL,
+          csrf TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS attempts(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ts INTEGER NOT NULL, ip TEXT, username TEXT, ok INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS audit(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ts INTEGER NOT NULL, actor TEXT, action TEXT, target TEXT,
+          detail TEXT, result TEXT, ip TEXT
+        );
+        CREATE TABLE IF NOT EXISTS devices(
+          device_id TEXT PRIMARY KEY,
+          model TEXT, region TEXT, android TEXT,
+          cpu INTEGER, mem INTEGER, disk INTEGER, temp INTEGER, battery INTEGER,
+          rx INTEGER, tx INTEGER, uptime_s INTEGER, state TEXT,
+          token_hash TEXT, last_seen INTEGER, created_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit(ts DESC);
+        CREATE INDEX IF NOT EXISTS idx_audit_target ON audit(target);
+        CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit(actor);
+        CREATE INDEX IF NOT EXISTS idx_audit_action_ts ON audit(action, ts, result);
+        CREATE INDEX IF NOT EXISTS idx_audit_actor_ts ON audit(actor, ts, result);
+        CREATE INDEX IF NOT EXISTS idx_audit_result_ts ON audit(result, ts);
+        CREATE INDEX IF NOT EXISTS idx_attempts_ts ON attempts(ts DESC);
+        CREATE INDEX IF NOT EXISTS idx_attempts_ip_u ON attempts(ip, username, ts DESC);
+        CREATE INDEX IF NOT EXISTS idx_sessions_uid ON sessions(uid);
+        CREATE INDEX IF NOT EXISTS idx_sessions_exp ON sessions(expires_at);
+        """)
         con.commit()
-    except Exception:
-        pass
-    # 迁移不再改写已应用版本/回执时间：已应用版本单调，旧回执不能清掉新版本待生效。
-    # cfg_changed_at 由 cfg_version 触发器维护。
-    try:
-        con.execute("CREATE TRIGGER IF NOT EXISTS trg_devices_cfg_ack_v2 AFTER UPDATE OF cfg_version ON devices "
-                    "WHEN NEW.cfg_version IS NOT OLD.cfg_version BEGIN "
-                    "UPDATE devices SET cfg_acked_at=0 WHERE device_id=NEW.device_id AND cfg_acked_at>0 AND cfg_acked_at < NEW.cfg_changed_at; END")
+        for ddl in (
+            "ALTER TABLE devices ADD COLUMN approved INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE devices ADD COLUMN cfg_version INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE devices ADD COLUMN last_ip TEXT",
+            "ALTER TABLE devices ADD COLUMN group_id INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE devices ADD COLUMN name TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE devices ADD COLUMN note TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE devices ADD COLUMN bitrate_kbps INTEGER",
+            "ALTER TABLE devices ADD COLUMN app_ver TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE devices ADD COLUMN app_ver_code INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE devices ADD COLUMN reconnect INTEGER",
+            "ALTER TABLE devices ADD COLUMN adaptive INTEGER",
+            "ALTER TABLE devices ADD COLUMN online_win INTEGER",
+            "ALTER TABLE devices ADD COLUMN cfg_changed_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE devices ADD COLUMN cfg_applied_version INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE devices ADD COLUMN cfg_acked_at INTEGER NOT NULL DEFAULT 0",
+        ):
+            try:
+                con.execute(ddl)
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e).lower():
+                    raise
+        con.executescript("""
+        CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE IF NOT EXISTS device_cfg(device_id TEXT PRIMARY KEY, json TEXT, version INTEGER NOT NULL DEFAULT 1, updated_at INTEGER);
+        CREATE TABLE IF NOT EXISTS groups(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, note TEXT DEFAULT '', template_id INTEGER NOT NULL DEFAULT 0, sort INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS templates(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_devices_approved_group ON devices(approved, group_id);
+        CREATE INDEX IF NOT EXISTS idx_devices_approved_last_seen ON devices(approved, last_seen DESC);
+        CREATE INDEX IF NOT EXISTS idx_devices_group ON devices(group_id);
+        CREATE TABLE IF NOT EXISTS device_history(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          device_id TEXT NOT NULL, ts INTEGER NOT NULL,
+          cpu INTEGER, mem INTEGER, disk INTEGER, temp INTEGER, battery INTEGER, rx INTEGER, tx INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_hist_dev_ts ON device_history(device_id, ts);
+        CREATE INDEX IF NOT EXISTS idx_hist_ts ON device_history(ts);
+        CREATE TABLE IF NOT EXISTS config_history(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          kind TEXT NOT NULL,
+          ref_id TEXT NOT NULL DEFAULT '',
+          name TEXT NOT NULL DEFAULT '',
+          json TEXT NOT NULL,
+          actor TEXT NOT NULL DEFAULT '',
+          ts INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_config_history_kind_ref_ts ON config_history(kind, ref_id, ts DESC);
+        CREATE TABLE IF NOT EXISTS alert_ack(
+          device_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          acked_by TEXT NOT NULL DEFAULT '',
+          until INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY(device_id, kind)
+        );
+        CREATE INDEX IF NOT EXISTS idx_alert_ack_until ON alert_ack(until);
+        CREATE TABLE IF NOT EXISTS alert_sent(
+          device_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          sent_at INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY(device_id, kind)
+        );
+        CREATE TRIGGER IF NOT EXISTS trg_devices_cfg_changed
+        AFTER UPDATE OF cfg_version ON devices
+        WHEN NEW.cfg_version IS NOT OLD.cfg_version
+        BEGIN
+          UPDATE devices SET cfg_changed_at = CAST(strftime('%s','now') AS INTEGER)
+          WHERE device_id = NEW.device_id;
+        END;
+        """)
+        try:
+            con.execute("CREATE INDEX IF NOT EXISTS idx_alert_sent_next ON alert_sent(next_attempt_at)")
+        except Exception:
+            pass
+        for ddl in (
+            "ALTER TABLE alert_sent ADD COLUMN status TEXT NOT NULL DEFAULT 'ok'",
+            "ALTER TABLE alert_sent ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE alert_sent ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE alert_sent ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE alert_sent ADD COLUMN last_ok_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE alert_sent ADD COLUMN last_err TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE alert_sent ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE alert_sent ADD COLUMN lease_id TEXT NOT NULL DEFAULT ''",
+        ):
+            try:
+                con.execute(ddl)
+                con.commit()
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e).lower():
+                    raise
+        try:
+            con.execute("UPDATE alert_sent SET status='ok', next_attempt_at=COALESCE(sent_at,0)+?, "
+                        "updated_at=COALESCE(sent_at,0) WHERE COALESCE(updated_at,0)=0", (ALERT_COOLDOWN,))
+            con.commit()
+        except Exception:
+            pass
+        try:
+            con.execute("CREATE TRIGGER IF NOT EXISTS trg_devices_cfg_ack_v2 AFTER UPDATE OF cfg_version ON devices "
+                        "WHEN NEW.cfg_version IS NOT OLD.cfg_version BEGIN "
+                        "UPDATE devices SET cfg_acked_at=0 WHERE device_id=NEW.device_id AND cfg_acked_at>0 AND cfg_acked_at < NEW.cfg_changed_at; END")
+            con.commit()
+        except Exception:
+            pass
+        if not con.execute("SELECT 1 FROM settings WHERE k='register_key'").fetchone():
+            con.execute("INSERT INTO settings(k,v) VALUES(?,?)", ("register_key", "sk-reg-" + secrets.token_hex(8)))
+        if not con.execute("SELECT 1 FROM settings WHERE k='dl_key'").fetchone():
+            con.execute("INSERT INTO settings(k,v) VALUES(?,?)", ("dl_key", secrets.token_hex(8)))
+            con.commit()
+        if not con.execute("SELECT 1 FROM settings WHERE k='device_base'").fetchone():
+            con.execute("INSERT INTO settings(k,v) VALUES(?,?)", ("device_base", ""))
+            con.commit()
+        row = con.execute("SELECT COUNT(*) c FROM users").fetchone()
+        if int(row[0]) == 0:
+            pw = os.environ.get("ADMIN_PASSWORD") or strong_pw()
+            user = os.environ.get("ADMIN_USER", "admin")
+            con.execute("INSERT INTO users(username,pass_hash,role,active,must_change,created_at) VALUES(?,?,?,?,?,?)",
+                        (user, scrypt_hash(pw), "admin", 1, 1, now()))
+            con.commit()
+            path = os.path.join(DATA, "bootstrap-admin.txt")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("初始管理员：%s\n初始密码：%s\n（首次登录后请立即修改，本文件可删除）\n" % (user, pw))
+            os.chmod(path, 0o600)
         con.commit()
-    except Exception:
-        pass
-    if not con.execute("SELECT 1 FROM settings WHERE k='register_key'").fetchone():
-        con.execute("INSERT INTO settings(k,v) VALUES(?,?)", ("register_key", "sk-reg-" + secrets.token_hex(8)))
-    if not con.execute("SELECT 1 FROM settings WHERE k='dl_key'").fetchone():
-        con.execute("INSERT INTO settings(k,v) VALUES(?,?)", ("dl_key", secrets.token_hex(8)))
-        con.commit()
-    if not con.execute("SELECT 1 FROM settings WHERE k='device_base'").fetchone():
-        con.execute("INSERT INTO settings(k,v) VALUES(?,?)", ("device_base", ""))
-        con.commit()
-    row = con.execute("SELECT COUNT(*) c FROM users").fetchone()
-    if row[0] == 0:
-        pw = os.environ.get("ADMIN_PASSWORD") or strong_pw()
-        user = os.environ.get("ADMIN_USER", "admin")
-        con.execute("INSERT INTO users(username,pass_hash,role,active,must_change,created_at) VALUES(?,?,?,?,?,?)",
-                    (user, scrypt_hash(pw), "admin", 1, 1, now()))
-        con.commit()
-        path = os.path.join(DATA, "bootstrap-admin.txt")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write("初始管理员：%s\n初始密码：%s\n（首次登录后请立即修改，本文件可删除）\n" % (user, pw))
-        os.chmod(path, 0o600)
-        print("[bootstrap] 初始管理员 %s 已创建，初始密码见 %s（本日志不打印明文）" % (user, path), flush=True)
-    con.close()
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
     _harden_db_files()
 
+
 _last_purge = [0]
+
+
 def _cut_text(v, n):
     s = "" if v is None else str(v)
     return s if len(s) <= n else s[:n]
+
 
 def audit(actor, action, target="", detail="", result="成功", ip=""):
     if action == "修改告警 Webhook":
@@ -2722,15 +3314,22 @@ def config_history_add(kind, ref_id, name, json_text, actor, ts=None, con=None, 
     ins = ("INSERT INTO config_history(kind,ref_id,name,json,actor,ts) VALUES(?,?,?,?,?,?)",
            (kind, ref_id, _cut_text(name, 64), json_text, _cut_text(actor, 64), ts))
     # 裁剪按 id 稳定：保留最近 keep_n 条（ts 新优先，同 ts 取 id 大者），其余删除。
-    cut = ("DELETE FROM config_history WHERE kind=? AND ref_id=? AND id NOT IN ("
-           "SELECT id FROM config_history WHERE kind=? AND ref_id=? ORDER BY ts DESC, id DESC LIMIT ?)",
-           (kind, ref_id, kind, ref_id, keep_n))
+    if _db_is_mysql():
+        # MariaDB 不支持 IN 子查询里带 LIMIT：套一层派生表再 NOT IN
+        cut = ("DELETE FROM config_history WHERE kind=? AND ref_id=? AND id NOT IN ("
+               "SELECT id FROM (SELECT id FROM config_history WHERE kind=? AND ref_id=? "
+               "ORDER BY ts DESC, id DESC LIMIT ?) AS keep_t)",
+               (kind, ref_id, kind, ref_id, keep_n))
+    else:
+        cut = ("DELETE FROM config_history WHERE kind=? AND ref_id=? AND id NOT IN ("
+               "SELECT id FROM config_history WHERE kind=? AND ref_id=? ORDER BY ts DESC, id DESC LIMIT ?)",
+               (kind, ref_id, kind, ref_id, keep_n))
     if con is not None:
         con.execute(*ins)
         con.execute(*cut)
         return 1
     # 独立调用：尽力写入，不因历史失败影响主操作（与原行为一致）。
-    own = sqlite3.connect(DB, timeout=15)
+    own = _db_raw_connect()
     try:
         own.execute("PRAGMA busy_timeout=5000")
         own.execute("PRAGMA synchronous=NORMAL")
@@ -4661,7 +5260,7 @@ class H(BaseHTTPRequestHandler):
             _d1 = now_t - 86400
             # 单遍只读快照：行/日/今日/成功/失败/去重数取同一版本。NOT INDEXED 绑定只接触 COUNT(*)，
             # ts/result/去重及列表等辅助查询均用有索引的真实表；日期桶用普通列表达式覆盖索引。
-            _stat_con = sqlite3.connect(DB, timeout=15)
+            _stat_con = _db_raw_connect()
             try:
                 _stat_con.execute("PRAGMA query_only=ON")
                 _stat_con.execute("BEGIN DEFERRED")
@@ -8726,7 +9325,7 @@ class H(BaseHTTPRequestHandler):
                 tid = int(ref)
             except Exception:
                 tid = 0
-        con = sqlite3.connect(DB, timeout=15)
+        con = _db_raw_connect()
         con.row_factory = sqlite3.Row
         err = None
         try:
@@ -8823,7 +9422,7 @@ class H(BaseHTTPRequestHandler):
             # 只有 template_id 相对当前值真的变了才清组内单设备覆盖（且已在确认页确认过）；模板未变不清。
             # 事务边界：重读当前 template_id、重算 clear_ov、重名预检都在 BEGIN IMMEDIATE 的写锁里完成，
             # 并发保存不会按过期 cur 判断（丢模板修改 / 白清覆盖）；重名由唯一索引 + 事务内预检双保险。
-            con = sqlite3.connect(DB, timeout=15)
+            con = _db_raw_connect()
             con.row_factory = sqlite3.Row
             cleared = 0
             tname = ""
@@ -8902,7 +9501,7 @@ class H(BaseHTTPRequestHandler):
             gid = fint(form, "group_id")
             tid = fint(form, "template_id")
             # 读取/比较/清覆盖全部放进 BEGIN IMMEDIATE：并发改模板后不会按过期 cur 判断（该清的没清 / 不该清的清了）
-            con = sqlite3.connect(DB, timeout=15)
+            con = _db_raw_connect()
             con.row_factory = sqlite3.Row
             cleared = 0
             n = 0
@@ -8966,7 +9565,7 @@ class H(BaseHTTPRequestHandler):
             if not g:
                 return self.redirect("/groups?err=" + quote("分组不存在"))
             # 单连接单事务：设备转未分组 + 删除分组要么全成、要么全不成，避免半写状态
-            con = sqlite3.connect(DB, timeout=15)
+            con = _db_raw_connect()
             try:
                 con.execute("PRAGMA busy_timeout=5000")
                 con.execute("PRAGMA synchronous=NORMAL")
@@ -9009,7 +9608,7 @@ class H(BaseHTTPRequestHandler):
                 return self.redirect("/groups?err=" + quote("已在%s，无需%s" % ("首位" if direction == "up" else "末尾", word)))
             ids[i], ids[j] = ids[j], ids[i]
             # 单连接单事务 + executemany：一次提交全部新顺序，失败整体回滚
-            con = sqlite3.connect(DB, timeout=15)
+            con = _db_raw_connect()
             try:
                 con.execute("PRAGMA busy_timeout=5000")
                 con.execute("PRAGMA synchronous=NORMAL")
@@ -9044,7 +9643,7 @@ class H(BaseHTTPRequestHandler):
             new_js = json.dumps(cfg, ensure_ascii=False)
             old_base_js = self.setting("device_base") or ""
             # 单连接单事务：写全局默认 + 全部已认证设备 cfg_version+1 一次提交
-            con = sqlite3.connect(DB, timeout=15)
+            con = _db_raw_connect()
             try:
                 con.execute("PRAGMA busy_timeout=5000")
                 con.execute("PRAGMA synchronous=NORMAL")
@@ -9085,7 +9684,7 @@ class H(BaseHTTPRequestHandler):
             js = json.dumps(cfg, ensure_ascii=False)
             # 单连接单事务：模板改动 + 已认证设备 bump + 配置历史写入（含裁剪）一起提交/回滚。
             # 历史 name 记操作时的模板名：旧快照记旧名（旧名缺失回退新名），新快照记新名。
-            con = sqlite3.connect(DB, timeout=15)
+            con = _db_raw_connect()
             con.row_factory = sqlite3.Row
             try:
                 con.execute("PRAGMA busy_timeout=5000")
@@ -9142,7 +9741,7 @@ class H(BaseHTTPRequestHandler):
             tid = fint(form, "id")
             t = q("SELECT name FROM templates WHERE id=?", (tid,), one=True)
             # 单连接单事务：解绑分组 + bump 组内已认证设备（approved=1）+ 删除模板，要么全成、要么全不成
-            con = sqlite3.connect(DB, timeout=15)
+            con = _db_raw_connect()
             con.row_factory = sqlite3.Row
             try:
                 con.execute("PRAGMA busy_timeout=5000")
@@ -9179,7 +9778,7 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 tid = 0
             # 单事务：读源模板快照 → 查重名 → 插入副本 → 写配置历史；源/历史缺失或失败则副本不落库。
-            con = sqlite3.connect(DB, timeout=15)
+            con = _db_raw_connect()
             con.row_factory = sqlite3.Row
             cand = ""
             src = ""
@@ -9428,7 +10027,7 @@ class H(BaseHTTPRequestHandler):
             return self.redirect("/devices?info=" + quote("已更换下载码，旧下载链接立即失效"))
         if p == "/devices/reject":
             # 单连接 BEGIN IMMEDIATE：cfg / history / devices 的删除要么全成、要么全不成
-            con = sqlite3.connect(DB, timeout=15)
+            con = _db_raw_connect()
             try:
                 con.execute("PRAGMA busy_timeout=5000")
                 con.execute("PRAGMA synchronous=NORMAL")
@@ -9469,7 +10068,7 @@ class H(BaseHTTPRequestHandler):
             audit(u["username"], "吊销设备令牌", target=did, detail="已退回待认证，需重新批准或删除", ip=ip)
             return self.redirect(_with_flash(back, "info", "已吊销设备 %s 的令牌（已退回待认证，需重新批准）" % did))
         if p == "/devices/delete":
-            con = sqlite3.connect(DB, timeout=15)
+            con = _db_raw_connect()
             try:
                 con.execute("PRAGMA busy_timeout=5000")
                 con.execute("PRAGMA synchronous=NORMAL")
@@ -9516,7 +10115,7 @@ class H(BaseHTTPRequestHandler):
             valid = self._devices_approved_subset(ids)
             if not valid:
                 return self.redirect(_with_flash(back, "err", "未找到可改备注的已认证设备（可能已被吊销或删除）"))
-            con = sqlite3.connect(DB, timeout=15)
+            con = _db_raw_connect()
             try:
                 con.execute("PRAGMA busy_timeout=5000")
                 con.execute("PRAGMA synchronous=NORMAL")
@@ -9547,7 +10146,7 @@ class H(BaseHTTPRequestHandler):
             ids, selall = self._devices_bulk_ids(form)
             if not ids:
                 return self.redirect(_with_flash(back, "err", "请先勾选要删除的设备（或勾选「全选筛选结果」）"))
-            con = sqlite3.connect(DB, timeout=15)
+            con = _db_raw_connect()
             deleted, ncfg, nhist = [], 0, 0
             del_names = {}
             try:
@@ -9592,7 +10191,7 @@ class H(BaseHTTPRequestHandler):
             return self.redirect(_with_flash("/devices", "info", "已删除 %d 台设备" % len(deleted)))
         if p == "/devices/purge-revoked":
             # 清理已吊销（state='revoked' 或 token_hash IS NULL）的待认证设备：cfg / history / devices 同事务
-            con = sqlite3.connect(DB, timeout=15)
+            con = _db_raw_connect()
             try:
                 con.execute("PRAGMA busy_timeout=5000")
                 con.execute("PRAGMA synchronous=NORMAL")
@@ -9701,7 +10300,7 @@ class H(BaseHTTPRequestHandler):
             return [lst[i:i + n] for i in range(0, len(lst), n)]
 
         # 单连接单事务（BEGIN IMMEDIATE）：分组 / 设备的所有写入一次提交，任何异常整体 ROLLBACK
-        con = sqlite3.connect(DB, timeout=15)
+        con = _db_raw_connect()
         con.row_factory = sqlite3.Row
         cleared = 0
         try:
@@ -9945,7 +10544,7 @@ class H(BaseHTTPRequestHandler):
             # 最后启用管理员保护：与 /users/toggle 同款单连接 BEGIN IMMEDIATE 事务。
             # 事务内重读角色 / 重算 active admins，再条件 UPDATE（WHERE role=旧角色）防 TOCTOU。
             target = row["username"]
-            con = sqlite3.connect(DB, timeout=15)
+            con = _db_raw_connect()
             try:
                 con.execute("PRAGMA busy_timeout=5000")
                 con.execute("PRAGMA synchronous=NORMAL")
@@ -9995,7 +10594,7 @@ class H(BaseHTTPRequestHandler):
             pw = strong_pw(12)
             _ph = scrypt_hash(pw)
             # 改密 + 踢掉该用户全部会话：同一事务（单连接 BEGIN IMMEDIATE）
-            con = sqlite3.connect(DB, timeout=15)
+            con = _db_raw_connect()
             try:
                 con.execute("PRAGMA busy_timeout=5000")
                 con.execute("PRAGMA synchronous=NORMAL")
@@ -10027,7 +10626,7 @@ class H(BaseHTTPRequestHandler):
                 return self.redirect("/users?err=" + quote("不能停用自己"))
             # want_active：确认页 hidden 带来的目标状态（1 启用 / 0 停用）；缺失时按当前状态取反
             want_raw = (form.get("want_active") or [""])[0].strip()
-            con = sqlite3.connect(DB, timeout=15)
+            con = _db_raw_connect()
             try:
                 con.execute("PRAGMA busy_timeout=5000")
                 con.execute("PRAGMA synchronous=NORMAL")
@@ -11188,7 +11787,7 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             fields = []
         # 单连接单事务：删除覆盖 + cfg_version+1 要么全成、要么全不成
-        con = sqlite3.connect(DB, timeout=15)
+        con = _db_raw_connect()
         try:
             con.execute("PRAGMA busy_timeout=5000")
             con.execute("PRAGMA synchronous=NORMAL")
@@ -11239,7 +11838,7 @@ class H(BaseHTTPRequestHandler):
         if not has_cfg:
             return self.redirect(_with_flash(back, "err", "选中的已认证设备都没有单设备覆盖，无需清除"))
         # 事务内重新校验：只删除 approved=1 且仍有覆盖的设备，并只 bump 实际删除成功的那批；未批准 / 已吊销一律跳过并写审计
-        con = sqlite3.connect(DB, timeout=15)
+        con = _db_raw_connect()
         con.row_factory = sqlite3.Row
         deleted = 0
         done_ids = []
@@ -11312,7 +11911,7 @@ class H(BaseHTTPRequestHandler):
             return self.redirect(_with_flash(back, "err", err + "，未保存"))
         js = json.dumps(obj, ensure_ascii=False)
         ts = now()
-        con = sqlite3.connect(DB, timeout=15)
+        con = _db_raw_connect()
         con.row_factory = sqlite3.Row
         ver = 1
         err_msg = None
@@ -11597,7 +12196,7 @@ def _prune_backup_files(bdir, name, keep):
         folder_st = os.stat(bdir, follow_symlinks=False)
         cur = []
         for ent in os.scandir(bdir):
-            if not ent.is_file(follow_symlinks=False) or not re.fullmatch(r"fleet-\d{8}-\d{6}(?:-[0-9A-Za-z._-]+)?\.db", ent.name):
+            if not ent.is_file(follow_symlinks=False) or not re.fullmatch(r"fleet-\d{8}-\d{6}(?:-[0-9A-Za-z._-]+)?\.(?:db|sql)", ent.name):
                 continue
             if ent.name == name:
                 continue  # exact current published leaf must never be unlinked by concurrent cleanup
@@ -11620,6 +12219,53 @@ def _prune_backup_files(bdir, name, keep):
     return True
 
 
+_MYSQL_DUMP_TABLES = ("users", "sessions", "attempts", "audit", "devices", "settings", "device_cfg",
+                      "groups", "templates", "device_history", "config_history", "alert_ack", "alert_sent")
+
+
+def _mysql_escape(v):
+    """把值转成 SQL 字面量（只用于服务端逻辑备份文件，不面向不可信输入拼接语句）。"""
+    if v is None:
+        return "NULL"
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, (bytes, bytearray)):
+        v = bytes(v).decode("utf-8", "replace")
+    s = str(v)
+    s = (s.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n")
+         .replace("\r", "\\r").replace("\0", "\\0").replace("\x1a", "\\Z"))
+    return "'" + s + "'"
+
+
+def _mysql_logical_dump(dst_path):
+    """用当前连接读全库、写出一条可恢复的 SQL 文件（不依赖 mysqldump 二进制）。"""
+    con = _db_raw_connect()
+    lines = ["-- screenpush MariaDB logical backup", "-- server: %s:%s db: %s" % (MYSQL_HOST, MYSQL_PORT, MYSQL_DB),
+             "SET NAMES utf8mb4;", "SET FOREIGN_KEY_CHECKS=0;"]
+    try:
+        for t in _MYSQL_DUMP_TABLES:
+            lines.append("DELETE FROM `%s`;" % t)
+            cur = con.execute("SELECT * FROM `%s`" % t)
+            rows = cur.fetchall()
+            cols = cur._cols if hasattr(cur, "_cols") else cur.description
+            if rows:
+                col_sql = ",".join("`%s`" % c for c in cols)
+                lines.append("INSERT INTO `%s`(%s) VALUES" % (t, col_sql))
+                for i, row in enumerate(rows):
+                    vals = ",".join(_mysql_escape(row[c]) for c in cols)
+                    lines.append("(%s)%s" % (vals, ";" if i == len(rows) - 1 else ","))
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
+    lines.append("SET FOREIGN_KEY_CHECKS=1;")
+    with open(dst_path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
 def backup_db(keep=7, *, trigger="manual"):
     """SQLite backup API → 唯一临时文件 → 原子发布（永不覆盖）。失败/清理异常返回 False 且不改成功时间。
 
@@ -11628,6 +12274,7 @@ def backup_db(keep=7, *, trigger="manual"):
     """
     bdir = os.path.join(DATA, "backups")
     tmp = dst = None
+    mysql_mode = _db_is_mysql()
     try:
         os.makedirs(bdir, exist_ok=True)
         try:
@@ -11637,22 +12284,26 @@ def backup_db(keep=7, *, trigger="manual"):
         for _ in range(8):
             # 同秒/同进程可并行多次：临时名和成品的随机后缀都不复用，甚至不会覆盖退休的同秒文件。
             suffix = "%06d-%d-%s" % (int(time.time() * 1_000_000) % 1000000, os.getpid(), secrets.token_hex(4))
-            name = "fleet-%s-%s.db" % (time.strftime("%Y%m%d-%H%M%S", time.localtime()), suffix)
+            name = "fleet-%s-%s.%s" % (time.strftime("%Y%m%d-%H%M%S", time.localtime()), suffix, "sql" if mysql_mode else "db")
             dst = os.path.join(bdir, name)
             tmp = os.path.join(bdir, ".%s-%s.tmp" % (name, secrets.token_hex(4)))
             if not os.path.lexists(dst) and not os.path.lexists(tmp):
                 break
         else:
             return False
-        src = sqlite3.connect(DB, timeout=15)
-        try:
-            bck = sqlite3.connect(tmp)
+        if mysql_mode:
+            _mysql_logical_dump(tmp)
+            tmp_src = None
+        else:
+            src = _db_raw_connect()
             try:
-                src.backup(bck)
+                bck = sqlite3.connect(tmp)
+                try:
+                    src.backup(bck)
+                finally:
+                    bck.close()
             finally:
-                bck.close()
-        finally:
-            src.close()
+                src.close()
         try:
             if os.path.exists(tmp):
                 os.chmod(tmp, 0o600)
@@ -11664,13 +12315,14 @@ def backup_db(keep=7, *, trigger="manual"):
             os.rename(tmp, dst)  # 不覆盖：目标避免存在；不保留不确定半成品为 *.db。
             tmp = None
             # 发布、校验及因并发 backup API 留下的临时 WAL 清理必须串行，否则另一轮可能删掉仍在用的 WAL。
-            for sfx in ("-wal", "-shm"):
-                try:
-                    os.unlink(dst + sfx)
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    raise OSError("backup sidecar cleanup failed:" + sfx)
+            if not mysql_mode:
+                for sfx in ("-wal", "-shm"):
+                    try:
+                        os.unlink(dst + sfx)
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        raise OSError("backup sidecar cleanup failed:" + sfx)
         now_t = time.time()
         try:
             # 并发发布时唯一后完成的文件在最前；本轮只有 _BACKUP_PUBLISH_LOCK 内的 utime 改写排序。

@@ -1,4 +1,5 @@
 FROM python:3.12-slim
+RUN pip install --no-cache-dir pymysql==1.1.2
 ENV PYTHONUNBUFFERED=1 TZ=Asia/Shanghai DATA_DIR=/data PORT=8093
 WORKDIR /app
 COPY app.py ./

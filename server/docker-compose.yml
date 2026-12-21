@@ -12,6 +12,13 @@ services:
       TZ: Asia/Shanghai
       # 只信任这个反代源地址发来的 CF-Connecting-IP / X-Forwarded-For
       TRUSTED_PROXIES: "192.168.0.59,127.0.0.1,::1"
+      # MySQL/MariaDB 后端（迁移自 SQLite；设 FLEET_DB_BACKEND=sqlite 可回滚到旧库）
+      FLEET_DB_BACKEND: "mysql"
+      FLEET_MYSQL_HOST: "192.168.0.79"
+      FLEET_MYSQL_PORT: "3306"
+      FLEET_MYSQL_DB: "screenpush"
+      FLEET_MYSQL_USER: "screenpush"
+      FLEET_MYSQL_PASSWORD: "${FLEET_MYSQL_PASSWORD:?set FLEET_MYSQL_PASSWORD in /opt/fleet/.env}"
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8093/healthz',timeout=3)"]
       interval: 30s

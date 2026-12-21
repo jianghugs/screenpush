@@ -3,7 +3,9 @@
 配套 APK：`com.dsh.screenpush`（本仓库根目录）。服务端负责：Web 登录看板、设备注册/心跳上报、
 按 全局默认 → 分组模板 → 单设备覆盖 三级下发推流配置、操作日志。
 
-纯 Python 标准库实现，无第三方依赖（`http.server` + `sqlite3` + `hashlib.scrypt`），单文件 `app.py`。
+服务端主体为纯 Python 标准库实现（`http.server` + `hashlib.scrypt`），单文件 `app.py`。
+数据库默认使用 **MySQL/MariaDB**（PyMySQL 驱动，需 `pip install pymysql`，Dockerfile 已安装）；
+仍保留 SQLite 后端作为旧库回滚/兼容路径（`FLEET_DB_BACKEND=sqlite`）。
 
 ## 目录结构
 
@@ -39,13 +41,50 @@ cat /opt/fleet/data/bootstrap-admin.txt
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `DATA_DIR` | `/data` | SQLite 库与 bootstrap 密码文件所在目录（容器内） |
+| `DATA_DIR` | `/data` | bootstrap 密码文件、MCP 令牌、APK、配置备份等文件目录（容器内；MySQL 后端下不再存放数据库本体） |
+| `FLEET_DB_BACKEND` | `mysql` | 数据库后端：`mysql`（默认，MySQL/MariaDB）或 `sqlite`（旧 SQLite 文件，回滚用） |
+| `FLEET_MYSQL_HOST` | `192.168.0.79` | MySQL/MariaDB 主机 |
+| `FLEET_MYSQL_PORT` | `3306` | MySQL 端口 |
+| `FLEET_MYSQL_DB` | `screenpush` | 数据库名 |
+| `FLEET_MYSQL_USER` | `safone` | 数据库账号（生产建议专用的 `screenpush` 账号，仅授 `screenpush.*` 权限） |
+| `FLEET_MYSQL_PASSWORD` | 空 | 数据库密码（生产用 `/opt/fleet/.env` 注入，切勿入库） |
+| `FLEET_MYSQL_CHARSET` | `utf8mb4` | 连接字符集 |
 | `PORT` | `8093` | 监听端口 |
 | `ADMIN_USER` | `admin` | 初始管理员用户名 |
 | `ADMIN_PASSWORD` | 随机 14 位 | 初始管理员密码；不设则随机并写文件 |
 | `TRUSTED_PROXIES` | 空（仅回环） | 逗号分隔的代理 IP/CIDR；只有来自这些地址的请求才采信 `CF-Connecting-IP` / `X-Forwarded-For`。当前 compose 配 `192.168.0.59,127.0.0.1,::1` |
 
-数据全部落在 `DATA_DIR` 下的 `fleet.db`；已有库在迁移之前自动备份，启动末还会尝试一份基线（若与同日一次启动均成功，保留两份）。`DATA_DIR/backups/fleet-<时间>-<微秒/PID/随机>.db` 由 SQLite 在线备份写到唯一临时文件，关闭后原子发布（不覆盖旧文件），按真实 mtime 保留最近 7 份且保护刚成功发布者；待发布文件不算成功，失败会清理临时文件。迁移前备份失败不阻止本地 DDL，启动基线与自动备份失败不影响请求服务但不写成功时间；自动备份失败下一维护 tick 重试，手动备份和启动基线不占每日自动额度。
+MySQL 后端下数据落在 `FLEET_MYSQL_DB` 指定的库里（生产 `screenpush`）；配置备份用应用自身的逻辑导出，写到 `DATA_DIR/backups/fleet-<时间>-<微秒/PID/随机>.sql`，保留最近 7 份，自动每日备份。
+`FLEET_DB_BACKEND=sqlite` 回滚模式下数据落在 `DATA_DIR` 下的 `fleet.db`；
+
+### 从 SQLite 迁移到 MySQL（一次性）
+
+```bash
+# 1) 准备快照（原 SQLite）
+docker exec fleet-web python3 -c "import sqlite3; s=sqlite3.connect('/data/fleet.db'); d=sqlite3.connect('/tmp/snap.db'); s.backup(d)"
+docker cp fleet-web:/tmp/snap.db ./fleet_snapshot.db
+
+# 2) 在目标 MariaDB 建库/建账号（示例）
+#   CREATE DATABASE screenpush DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+#   CREATE USER 'screenpush'@'%' IDENTIFIED BY '***';
+#   GRANT SELECT,INSERT,UPDATE,DELETE,CREATE,ALTER,INDEX,DROP,CREATE TEMPORARY TABLES,LOCK TABLES ON screenpush.* TO 'screenpush'@'%';
+
+# 3) 用迁移脚本导入（复制表、保留 id、重置 AUTO_INCREMENT、比对行数与哈希）
+python tools/migrate_sqlite_to_mysql.py --sqlite fleet_snapshot.db --host 192.168.0.79 --db screenpush --user screenpush --password '***'
+
+# 4) 切换 compose 环境变量（FLEET_DB_BACKEND=mysql 等），重建启动；保留旧 fleet.db 做回滚
+```
+
+回滚：把 compose 的 `FLEET_DB_BACKEND` 改回 `sqlite` 并重新 `up -d --build`，读回旧 `fleet.db`（切换期间写入 MySQL 的增量不会回到 SQLite）。
+
+### MySQL 适配说明（相对 SQLite 版的差异）
+
+- 方言翻译层在 `app.py` 的 `_translate_sql`：`?`→`%s`（跳过字符串字面量）、`BEGIN IMMEDIATE/DEFERRED`→`START TRANSACTION`、`INSERT OR IGNORE`→`INSERT IGNORE`、`ON CONFLICT ... DO UPDATE`→`ON DUPLICATE KEY UPDATE ... VALUES(col)`、`MAX(a,b)/MIN(a,b)`→`GREATEST/LEAST`、`ESCAPE '\'`→`ESCAPE '\\'`、`INDEXED BY/NOT INDEXED` 去掉、`date(ts,'unixepoch','localtime')`→`DATE_FORMAT(FROM_UNIXTIME(ts),'%Y-%m-%d')`、`PRAGMA` 忽略。
+- `rowcount` 语义：连接启用 `CLIENT.FOUND_ROWS`，UPDATE 的 rowcount = 匹配行数（与 SQLite 一致）。
+- 原 SQLite 触发器 `trg_devices_cfg_changed` / `trg_devices_cfg_ack_v2` 在 MariaDB 10.11 上无法对同表逐行 UPDATE（错误 1442），由 `_Conn._bump_after` 在应用层等价实现：UPDATE devices 改 `cfg_version` 时同步刷新 `cfg_changed_at`、清零过期 `cfg_acked_at`。
+- 回执分支 `_heartbeat_tx` 参数偏移修正：MySQL 严格类型下必须与字段严格对齐（原 SQLite 动态类型掩盖了少一个 model 参数的错位）。
+- TEXT 列：`devices.note TEXT NOT NULL DEFAULT ''`；其余 TEXT NOT NULL 列（pass_hash/csrf/json）总被显式写入；主键/索引列改为 VARCHAR(64/128)；`audit.target/actor` 索引前缀 191。
+- 事务：`BEGIN IMMEDIATE` 改为 InnoDB 事务；原「锁内重读」校验仍保留为事务内读，但 MySQL 默认 REPEATABLE-READ 下不是 `FOR UPDATE` 当前读，极端并发与前行为不完全等价（顺序锁由唯一约束/条件 UPDATE 兜底）。
 
 ## 公网入口
 
