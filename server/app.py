@@ -3402,9 +3402,9 @@ USERMENU = ('<div class="umenu"><span class="un"><b>%s</b></span><span>%s</span>
             '<button type="submit" class="out">登出</button></form></div>')
 
 # ---------- 请求处理 ----------
-# 设备页筛选下拉自动提交用的内联脚本（templates/devices.html 里唯一的 <script>）：
-# CSP 其余页面仍是 script-src 'none'；这里只放行这一份脚本的 sha256（CSP 哈希精确匹配）。
-_CSP_SCRIPT_SRC = "script-src 'sha256-vG2qmzHc2A4/BTDCmm6kMXu3qHe9+faf+d47xH2Imxk='"
+# 全局脚本 /static/app.js（templates/app.js）：未保存保护 / 设备行自动保存 / 草稿 / 设备页筛选 AJAX。
+# 页面不再有内联 <script>，CSP 用 script-src 'self' 放行同源外部脚本。
+_CSP_SCRIPT_SRC = "script-src 'self'"
 
 
 class H(BaseHTTPRequestHandler):
@@ -4893,6 +4893,8 @@ class H(BaseHTTPRequestHandler):
             return self.send_apk(u)
         if p == "/static/app.css":
             return self.send_static(os.path.join(TPL, "app.css"), "text/css; charset=utf-8")
+        if p == "/static/app.js":
+            return self.send_static(os.path.join(TPL, "app.js"), "application/javascript; charset=utf-8")
         if p == "/groups":
             return self.page_groups()
         if p == "/templates":

@@ -103,7 +103,8 @@ python tools/migrate_sqlite_to_mysql.py --sqlite fleet_snapshot.db --host 192.16
   明文 HTTP（局域网直连）下浏览器会拒收 `__Host-` 前缀，自动回退为普通 Cookie `fleet`（HttpOnly + SameSite=Lax，无 Secure）；
   服务端只存 sid 的 sha256，默认 12 小时、勾「保持登录」7 天。
 - 每会话 CSRF token，所有 POST 表单校验；同一 IP + 同一账号 15 分钟内连续失败 5 次锁定 15 分钟。
-- 安全头：CSP（默认 `script-src 'none'`；仅设备页放行一段内联脚本的 sha256 哈希，用于 AJAX 筛选（下拉选中立即筛选、搜索框输入防抖自动筛选、点「筛选」/分页/chips/表头排序都只换结果区不整页刷新），见 `app.py` 的 `_CSP_SCRIPT_SRC` 与 `templates/devices.html` 末尾 `<script>`——改脚本必须同步更新哈希）、HSTS、X-Frame-Options DENY、nosniff、Referrer-Policy、noindex。
+- 安全头：CSP `script-src 'self'`（页面无内联脚本；唯一外部脚本 `/static/app.js`，见 `app.py` 的 `_CSP_SCRIPT_SRC`）、HSTS、X-Frame-Options DENY、nosniff、Referrer-Policy、noindex。
+- 全局脚本 `/static/app.js`（`templates/app.js`，编辑类页面以 `<script src="/static/app.js" defer>` 引入）：①「未保存保护」——POST 表单有改动就标记 dirty，底部出现「● 有 N 处未保存的修改」条（保存 / 丢弃），刷新或离开页面前浏览器 `beforeunload` 确认，`Ctrl/Cmd+S` 提交当前表单；②「设备行内编辑自动保存」——`/devices/group` 表单（设备页每行 + 设备详情「编辑设备信息」）输入停顿 0.9s / 失焦 / 换下拉即保存（设备行 `fetch` 原地保存并 toast「已保存 ✓」，详情页整页回显；失败保留输入并提示原因）；③「草稿」——未提交的文本写 `localStorage`（`fleet:draft:` 前缀，保留 7 天），刷新/误关后再打开会提示 恢复 / 丢弃；④「设备页筛选 AJAX」——`?frag=1` 只换结果区（下拉选中立即筛、搜索框 300ms 防抖、筛选按钮/分页/chips/表头排序都不整页刷新）。
 - 所有写操作进 `audit` 表（操作人 / 动作 / 对象 / 明细 / 结果 / IP），页面不可编辑不可删除。
 
 ## 页面路由
