@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """手机集群看板 · 登录与权限服务（仅标准库）"""
-import atexit, base64, hashlib, hmac, html, http.client, ipaddress, json, os, queue, re, secrets, shutil, socket, sqlite3, sys, threading, time, urllib.error, urllib.request
+import atexit, base64, hashlib, hmac, html, http.client, ipaddress, json, os, queue, re, secrets, shutil, socket, sqlite3, sys, threading, time, urllib.error
 try:
     import pymysql
     import pymysql.cursors
@@ -63,10 +63,13 @@ def _strip_flash(path):
     if not pu.query:
         return path or "/"
     qsd = parse_qs(pu.query, keep_blank_values=True)
-    if "info" not in qsd and "err" not in qsd:
+    if not any(k in qsd for k in ("info", "err", "undo", "undo_did", "undo_kinds")):
         return path
     qsd.pop("info", None)
     qsd.pop("err", None)
+    qsd.pop("undo", None)
+    qsd.pop("undo_did", None)
+    qsd.pop("undo_kinds", None)
     flat = [(k, v) for k, vs in qsd.items() for v in vs]
     return (pu.path or "/") + ("?" + urlencode(flat) if flat else "")
 
@@ -5079,7 +5082,7 @@ class H(BaseHTTPRequestHandler):
             if p == "/devices/bulk-clear-cfg":
                 return self.do_device_bulk_clear_cfg(form, usr)
             return self.do_device_override(form, usr)
-        if p in ("/devices/approve", "/devices/reject", "/devices/revoke", "/devices/delete", "/devices/group", "/devices/batch-approve", "/devices/bulk-group", "/devices/bulk-revoke", "/devices/bulk-note", "/devices/bulk-delete", "/devices/rotate-dlkey", "/devices/purge-revoked"):
+        if p in ("/devices/approve", "/devices/reject", "/devices/revoke", "/devices/delete", "/devices/group", "/devices/batch-approve", "/devices/bulk-group", "/devices/bulk-revoke", "/devices/bulk-note", "/devices/bulk-pos", "/devices/bulk-delete", "/devices/rotate-dlkey", "/devices/purge-revoked"):
             usr = self.current()
             if not usr:
                 return self.redirect("/login")
@@ -7058,6 +7061,66 @@ class H(BaseHTTPRequestHandler):
                             ('<span class="wt-time">%s</span>' % _esc(_age_t)) if _age_t else "",
                             ack_form if _can_approve else ""))
 
+        # ---------- 已确认 / 静默中明细（可展开 + 可提前解除） ----------
+        _ack_rows = []
+        try:
+            _ack_rows = q("SELECT a.device_id, a.kind, a.acked_by, a.until, d.name, d.group_id AS agid "
+                          "FROM alert_ack a JOIN devices d ON d.device_id=a.device_id "
+                          "WHERE a.until>? AND d.approved=1 ORDER BY a.until ASC", (tnow,))
+            if gid:
+                _ack_rows = [x for x in _ack_rows if (x["agid"] or 0) == gid]
+        except Exception:
+            _ack_rows = []
+        _ack_items = []
+        for a in _ack_rows[:80]:
+            _an = (a["name"] or "").strip() or a["device_id"]
+            _ack_items.append(
+                '<div class="wt-ackrow"><b>%s</b><span>%s</span><span>%s</span><span>至 %s</span>'
+                '<form method="post" action="/alerts/ack">'
+                '<input type="hidden" name="csrf" value="%s"><input type="hidden" name="device_id" value="%s">'
+                '<input type="hidden" name="kinds" value="%s"><input type="hidden" name="mode" value="unack">'
+                '<input type="hidden" name="back" value="%s">'
+                '<button class="mini" type="submit" title="立刻解除这条告警的确认 / 静默">解除</button></form></div>'
+                % (_esc(_an), _esc(ALERT_KIND_NAMES.get(a["kind"], a["kind"])), _esc(str(a["acked_by"] or "")),
+                   time.strftime("%m-%d %H:%M", time.localtime(a["until"])),
+                   _ack_csrf, _esc(a["device_id"]), _esc(a["kind"]), _ack_back))
+        if _ack_items:
+            _acked_block = ('<details class="wt-ackd" id="acked-list"><summary>已确认 / 静默中 %d 条'
+                            '（到期自动恢复 · 可提前解除）</summary><div class="wt-acklist">%s</div></details>'
+                            % (len(_ack_rows), "".join(_ack_items)))
+        else:
+            _acked_block = ""
+
+        # ---------- 刚做的确认/静默 → 撤销条（?undo=1&undo_did=..&undo_kinds=..） ----------
+        undo_bar = ""
+        _undo_did = (qp.get("undo_did") or [""])[0].strip()
+        _undo_kinds = (qp.get("undo_kinds") or [""])[0].strip()
+        if (qp.get("undo") or [""])[0] == "1" and _undo_did and _undo_kinds:
+            undo_bar = ('<div class="undo-bar" id="undobar" role="status">'
+                        '<span>已应用：%s · %s</span>'
+                        '<form method="post" action="/alerts/ack">'
+                        '<input type="hidden" name="csrf" value="%s"><input type="hidden" name="device_id" value="%s">'
+                        '<input type="hidden" name="kinds" value="%s"><input type="hidden" name="mode" value="unack">'
+                        '<input type="hidden" name="back" value="%s">'
+                        '<button class="mini primary" type="submit">撤销</button></form>'
+                        '<span class="undo-note">撤销可立刻恢复告警；提示几秒后自动消失</span></div>'
+                        % (_esc(_undo_did), _esc("、".join(ALERT_KIND_NAMES.get(k, k) for k in _undo_kinds.split(",") if k)),
+                           _ack_csrf, _esc(_undo_did), _esc(_undo_kinds), _ack_back))
+
+        # ---------- 近 24h 告警动作统计（确认 / 静默 / 推送） ----------
+        _hist_txt = ""
+        try:
+            _h24 = q("SELECT action, COUNT(*) c FROM audit WHERE ts>=? AND action IN "
+                     "('确认告警','静默告警 1 小时','静默告警 24 小时','告警 Webhook') GROUP BY action",
+                     (tnow - 86400,))
+            _hc = {r["action"]: int(r["c"]) for r in (_h24 or [])}
+            if sum(_hc.values()):
+                _hist_txt = " · 近24h：确认 %d · 静默 %d · 推送 %d" % (
+                    _hc.get("确认告警", 0), _hc.get("静默告警 1 小时", 0) + _hc.get("静默告警 24 小时", 0),
+                    _hc.get("告警 Webhook", 0))
+        except Exception:
+            _hist_txt = ""
+
         watch_sum = ""
         if not devs:
             watch_html = ('<div class="empty-box"><b>当前范围内还没有已认证设备</b>'
@@ -7077,6 +7140,8 @@ class H(BaseHTTPRequestHandler):
                               '<path d="M7.5 12.4l3.1 3.1 6-6.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path></svg></span>'
                               '<div><b>当前范围内一切正常</b><span>没有超过设备生效阈值的高负载、过热、低电量或离线设备。</span></div></div>')
                 watch_info = "无告警"
+            if _acked_block:
+                watch_html += _acked_block
         else:
             watch_html = "".join(wrows)
             if watch_total > len(watch_shown):
@@ -7093,8 +7158,8 @@ class H(BaseHTTPRequestHandler):
             elif watch_all:
                 watch_html += '<div class="wt-more" id="watch-all">已显示全部 %d 条 · <a href="/?%s#alerts">返回前 10 条</a></div>' % (
                     watch_total, html.escape(urlencode([(k, v) for k, v in (("g", gid), ("auto", auto)) if v])))
-            if n_acked:
-                watch_html += ('<div class="wt-acked">已确认 / 静默中 %d 条（到期自动恢复）</div>' % n_acked)
+            if _acked_block:
+                watch_html += _acked_block
             watch_sum = ('<div class="watch-sum">'
                          '<span class="ws"><b>%d</b> 条</span>' % watch_total
                          + '<span class="ws bad%s"><i></i>严重 <b>%d</b></span>' % (" zero" if not n_sev else "", n_sev)
@@ -7105,6 +7170,7 @@ class H(BaseHTTPRequestHandler):
             watch_info = "按设备生效阈值判定 · 与告警推送同源"
             if watch_all:
                 watch_info += " · 全部告警视图 · 最多 %d 条" % ALERT_WATCH_ALL_MAX
+            watch_info += _hist_txt
 
         if not devs:
             state_badge = '<span class="pg-state none"><i></i>等待设备上报</span>'
@@ -7153,7 +7219,7 @@ class H(BaseHTTPRequestHandler):
             else:
                 _auto_links.append('<a href="%s">%s</a>' % (html.escape(_url(auto=_av)), _al))
         auto_html = '<span class="auto-links">自动刷新：%s</span>' % " · ".join(_auto_links)
-        auto_meta = ('<meta http-equiv="refresh" content="%d; url=%s">' % (auto, html.escape(_strip_flash(self.path)))) if auto else ""
+        auto_meta = ""  # 自动刷新改为 app.js 的 fetch 局部刷新（?frag=1）；不再用 meta refresh 整页重载
         caliber_title = ("环形仪表与分布图按当前分组内全部已认证设备统计；"
                          "平均值只统计近 2×上报间隔（默认 30 分钟）内有心跳（在线）且该指标有上报的设备。分布分档：CPU / 内存 60% 起偏高、80% 起很高；"
                          "温度 40°C 起偏高、45°C 起很高（直方图仅示意分布，不是告警阈值）。"
@@ -7232,9 +7298,16 @@ class H(BaseHTTPRequestHandler):
             "GROUP_CARDS": group_cards, "GROUP_NOTE": group_note,
             "WATCH_TITLE": ("全部告警（仅已认证设备）" if watch_all else "需关注（仅已认证设备）"),
             "WATCH_INFO": watch_info, "WATCH_SUM": watch_sum, "WATCH_LIST": watch_html,
+            "UNDO_BAR": undo_bar,
             "ALERT_WEBHOOK_BOX": alert_webhook_box,
             "G_CHIPS": "".join(chips),
         })
+        if (qp.get("frag") or [""])[0] == "1":
+            # 看板局部刷新（自动刷新 / 分组切换 / 告警确认后）：只回 <main class="dash"> 这一段
+            _fi = body.find('<main class="dash"')
+            _fj = body.rfind("</main>")
+            if _fi >= 0 and _fj > _fi:
+                return self.send_json(200, {"main": body[_fi:_fj + 7]})
         return self._send(200, body)
 
     def page_devices(self):
@@ -7728,6 +7801,8 @@ class H(BaseHTTPRequestHandler):
                 _bb_btns += '<button class="mini primary" title="把勾选的设备设为该分组">批量设分组</button>'
                 _bb_btns += ('<button class="mini" formaction="/devices/bulk-note" '
                              'title="把勾选 / 全选筛选结果命中的已认证设备备注统一改为左侧内容（留空 = 清空备注）">批量改备注</button>')
+                _bb_btns += ('<button class="mini" formaction="/devices/bulk-pos" '
+                             'title="把勾选 / 全选筛选结果命中的已认证设备的位置统一改为左侧数字（留空 = 清 0）">批量改位置</button>')
             if _can_dispatch:
                 _bb_btns += ('<button class="mini bad" formaction="/devices/bulk-clear-cfg" '
                              'title="清除勾选 / 全选筛选结果命中的已认证设备的单设备覆盖（会先出确认页）">批量清除覆盖</button>')
@@ -7746,6 +7821,8 @@ class H(BaseHTTPRequestHandler):
                        '<select id="bulk-group" name="group_id">' + "".join(bopts) + '</select>'
                        '<label for="bulk-note">批量备注</label>'
                        '<input id="bulk-note" type="text" name="note" maxlength="120" placeholder="备注（≤120 字，留空=清空）" aria-label="批量备注">'
+                       '<label for="bulk-pos">批量位置</label>'
+                       '<input id="bulk-pos" type="text" name="bulk_pos" inputmode="numeric" pattern="[0-9]*" maxlength="5" placeholder="0-99999" aria-label="批量位置" style="width:78px">'
                        + _bb_btns +
                        '<label class="bcksel" for="bulk-selall"><input id="bulk-selall" type="checkbox" name="select_all" value="1">'
                        '<span>全选筛选结果 <b>' + str(total) + '</b> 台</span></label>'
@@ -8057,6 +8134,14 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             _watch = []
         _watch_total = len(_watch)
+        _m_sev = sum(1 for it in _watch if any(x["severity"] == "bad" for x in it["reasons"]))
+        _m_warn = sum(1 for it in _watch if it["online"] and not any(x["severity"] == "bad" for x in it["reasons"]))
+        _m_off = sum(1 for it in _watch if not it["online"])
+        alert_sum = ('<span><b>%d</b> 条</span>'
+                     '<span class="bad"><i></i>严重 <b>%d</b></span>'
+                     '<span class="warn"><i></i>提醒 <b>%d</b></span>'
+                     '<span><i></i>离线 <b>%d</b></span>'
+                     % (_watch_total, _m_sev, _m_warn, _m_off)) if _watch_total else ""
         acards = []
         for it in _watch[:10]:
             r = it["row"]
@@ -8119,7 +8204,7 @@ class H(BaseHTTPRequestHandler):
             "TOPNAV": "".join(_top),
             "FLASH": flash,
             "PEND_N": str(len(prows)), "PENDING": pend_html, "PEND_MORE": _pend_more,
-            "ALERT_N": str(_watch_total), "ALERTS": alerts_html,
+            "ALERT_N": str(_watch_total), "ALERT_SUM": alert_sum, "ALERTS": alerts_html,
         })
         return self._send(200, body)
 
@@ -9675,7 +9760,7 @@ class H(BaseHTTPRequestHandler):
     def do_devices(self, p, form, u):
         perm = "approve" if p in ("/devices/approve", "/devices/reject", "/devices/batch-approve",
                                   "/devices/group", "/devices/bulk-group", "/devices/rotate-dlkey",
-                                  "/devices/purge-revoked", "/devices/bulk-note") else "token"
+                                  "/devices/purge-revoked", "/devices/bulk-note", "/devices/bulk-pos") else "token"
         if perm not in PERM.get(u["role"], set()):
             return self._send(403, "forbidden", "text/plain; charset=utf-8")
         ip = client_ip(self)
@@ -10007,6 +10092,47 @@ class H(BaseHTTPRequestHandler):
                   detail="备注 → %s · %s%s" % (note_v if note_v else "（清空）", self._dev_brief(valid, 20),
                                               " · 含全选筛选结果展开" if selall else ""), ip=ip)
             return self.redirect(_with_flash(back, "info", "已修改 %d 台设备的备注" % len(valid)))
+        if p == "/devices/bulk-pos":
+            # 批量改位置（0-99999 整数；留空 = 清 0）：权限与保存设备信息一致 = approve
+            raw_pos = (form.get("bulk_pos") or [""])[0].strip()
+            if raw_pos == "":
+                pos_v = 0
+            elif (not raw_pos.isdigit()) or len(raw_pos) > 5:
+                return self.redirect(_with_flash(back, "err", "位置只能填数字（0-99999），未保存"))
+            else:
+                pos_v = int(raw_pos)
+            ids, selall = self._devices_bulk_ids(form)
+            if not ids:
+                return self.redirect(_with_flash(back, "err", "请先勾选要改位置的设备（或勾选「全选筛选结果」）"))
+            valid = self._devices_approved_subset(ids)
+            if not valid:
+                return self.redirect(_with_flash(back, "err", "未找到可改位置的已认证设备（可能已被吊销或删除）"))
+            con = _db_raw_connect()
+            try:
+                con.execute("PRAGMA busy_timeout=5000")
+                con.execute("PRAGMA synchronous=NORMAL")
+                con.execute("BEGIN IMMEDIATE")
+                for i in range(0, len(valid), 300):
+                    ch = valid[i:i + 300]
+                    con.execute(
+                        "UPDATE devices SET pos=? WHERE approved=1 AND device_id IN (%s)"
+                        % ",".join("?" * len(ch)), tuple([pos_v] + ch))
+                con.commit()
+            except Exception:
+                try:
+                    con.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+            audit(u["username"], "批量修改设备位置", target="%d 台设备" % len(valid),
+                  detail="位置 → %d · %s%s" % (pos_v, self._dev_brief(valid, 20),
+                                             " · 含全选筛选结果展开" if selall else ""), ip=ip)
+            return self.redirect(_with_flash(back, "info", "已修改 %d 台设备的位置" % len(valid)))
         if p == "/devices/bulk-delete":
             # 批量删除设备：token 权限 + 服务端确认页；设备 / 单设备覆盖 / 历史指标同一事务，分批 300
             ids, selall = self._devices_bulk_ids(form)
@@ -10604,7 +10730,6 @@ class H(BaseHTTPRequestHandler):
         if url is None:
             return self.redirect("/?err=" + quote(_webhook_url_invalid() + "；留空=关闭"))
         old = self.setting("alert_webhook") or ""
-        old_sec = (self.setting("alert_webhook_secret") or "").strip()
         raw_sec = (form.get("secret") or [""])[0].strip()
         if raw_sec and (len(raw_sec) > 200 or any(ord(ch) < 32 for ch in raw_sec)):
             return self.redirect("/?err=" + quote("加签密钥格式不正确（不能含控制字符，最长 200 字符）"))
@@ -10662,7 +10787,7 @@ class H(BaseHTTPRequestHandler):
         did = (form.get("device_id") or [""])[0].strip()
         mode = (form.get("mode") or [""])[0].strip().lower()
         back = self._safe_back((form.get("back") or [""])[0], allow=("/",), default="/")
-        if mode not in ALERT_ACK_TTL:
+        if mode not in ALERT_ACK_TTL and mode != "unack":
             return self.redirect(_with_flash(back, "err", "未知的确认方式"))
         kinds = []
         for k in (form.get("kinds") or [""])[0].split(","):
@@ -10674,6 +10799,14 @@ class H(BaseHTTPRequestHandler):
         d = q("SELECT device_id, name FROM devices WHERE device_id=? AND approved=1", (did,), one=True)
         if not d:
             return self.redirect(_with_flash(back, "err", "设备不存在或未认证"))
+        if mode == "unack":
+            # 解除确认 / 静默（撤销条 / 「已静默明细」的「解除」按钮）：删除 alert_ack 行，告警立刻回到「需关注」
+            for k in kinds:
+                qx("DELETE FROM alert_ack WHERE device_id=? AND kind=?", (did, k))
+            audit(u["username"], "解除告警确认 / 静默", target=did,
+                  detail="%s · %s" % ((d["name"] or "").strip() or did,
+                                      "、".join(ALERT_KIND_NAMES.get(k, k) for k in kinds)), ip=ip)
+            return self.redirect(_with_flash(back, "info", "已解除 %d 条告警的确认 / 静默" % len(kinds)))
         until = now() + ALERT_ACK_TTL[mode]
         for k in kinds:
             qx("INSERT INTO alert_ack(device_id, kind, acked_by, until) VALUES(?,?,?,?) "
@@ -10688,7 +10821,9 @@ class H(BaseHTTPRequestHandler):
             msg = "已确认 %d 条告警（30 分钟内不再提醒）" % len(kinds)
         else:
             msg = "已静默 %d 条告警（%s）" % (len(kinds), "1 小时" if mode == "1h" else "24 小时")
-        return self.redirect(_with_flash(back, "info", msg))
+        # 带 undo 参数：页面顶部会出一条「撤销」条（app.js 几秒后自动淡出）
+        return self.redirect(_with_flash(back, "info", msg) + "&" + urlencode(
+            {"undo": "1", "undo_did": did, "undo_kinds": ",".join(kinds)}))
 
     def do_password(self, form, u):
         old = (form.get("old") or [""])[0]
@@ -12157,7 +12292,7 @@ def _mysql_logical_dump(dst_path):
         fh.write("\n".join(lines) + "\n")
 
 
-def backup_db(keep=7, *, trigger="manual"):
+def backup_db(keep=3, *, trigger="manual"):
     """SQLite backup API → 唯一临时文件 → 原子发布（永不覆盖）。失败/清理异常返回 False 且不改成功时间。
 
     keep 包含刚发布文件；按真实修改时间挑选，最后 unpublished 临时文件必被保护，不误删新成功备份。

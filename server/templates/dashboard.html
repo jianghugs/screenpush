@@ -214,6 +214,24 @@ main.dash{max-width:2240px;display:flex;flex-direction:column;gap:12px}
 .wt-whd>summary::before{content:"▸";font-size:9px}
 .wt-whd[open]>summary::before{content:"▾"}
 .wt-ok{display:flex;align-items:center;gap:12px;padding:18px 15px 16px}
+.wt-ackd{margin-top:2px}
+.wt-ackd>summary{list-style:none;cursor:pointer;display:inline-flex;align-items:center;gap:5px;font:11px var(--mono);color:var(--dim)}
+.wt-ackd>summary::-webkit-details-marker{display:none}
+.wt-ackd>summary::before{content:"▸";font-size:9px}
+.wt-ackd[open]>summary::before{content:"▾"}
+.wt-ackd>summary:hover{color:var(--fg)}
+.wt-acklist{margin-top:6px;display:flex;flex-direction:column;gap:4px}
+.wt-ackrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:5px 9px;border:1px solid var(--line2);border-radius:7px;background:var(--panel2);font:11px var(--mono);color:var(--dim)}
+.wt-ackrow b{color:var(--fg);font-weight:600}
+.wt-ackrow form{margin-left:auto}
+.wt-ackrow button.mini{padding:2px 8px;font-size:10.5px;border-radius:999px}
+.undo-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:8px 15px 0;padding:7px 11px;border:1px solid color-mix(in srgb,var(--acc) 35%,var(--line));border-radius:9px;background:color-mix(in srgb,var(--acc) 8%,transparent);font:11px var(--mono);color:var(--fg)}
+.undo-bar form{margin:0}
+.undo-bar button.mini{padding:2px 9px;font-size:10.5px;border-radius:999px}
+.undo-bar .undo-note{color:var(--dim2)}
+.undo-bar.out{opacity:0;transition:opacity .6s ease}
+a.chip{text-decoration:none}
+a.chip:hover{border-color:var(--acc);color:var(--fg)}
 .wt-ck{display:inline-flex;color:var(--ok);flex:0 0 auto}
 .wt-ok div b{display:block;font-size:13px;font-weight:600;color:var(--fg)}
 .wt-ok div span{display:block;font-size:11.5px;color:var(--dim2);margin-top:2px}
@@ -240,11 +258,8 @@ main.dash{max-width:2240px;display:flex;flex-direction:column;gap:12px}
 @media (max-width:860px){
   .dists{grid-template-columns:minmax(0,1fr)}
   .trend{grid-template-columns:minmax(0,1fr)}
-  .wt-row{grid-template-columns:minmax(0,1fr) auto;row-gap:5px}
-  .wt-grp{display:none}
-  .wt-mets{grid-column:1 / -1;justify-content:flex-start}
-  .wt-act{grid-column:1 / -1;justify-content:flex-start}
-  .watch>.wt-row:first-child{border-top:1px solid var(--line2)}
+  .wt-card{flex-wrap:wrap}
+  .wt-side{flex:1 1 100%;flex-direction:row;align-items:center;justify-content:space-between;gap:8px}
 }
 .auto-links{font:11px var(--mono);color:var(--dim2);margin-left:10px;white-space:nowrap}
 .auto-links a{color:var(--dim);text-decoration:none;border-bottom:1px dotted var(--line)}
@@ -252,7 +267,8 @@ main.dash{max-width:2240px;display:flex;flex-direction:column;gap:12px}
 .auto-links .on{color:var(--acc)}
 @media (max-width:620px){
   .ov-rings{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
-  .wt-row{grid-template-columns:minmax(0,1fr)}
+  .wt-line2{gap:4px 10px}
+  .wt-mk{width:34px}
   .pg-legend{display:none}
 }
 
@@ -281,8 +297,6 @@ body{background:
 .dtr i{box-shadow:0 2px 7px -3px color-mix(in srgb,currentColor 55%, transparent)}
 .dc{transition:transform .12s ease,color .12s ease}
 .drow:hover .dc{transform:scale(1.1);color:var(--fg)}
-.wt-row{transition:background-color .15s ease,box-shadow .15s ease,transform .15s ease}
-.wt-row:hover{transform:translateX(2px);box-shadow:inset 3px 0 0 var(--acc)}
 .tab{position:relative}
 .tab.on::after{content:"";position:absolute;left:9px;right:9px;bottom:0;height:2px;border-radius:2px;
   background:linear-gradient(90deg,var(--acc),color-mix(in srgb,var(--acc) 30%, transparent))}
@@ -315,7 +329,7 @@ body{background:
 
 </style></head><body>
 <header><h1>手机集群 · 负载监控</h1>{{BANNER}}
-<div class="chips"><span class="chip">总计<b>{{C_TOTAL}}</b></span><span class="chip ok">在线<b>{{C_ON}}</b></span><span class="chip warn">高负载<b>{{C_HOT}}</b></span><span class="chip bad">过热<b>{{C_TEMP}}</b></span><span class="chip warn">低电量<b>{{C_LOW}}</b></span><span class="chip" title="{{C_PEND_TITLE}}">待认证{{C_PEND_LABEL}}<b>{{C_PEND}}</b></span></div>
+<div class="chips"><a class="chip" href="/devices" title="去设备页查看全部已认证设备">总计<b>{{C_TOTAL}}</b></a><a class="chip ok" href="/devices?st=online" title="去设备页查看在线设备">在线<b>{{C_ON}}</b></a><a class="chip warn" href="/devices?st=online&amp;sort=cpu&amp;dir=desc" title="去设备页，在线设备按 CPU 降序">高负载<b>{{C_HOT}}</b></a><a class="chip bad" href="/devices?st=online&amp;sort=temp&amp;dir=desc" title="去设备页，在线设备按温度降序">过热<b>{{C_TEMP}}</b></a><a class="chip warn" href="/devices?st=online&amp;sort=battery&amp;dir=asc" title="去设备页，在线设备按电量升序">低电量<b>{{C_LOW}}</b></a><a class="chip" href="/devices" title="{{C_PEND_TITLE}}">待认证{{C_PEND_LABEL}}<b>{{C_PEND}}</b></a></div>
 {{USERMENU}}</header>
 <div class="tabs">{{NAV}}</div>
 <main class="dash">
@@ -353,6 +367,7 @@ body{background:
 <section class="card" id="alerts">
 <h2><span class="eb">05 / Alerts</span><span class="t">{{WATCH_TITLE}}</span><span class="r">{{WATCH_INFO}}</span></h2>
 {{WATCH_SUM}}
+{{UNDO_BAR}}
 <div class="watch">{{WATCH_LIST}}</div>
 {{ALERT_WEBHOOK_BOX}}
 </section>

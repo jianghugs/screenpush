@@ -465,11 +465,117 @@
     }
   }
 
+
+  /* ---------------- 负载总览：AJAX 局部刷新（自动刷新 / 分组切换 / 告警确认 / 撤销条） ---------------- */
+
+  function swapDashMain(html) {
+    var cur = document.querySelector("main.dash");
+    if (!cur) return false;
+    var doc = new DOMParser().parseFromString(html, "text/html");
+    var nw = doc.querySelector("main.dash");
+    if (!nw) return false;
+    var openIdx = [], ds = cur.querySelectorAll("details"), i;
+    for (i = 0; i < ds.length; i++) if (ds[i].open) openIdx.push(i);
+    var y = window.scrollY || window.pageYOffset || 0;
+    cur.parentNode.replaceChild(document.importNode(nw, true), cur);
+    var ds2 = document.querySelectorAll("main.dash details");
+    for (i = 0; i < openIdx.length; i++) if (ds2[openIdx[i]]) ds2[openIdx[i]].open = true;
+    window.scrollTo(0, y);
+    try { initDashboardFx(); } catch (e) {}
+    armUndo();
+    return true;
+  }
+
+  function dashFragUrl(u) {
+    return u + (u.indexOf("?") >= 0 ? "&" : "?") + "frag=1";
+  }
+
+  function dashFetch(url) {
+    return fetch(dashFragUrl(url), { credentials: "same-origin" })
+      .then(function (r) { if (!r.ok) throw new Error("http " + r.status); return r.json(); })
+      .then(function (j) { if (!j || !j.main) throw new Error("bad frag"); swapDashMain(j.main); });
+  }
+
+  var _undoTimer = 0;
+  function armUndo() {
+    var bar = document.getElementById("undobar");
+    if (!bar || !document.querySelector("main.dash")) return;
+    if (_undoTimer) clearTimeout(_undoTimer);
+    _undoTimer = setTimeout(function () {
+      bar.classList.add("out");
+      setTimeout(function () { if (bar.parentNode) bar.parentNode.removeChild(bar); }, 650);
+    }, 7000);
+  }
+
+  function initDashLive() {
+    if (!document.querySelector("main.dash")) return;
+    var timer = 0;
+    function schedule() {
+      if (timer) { clearInterval(timer); timer = 0; }
+      var auto = parseInt((new URLSearchParams(location.search)).get("auto") || "0", 10);
+      if (auto > 0) timer = setInterval(function () {
+        if (document.hidden) return;
+        dashFetch(location.pathname + location.search).catch(function () {});
+      }, auto * 1000);
+    }
+    schedule();
+    armUndo();
+
+    // 1) 看板内 "/?..." 链接（分组 chips / 分组卡片 / 自动刷新链接）→ 只换 main
+    document.addEventListener("click", function (ev) {
+      if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+      var a = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
+      if (!a || a.target === "_blank" || a.hasAttribute("download")) return;
+      var href = a.getAttribute("href") || "";
+      if (href.indexOf("/?") !== 0) return;
+      if (a.closest("form")) return;
+      ev.preventDefault();
+      history.pushState({ dash: 1 }, "", href);
+      dashFetch(href).then(schedule, function () { location.href = href; });
+    });
+
+    // 2) 告警 确认 / 静默 / 解除 / 撤销 → POST 后按返回页面只换 main
+    document.addEventListener("submit", function (ev) {
+      var f = ev.target;
+      if (!f || !f.matches || f.tagName !== "FORM") return;
+      if (!(f.matches("form.wt-ackf") || f.closest(".undo-bar") || f.closest(".wt-ackrow"))) return;
+      ev.preventDefault();
+      var fd = new FormData(f);
+      var sub = ev.submitter || null;
+      if (sub && sub.name) fd.append(sub.name, sub.value);
+      // 服务端只解析 application/x-www-form-urlencoded（不支持 multipart）
+      var body = new URLSearchParams();
+      fd.forEach(function (v, k) { body.append(k, v); });
+      var btns = f.querySelectorAll("button");
+      for (var i = 0; i < btns.length; i++) btns[i].disabled = true;
+      fetch(f.getAttribute("action") || location.pathname, {
+        method: "POST", body: body.toString(), credentials: "same-origin",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" }
+      })
+        .then(function (r) { if (!r.ok) throw new Error("http " + r.status); return r.text().then(function (t) { return { url: r.url, html: t }; }); })
+        .then(function (res) {
+          if (swapDashMain(res.html)) {
+            if (res.url) history.replaceState({ dash: 1 }, "", res.url);
+            schedule();
+          } else { location.href = res.url || location.href; }
+        })
+        .catch(function () {
+          for (var j = 0; j < btns.length; j++) btns[j].disabled = false;
+          if (sub) sub.click(); else f.submit();
+        });
+    });
+
+    window.addEventListener("popstate", function () {
+      dashFetch(location.pathname + location.search).catch(function () { location.reload(); });
+    });
+  }
+
   function init() {
     bindForms(document);
     initDrafts();
     initDevicesFilter();
     initDashboardFx();
+    initDashLive();
     document.addEventListener('input', onEdit, true);
     document.addEventListener('change', onEdit, true);
     document.addEventListener('submit', onSubmit, true);

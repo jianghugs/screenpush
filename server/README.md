@@ -310,3 +310,28 @@ settings.device_base（全局默认，/templates 页底部「全局默认」保�
 - `POST /api/v1/mcp/devices/note`：`{"device_id":"...","note":"...","expected_note":"..."}`；写设备备注（≤120 字符、拒绝控制字符，空字符串清空），同样支持 `expected_note` 原子旧值守卫（不匹配 409，返回 `current_note`）；字段必须是字符串；响应带 `before_note` / `after_note`（成功、unchanged、409 均有）。
 - ADB 缓存 / 桥接 / 自动匹配填名已移除：`POST /api/v1/mcp/adb-sync` 不再存在（返回 404）；`list_adb_devices` / `match_adb_serials` 工具已移除（调用返回 unknown tool）；代码不再读写 `settings.adb_cache` / `settings.adb_cache_hosts`（已有数据库里的旧键不会自动清理，可手动 `DELETE FROM settings WHERE k IN ('adb_cache','adb_cache_hosts')`）。`fill_adb_serials` 工具保留，但只按调用方显式传入的 `items` / `mapping` 填名，不读 ADB 缓存、不运行 adb。设备名称仍可在 Web「设备」页手填。
 - `../mcp/fleet_adb_mcp.py`：仅保留本地调试用的 stdio MCP（3 个工具：`list_fleet_devices`、`fill_adb_serials`、`set_device_note`；只走 `/api/v1/mcp/devices`、`/api/v1/mcp/devices/name` 与 `/api/v1/mcp/devices/note`，不调用 adb）；原 `--sync` / `--watch` 桥接模式已移除。DSH 接入请用 `POST /mcp-rpc`。用法见 `../mcp/README.md`。
+
+## 只读冒烟脚本
+
+改完代码先跑一遍（不影响数据，不写任何东西）：
+
+```bash
+python tools/smoke_test.py --base http://192.168.0.60:8093                      # 未登录也能查的：healthz / login / static / MCP 401 / mcp-rpc 405
+python tools/smoke_test.py --base http://192.168.0.60:8093 --user admin --password '***'   # 加上登录后：全部页面 200 + /?frag=1 + /devices?frag=1 + CSV + 设备详情
+```
+
+退出码 0 = 全过，1 = 有失败（逐条打印 PASS/FAIL）。
+
+## 看板 / 告警近期改动（2026-12-21 晚）
+
+- 看板到 **05 / ALERTS** 结束（06 设备表、06 分组默认模板都已删）
+- 05 告警卡片：汇总条 + 严重色条/图标 + 指标迷你条 + Webhook 设置折叠（details）
+- 已确认 / 静默中可展开明细（「解除」按钮 → POST `/alerts/ack` `mode=unack`）
+- 确认 / 静默后顶部出现「撤销」条（`?undo=1&undo_did=..&undo_kinds=..`，7 秒后自动淡出）
+- 05 的 h2 右侧带「近24h：确认 N · 静默 N · 推送 N」（来自 audit 统计，无记录时不显示）
+- 看板自动刷新改为 `app.js` 的 fetch 局部刷新（`GET /?frag=1` → `{"main": "<main class=dash>..."}`），不再 `<meta refresh>` 整页重载；
+  分组 chips / 分组卡片 / 告警确认、解除、撤销 都是 AJAX 换 `<main>`（pushState / replaceState，保留 details 展开与滚动位置）
+- 顶部 chips（总计 / 在线 / 高负载 / 过热 / 低电量 / 待认证）改成链接，跳到 /devices 对应筛选或排序
+- /devices 新增「批量改位置」：`POST /devices/bulk-pos`（字段 `bulk_pos`，0–99999，空=清 0，approve 权限）
+- /m 移动页告警区加了汇总 chips（严重 / 提醒 / 离线）
+- 数据备份保留份数默认 7 → 3（`backup_db(keep=3)`，每次启动自动清理到最近 3 份）

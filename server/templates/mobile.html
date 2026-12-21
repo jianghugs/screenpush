@@ -56,6 +56,15 @@
 .mpage .mameta{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .mpage .mdetail{margin-left:auto;color:var(--acc);font-size:13px;font-weight:600;white-space:nowrap}
 .mpage .mempty{padding:18px 15px;color:var(--dim2);font-size:13px;line-height:1.7}
+.mpage .msum{display:flex;flex-wrap:wrap;gap:6px;padding:0 15px 9px}
+.mpage .msum:empty{display:none}
+.mpage .msum span{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;border:1px solid var(--line);background:var(--panel2);font:11px var(--mono);color:var(--dim)}
+.mpage .msum b{color:var(--fg)}
+.mpage .msum i{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--dim2)}
+.mpage .msum .bad{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 32%,var(--line))}
+.mpage .msum .bad i{background:var(--bad)} .mpage .msum .bad b{color:var(--bad)}
+.mpage .msum .warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 32%,var(--line))}
+.mpage .msum .warn i{background:var(--warn)} .mpage .msum .warn b{color:var(--warn)}
 .mpage .mempty a{color:var(--acc)}
 .mpage .mfoot{display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;padding:8px 0 0;font:11.5px var(--mono);color:var(--dim2)}
 .mpage .mfoot>a{display:inline-flex;align-items:center;min-height:44px;padding:10px 8px;margin:0 -8px}
@@ -79,6 +88,7 @@
 </section>
 <section class="msec" aria-labelledby="mh-alert">
 <h2 id="mh-alert">需关注告警 <span class="mcnt">{{ALERT_N}}</span> <span class="mdim">前 10 条 · 只读</span></h2>
+<div class="msum">{{ALERT_SUM}}</div>
 <div class="mlist">{{ALERTS}}</div>
 </section>
 <div class="mfoot"><span>手机快捷页 · /m · 无需 JS</span><a href="/me">改密</a>
