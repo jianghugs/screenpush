@@ -3404,7 +3404,7 @@ USERMENU = ('<div class="umenu"><span class="un"><b>%s</b></span><span>%s</span>
 # ---------- 请求处理 ----------
 # 设备页筛选下拉自动提交用的内联脚本（templates/devices.html 里唯一的 <script>）：
 # CSP 其余页面仍是 script-src 'none'；这里只放行这一份脚本的 sha256（CSP 哈希精确匹配）。
-_CSP_SCRIPT_SRC = "script-src 'sha256-2wrOr1olG6YAmWYYkgcKdmt08UJ6VcmoJKrjVTcJC5A='"
+_CSP_SCRIPT_SRC = "script-src 'sha256-vG2qmzHc2A4/BTDCmm6kMXu3qHe9+faf+d47xH2Imxk='"
 
 
 class H(BaseHTTPRequestHandler):
@@ -8105,7 +8105,7 @@ class H(BaseHTTPRequestHandler):
             _regkey_rot = ('<form method="post" action="/register-key">'
                            '<input type="hidden" name="csrf" value="' + csrf + '">'
                            '<button class="mini bad wide">更换注册密钥</button></form>')
-        body = tpl("devices.html", {
+        _repl = {
             "USERMENU": self.umenu(u), "NAV": self.nav_html(u["role"], "/devices"),
             "STAT_TOTAL": str(tot["t"]), "STAT_PEND": str(tot["p"]), "STAT_ACTIVE": str(tot["a"]),
             "STAT_MATCH": str(total),
@@ -8126,7 +8126,18 @@ class H(BaseHTTPRequestHandler):
             "APKUP": _apkup,
             "APKQR": _apkqr,
             "APKDIST": _apkdist,
-        })
+        }
+        # 结果区（fbar/表格/分页）单独渲染：AJAX 筛选（?frag=1）只回这一块，避免整页刷新
+        _repl["RESULTS"] = tpl("devices_results.html", _repl)
+        if (qs.get("frag") or [""])[0] == "1":
+            return self.send_json(200, {
+                "html": _repl["RESULTS"],
+                "opts": {"fgroup": _repl["FGROUP_OPTS"], "st": _repl["ST_OPTS"],
+                         "fver": _repl["FVER_OPTS"], "alert": _repl["ALERT_OPTS"],
+                         "fcfg": _repl["FCFG_OPTS"]},
+                "q": kw, "sort": sort, "dir": dr,
+            })
+        body = tpl("devices.html", _repl)
         return self._send(200, body)
 
     # ---- 移动快捷页 / 下载页 / APK 多版本管理（P 新功能，不动已有路由语义） ----

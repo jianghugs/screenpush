@@ -250,21 +250,7 @@ a.fchip.clr:hover{border-color:transparent;background:transparent;color:var(--ac
 <a class="btnlink" href="/devices">重置</a>
 <a class="btnlink" href="{{CSV_URL}}" title="按当前筛选与排序导出全部匹配设备（最多 5000 条）">导出 CSV</a>
 </form>
-<div class="fbar">
-<span class="hits">命中 <b>{{STAT_MATCH}}</b><span class="sep">/</span>已认证 <b>{{STAT_ACTIVE}}</b> 台</span>
-{{CFG_PENDING_LINK}}
-<span class="fchips">{{FCHIPS}}</span>
-{{AUTO_HTML}}
-</div>
-{{BULKBAR}}
-<div class="tscroll" tabindex="0" role="region" aria-label="已认证设备表格，可横向滚动">
-<table class="data-tbl dev-tbl">
-<caption class="sr">已认证设备</caption>
-<colgroup><col style="width:34px"><col style="width:200px"><col style="width:124px"><col style="width:180px"><col style="width:120px"><col style="width:96px"><col style="width:96px"><col style="width:96px"><col style="width:58px"><col style="width:58px"><col style="width:82px"><col style="width:88px"><col style="width:168px"></colgroup>
-<thead><tr>{{ACTIVE_HEAD}}</tr></thead>
-<tbody>{{ACTIVE}}</tbody>
-</table></div>
-{{PAGER}}
+<div id="devres">{{RESULTS}}</div>
 </section>
 
 <div class="rcol">
@@ -300,11 +286,89 @@ a.fchip.clr:hover{border-color:transparent;background:transparent;color:var(--ac
 <script>
 (function () {
   var f = document.querySelector('form.filters');
-  if (!f) return;
+  var res = document.getElementById('devres');
+  if (!f || !res) return;
+  var timer = null, seq = 0;
+
+  function buildUrl() {
+    var qs = new URLSearchParams();
+    var els = f.elements;
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      if (!el.name || el.type === 'submit' || el.type === 'button') continue;
+      var v = (el.value || '').trim();
+      if (v !== '') qs.append(el.name, v);
+    }
+    var s = qs.toString();
+    return '/devices' + (s ? '?' + s : '');
+  }
+
+  function applyOpts(opts) {
+    if (!opts) return;
+    for (var k in opts) {
+      if (!Object.prototype.hasOwnProperty.call(opts, k)) continue;
+      var s = f.querySelector('select[name="' + k + '"]');
+      if (s) s.innerHTML = opts[k];
+    }
+  }
+
+  function syncForm(url) {
+    try {
+      var sp = new URL(url, location.href).searchParams;
+      var names = ['q', 'fgroup', 'st', 'fver', 'alert', 'fcfg', 'sort', 'dir', 'auto'];
+      for (var i = 0; i < names.length; i++) {
+        var el = f.elements[names[i]];
+        if (!el) continue;
+        var v = sp.get(names[i]) || '';
+        if (names[i] === 'fgroup' && v === '') v = '0';
+        if (el.value !== v) el.value = v;
+      }
+    } catch (e) {}
+  }
+
+  function load(url) {
+    var my = ++seq;
+    var sep = url.indexOf('?') >= 0 ? '&' : '?';
+    fetch(url + sep + 'frag=1', { credentials: 'same-origin', headers: { 'X-Requested-With': 'fetch' } })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) {
+        if (!j || my !== seq) return;
+        res.innerHTML = j.html;
+        applyOpts(j.opts);
+        try { history.replaceState(null, '', url); } catch (e) {}
+      })
+      .catch(function () {});
+  }
+
+  f.addEventListener('submit', function (e) { e.preventDefault(); load(buildUrl()); });
+
+  var q = f.elements['q'];
+  if (q) q.addEventListener('input', function () {
+    clearTimeout(timer);
+    timer = setTimeout(function () { load(buildUrl()); }, 300);
+  });
+
   var sels = f.querySelectorAll('select');
   for (var i = 0; i < sels.length; i++) {
-    sels[i].addEventListener('change', function () { f.submit(); });
+    sels[i].addEventListener('change', function () { clearTimeout(timer); load(buildUrl()); });
   }
+
+  res.addEventListener('click', function (e) {
+    var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a) return;
+    var href = a.getAttribute('href') || '';
+    if (href.indexOf('/devices') !== 0 || href.indexOf('/devices.csv') === 0) return;
+    e.preventDefault();
+    syncForm(href);
+    load(href);
+  });
+
+  var rst = f.querySelector('a[href="/devices"]');
+  if (rst) rst.addEventListener('click', function (e) {
+    e.preventDefault();
+    syncForm('/devices');
+    load('/devices');
+  });
 })();
 </script>
 </body></html>
