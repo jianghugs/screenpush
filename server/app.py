@@ -3043,32 +3043,70 @@ def _alert_claim(key, tstamp):
 
 
 def _alert_finish(key, lease_id, tstamp, ok, err=""):
-    """只有仍持有未过期租约的 attempt 才结算；返回是否实际写入。"""
+    """只有仍持有未过期租约的 attempt 才结算；返回是否实际写入。
+
+    2026-12-21 修复：旧判断 `t + LEASE > real_now` 写反了 —— 生产 tnow=now 时永远成立 →
+    每次都 `pass` 不结算 → alert_sent 永远停在 sending → 每 60 秒重新 claim 并重发同一批告警。
+    现在只要求有 lease_id（fencing token），租约是否仍有效交给 SQL 的 lease_until>? 守卫。"""
     did, kind = key
-    t = int(tstamp)
+    if not lease_id:
+        return False
     try:
-        real_t = _alert_real_now(t)
+        real_t = int(time.time())
         guard = " WHERE device_id=? AND kind=? AND status='sending' AND lease_id=? AND lease_until>?"
         params = (did, kind, lease_id, real_t)
-        if not lease_id or t + ALERT_WEBHOOK_LEASE > _alert_real_now(t):
-            pass  # 结算时间已追过本轮租约 / 没有 fencing token；不写。
-        elif ok:
+        if ok:
             return qx("UPDATE alert_sent SET status='ok', sent_at=?, last_ok_at=?, next_attempt_at=?, lease_until=0, "
                       "last_err='', updated_at=?" + guard,
                       (real_t, real_t, real_t + ALERT_COOLDOWN, real_t) + params) == 1
-        else:
-            return qx("UPDATE alert_sent SET status='fail', next_attempt_at=?, lease_until=0, "
-                      "last_err=?, updated_at=?" + guard,
-                      (real_t + ALERT_WEBHOOK_FAIL_COOLDOWN, str(err or "")[:160], real_t) + params) == 1
-        return False
+        return qx("UPDATE alert_sent SET status='fail', next_attempt_at=?, lease_until=0, "
+                  "last_err=?, updated_at=?" + guard,
+                  (real_t + ALERT_WEBHOOK_FAIL_COOLDOWN, str(err or "")[:160], real_t) + params) == 1
     except Exception:
         return False
 
 
+ALERT_WEBHOOK_DIGEST_MAX = 10   # 合并消息里最多逐条列 10 条告警，多余写「…另 N 条」
+
+
+def _alert_digest_text(pairs, tnow):
+    """把一轮扫描里所有新告警合成**一条**文本消息。"""
+    lines = ["【手机集群告警】%d 条 · %s" % (len(pairs), time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(tnow)))]
+    for idx, (it, rs) in enumerate(pairs[:ALERT_WEBHOOK_DIGEST_MAX], 1):
+        lines.append("%d. %s（%s）%s：%s · %s" % (
+            idx, it["name"] or it["device_id"], it["device_id"],
+            ALERT_KIND_NAMES.get(rs["kind"], rs["kind"]), rs["label"], rs["tip"]))
+    if len(pairs) > ALERT_WEBHOOK_DIGEST_MAX:
+        lines.append("…另 %d 条，详见负载总览「需关注」" % (len(pairs) - ALERT_WEBHOOK_DIGEST_MAX))
+    return "\n".join(lines)
+
+
+def _alert_digest_payload(pairs, text, tnow):
+    """通用 JSON 接收方：一条 digest 带本轮全部告警明细（企业微信 / 钉钉只用 text）。"""
+    alerts = []
+    for it, rs in pairs:
+        alerts.append({
+            "device_id": it["device_id"], "name": it["name"], "group": it["group"],
+            "kind": rs["kind"], "kind_name": ALERT_KIND_NAMES.get(rs["kind"], rs["kind"]),
+            "severity": rs["severity"], "label": rs["label"], "value": rs["value"],
+            "threshold": rs["threshold"], "online": it["online"],
+            "message": _alert_webhook_text(it, rs, tnow),
+        })
+    return {"type": "fleet_alert_digest", "count": len(alerts), "alerts": alerts,
+            "message": text, "text": text, "time": int(tnow),
+            "time_text": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(tnow))}
+
+
 def alert_webhook_scan(tnow=None):
-    """扫描一次「需关注」，把到期的新告警 POST 到 settings.alert_webhook；返回成功发送条数。
-    去重持久化在 alert_sent（原子 claim → 成功冷却 30 分钟 / 失败冷却 10 分钟）；并发/重复/重启安全。"""
+    """扫描一次「需关注」，把本轮到期的新告警**合并成一条** POST；返回成功发送的告警条数。
+
+    - 只有 settings.alert_webhook_enabled == '1'（看板勾选「启用告警推送」，**默认关**）且 URL 合法才发送；
+    - 去重持久化在 alert_sent（原子 claim → 成功冷却 30 分钟 / 失败冷却 10 分钟）；并发/重复/重启安全；
+    - 一轮只发一条消息：先 claim 本轮全部到期 key，再合成一个 digest 发一次；成功逐个记 ok，失败整批记 fail。
+    """
     tnow = now() if tnow is None else tnow
+    if (db_setting("alert_webhook_enabled") or "0").strip() != "1":
+        return 0
     url = _webhook_url_valid(db_setting("alert_webhook") or "")
     if not url:
         return 0
@@ -3077,35 +3115,14 @@ def alert_webhook_scan(tnow=None):
     if not scan["items"]:
         return 0
     stamp = int(tnow)
-    jobs = []
+    pairs = []
     for it in scan["items"]:
-        did = it["device_id"]
         for rs in it["reasons"]:
-            key = (did, rs["kind"])
-            text = _alert_webhook_text(it, rs, tnow)
-            payload = {
-                "type": "fleet_alert",
-                "device_id": did,
-                "name": it["name"],
-                "group": it["group"],
-                "kind": rs["kind"],
-                "kind_name": ALERT_KIND_NAMES.get(rs["kind"], rs["kind"]),
-                "severity": rs["severity"],
-                "label": rs["label"],
-                "value": rs["value"],
-                "threshold": rs["threshold"],
-                "online": it["online"],
-                "message": text,
-                "text": text,
-                "time": int(tnow),
-                "time_text": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(tnow)),
-            }
-            jobs.append((key, did, rs, _alert_webhook_body(url, payload, text)))
-    if not jobs:
+            pairs.append(((it["device_id"], rs["kind"]), it, rs))
+    if not pairs:
         return 0
     claimed = []
-    for job in jobs:
-        key = job[0]
+    for key, it, rs in pairs:
         # 新 key 先插入占位（active 状态、冷却未到期），随后用带条件的原子 UPDATE 抢成 sending
         try:
             row = q("SELECT 1 AS x FROM alert_sent WHERE device_id=? AND kind=?", key, one=True)
@@ -3118,38 +3135,31 @@ def alert_webhook_scan(tnow=None):
             pass
         lease_id = _alert_claim(key, stamp)
         if lease_id:
-            claimed.append(job + (lease_id,))
+            claimed.append((key, it, rs, lease_id))
     if not claimed:
         return 0
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
-    def _deliver(job):
-        key, did, rs, body, lease_id = job
-        ok, err = _alert_webhook_post(url, body, timeout=min(2, ALERT_WEBHOOK_TIMEOUT), secret=_wh_secret)
-        return key, lease_id, did, rs, ok, err
-
+    rows = [(it, rs) for (_k, it, rs, _lid) in claimed]
+    text = _alert_digest_text(rows, tnow)
+    payload = _alert_digest_payload(rows, text, tnow)
+    ok, err = _alert_webhook_post(url, _alert_webhook_body(url, payload, text),
+                                  timeout=ALERT_WEBHOOK_TIMEOUT, secret=_wh_secret)
     n = 0
-    with ThreadPoolExecutor(max_workers=ALERT_WEBHOOK_WORKERS, thread_name_prefix="fleet-alert-http") as pool:
-        futures = [pool.submit(_deliver, job) for job in claimed]
-        for future in as_completed(futures):
+    for key, it, rs, lease_id in claimed:
+        if not _alert_finish(key, lease_id, stamp, ok, err):
+            continue  # 过期/已被重新认领：迟到结果不能改新 attempt 的冷却或审计。
+        if ok:
+            n += 1
             try:
-                key, lease_id, did, rs, ok, err = future.result()
+                audit("system", "告警 Webhook", target=it["device_id"],
+                      detail="%s · %s（合并推送共 %d 条）" % (rs["label"], rs["tip"], len(claimed)))
             except Exception:
-                continue
-            if not _alert_finish(key, lease_id, _alert_real_now(tnow), ok, err):
-                continue  # 过期/已被重新认领：迟到结果不能改新 attempt 的冷却或审计。
-            if ok:
-                n += 1
-                try:
-                    audit("system", "告警 Webhook", target=did, detail="%s · %s" % (rs["label"], rs["tip"]))
-                except Exception:
-                    pass
-            else:
-                try:
-                    print("[fleet] alert webhook failed: %s %s (%s，冷却 %d 秒)" %
-                          (did, rs["kind"], (err or "HTTP 请求失败")[:80], ALERT_WEBHOOK_FAIL_COOLDOWN), flush=True)
-                except Exception:
-                    pass
+                pass
+    if not ok:
+        try:
+            print("[fleet] alert webhook failed: %d 条合并消息 %s（冷却 %d 秒）" %
+                  (len(claimed), (err or "HTTP 请求失败")[:80], ALERT_WEBHOOK_FAIL_COOLDOWN), flush=True)
+        except Exception:
+            pass
     try:
         # 清理用实际当前时间，而不是本轮 tnow
         qx("DELETE FROM alert_sent WHERE COALESCE(next_attempt_at, sent_at)<? "
@@ -7378,13 +7388,16 @@ class H(BaseHTTPRequestHandler):
         # ---------- 告警 Webhook 设置（看板小表单；仅 token 权限 = 管理员可改；空 = 关闭） ----------
         wh_url = (self.setting("alert_webhook") or "").strip()
         wh_ok = bool(_webhook_url_valid(wh_url))
+        _wh_en = (self.setting("alert_webhook_enabled") or "0").strip() == "1"
         if "token" not in _dperms:
             wh_url = ""
         if wh_url and not wh_ok:
             wh_state = '<span class="qi warn"><i></i>已保存的 Webhook 目标当前不可用；后台不会发送</span>'
-        elif wh_ok:
+        elif wh_ok and _wh_en:
             wh_state = ('<span class="qi"><i></i>告警 Webhook 已启用%s</span>'
                         % ("（钉钉加签）" if (self.setting("alert_webhook_secret") or "").strip() else ""))
+        elif wh_ok:
+            wh_state = '<span class="qi off"><i></i>告警 Webhook 已配置，但「启用告警推送」未勾选（默认关闭，不发送）</span>'
         else:
             wh_state = '<span class="qi off"><i></i>未配置告警 Webhook：告警只在本页「需关注」显示，不会推送</span>'
         if "token" in _dperms:
@@ -7400,17 +7413,19 @@ class H(BaseHTTPRequestHandler):
                 '<input id="aw-sec" type="password" name="secret" value="" maxlength="200" '
                 'placeholder="%s" spellcheck="false" autocomplete="off">'
                 '%s'
+                '<label class="wh-en" title="默认关闭；勾选并保存后才会按「需关注」推送（一轮合并成一条）">'
+                '<input type="checkbox" name="enabled" value="1"%s> 启用告警推送</label>'
                 '<button class="mini primary" type="submit">保存</button>'
                 '<button class="mini" type="submit" formaction="/alerts/webhook/test" '
                 'title="用上面的地址（未保存也行）立即发送一条测试消息">发送测试</button>'
                 '</form>'
                 % (html.escape(u["csrf"]), html.escape(wh_url, quote=True), html.escape(_sec_ph),
                    ('<label class="wh-clr"><input type="checkbox" name="clearsecret" value="1"> 清除加签</label>'
-                    if _wh_sec else ""))
+                    if _wh_sec else ""), (" checked" if _wh_en else ""))
             )
-            wh_hint = ('<span class="wt-whh">通用 JSON（type / device_id / name / kind / value / threshold / message / time），'
-                       '企业微信 / 钉钉群机器人地址自动改用 text 消息格式。后台每 60 秒按「需关注」同口径扫描，'
-                       '同一设备+类型 30 分钟冷却；已确认 / 静默的告警不推送。</span>')
+            wh_hint = ('<span class="wt-whh">告警推送<b>默认关闭</b>：勾选「启用告警推送」并保存后才发送。后台每 60 秒按「需关注」'
+                       '同口径扫描，一轮的新告警<b>合并成一条消息</b>只发一次；同一设备+类型 30 分钟冷却；已确认 / 静默的告警不推送。'
+                       '企业微信 / 钉钉群机器人地址自动改用 text 消息格式；其他地址发 digest JSON（type=fleet_alert_digest / count / alerts / text / time）。</span>')
         else:
             wh_form = ""
             wh_hint = '<span class="wt-whh">仅管理员（token 权限）可修改。</span>'
@@ -10821,8 +10836,12 @@ class H(BaseHTTPRequestHandler):
         raw_sec = (form.get("secret") or [""])[0].strip()
         if raw_sec and (len(raw_sec) > 200 or any(ord(ch) < 32 for ch in raw_sec)):
             return self.redirect("/?err=" + quote("加签密钥格式不正确（不能含控制字符，最长 200 字符）"))
+        want_en = bool(form.get("enabled"))
+        if want_en and not url:
+            return self.redirect("/?err=" + quote("要启用告警推送，请先填写有效的 Webhook 地址"))
         db_set_setting("alert_webhook", url)
-        _secnote = ""
+        db_set_setting("alert_webhook_enabled", "1" if want_en else "0")
+        _secnote = " · 推送" + ("开启" if want_en else "关闭")
         if raw_sec:
             db_set_setting("alert_webhook_secret", raw_sec)
             _secnote = " · 加签密钥已设置"
@@ -10832,7 +10851,7 @@ class H(BaseHTTPRequestHandler):
         audit(u["username"], "修改告警 Webhook", target="alert_webhook",
               detail="%s → %s%s" % ((_webhook_public_url(old) if old else "(未配置)"),
                                    (_webhook_public_url(url) if url else "(关闭)"), _secnote), ip=ip)
-        return self.redirect("/?info=" + quote("告警 Webhook 已保存" if url else "告警 Webhook 已关闭"))
+        return self.redirect("/?info=" + quote(("告警 Webhook 已保存，" + ("推送已开启" if want_en else "推送关闭（默认）")) if url else "告警 Webhook 已关闭"))
 
     def do_alert_webhook_test(self, form, u):
         if "token" not in PERM.get(u["role"], set()):
