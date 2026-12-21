@@ -112,7 +112,7 @@ python tools/migrate_sqlite_to_mysql.py --sqlite fleet_snapshot.db --host 192.16
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/login` `/healthz` | 登录页、健康检查 |
-| GET | `/` `/?g=<gid>` | 负载总览（按分组过滤）；`?auto=30|60|120` 自动刷新；含按每台设备生效阈值计算的告警与「近 24h 集群趋势」。需关注默认前 10 条；`?watch=all` 展示 `_alert_scan` 全部告警（包含离线，最多 500 条），余量链接保留当前分组与自动刷新参数。告警操作按钮仅 `approve` 角色可见（POST `/alerts/ack`：`viewer` 403）；Webhook 设置地址与表单仅 `token` 权限可见。表格 `alert=hot|temp|low|offline|any` 可筛选（`offline`/`any` 与 `_alert_scan` 同口径，排除已确认/静默命中，`any` 也含离线；旧三值仍只筛在线命中） |
+| GET | `/` `/?g=<gid>` | 负载总览（按分组过滤）；`?auto=30|60|120` 自动刷新；含按每台设备生效阈值计算的告警与「近 24h 集群趋势」。需关注默认前 10 条；`?watch=all` 展示 `_alert_scan` 全部告警（包含离线，最多 500 条），余量链接保留当前分组与自动刷新参数。告警操作按钮仅 `approve` 角色可见（POST `/alerts/ack`：`viewer` 403）；Webhook 设置地址与表单仅 `token` 权限可见。表格 `alert=hot|temp|low|offline|any` 可筛选（`offline`/`any` 与 `_alert_scan` 同口径，排除已确认/静默命中，`any` 也含离线；旧三值仍只筛在线命中） | 看板 v2 动效：卡片错峰入场、状态环 / 数字 / 趋势线动画（`templates/app.js` 的 `initDashboardFx`，仅前 8 行表格行做入场，其余行默认可见），全部遵守 `prefers-reduced-motion`；`/audit` 的 `result IS ?` 已正确翻译为 `<=> %s`（修 MySQL 下 500）。
 | GET | `/devices` | 待认证 + 已认证设备，手填 ADB 序列号 / 位置（`pos`，数字序号）/ 备注与分组；`sort=pos` 按位置数字排序（未填（0）排最后）；已认证行操作列：保存（具备 `approve` 权限）；吊销 / 删除（仅具备 `token` 权限，POST `/devices/delete` 先出确认页）；机型下显示 APK 版本 / 重连；`?fver=old|latest` 筛 APK（以当前 APK 版本为准）；`?fcfg=pending` 筛配置待生效，计数跟随当前 `q`/`fgroup`/`fver`，复用 `_devices_where(..., include_state=False)` 口径；`?auto=30|60|120` 自动刷新（保留筛选/排序）。筛选支持 AJAX：`?frag=1` 只返回结果区片段 JSON（`html` / `opts` 各下拉选项 / `q`·`sort`·`dir`，见 `templates/devices_results.html`），前端用 `history.replaceState` 更新地址；无 JS 时整页 GET 仍然可用。底部「安装包下载」卡含当前版本信息、版本列表、上传新版本表单（仅 `token`）、`/m` 与下载链接二维码；另有一张「APK 版本分布」小表（已认证设备按 `app_ver` 分组计数/占比/旧版合计，可点进 `/devices?fver=old`） |
 | GET | `/m` | 移动快捷页（登录 + `view` 即可；未登录跳 `/login`）：待认证设备卡片（最多 20，含设备号/机型/ADB 名称/备注 + 批准（可选分组）/拒绝）、需关注告警前 10 条（设备名/原因/数值/状态，链接设备详情）、顶部快捷入口（看板/设备/下发/APK 下载 `/dl`）；移动端 CSS（大按钮 ≥46px/安全区/主题变量）、退出登录触控目标 ≥44px，不依赖 JS |
 | GET | `/dl` | 凭下载码进入的 APK 下载页（手机友好；`?k=<下载码>` 校验通过后给出带码的 `/push.apk?k=` 链接；已登录且有 `approve`/`token` 权限直接给链接；错误下载码按 `/push.apk` 同款限速） |
@@ -148,7 +148,7 @@ python tools/migrate_sqlite_to_mysql.py --sqlite fleet_snapshot.db --host 192.16
 | POST | `/users/create` `/users/role` `/users/resetpw` `/users/toggle` `/me/password` | 用户管理 |
 | POST | `/sessions/kick` | 踢下线（`users` 权限 + 确认页）：删除 sessions 行，对应 cookie 立即失效；禁止踢当前会话 |
 | POST | `/mcp/token/rotate` | 轮换 MCP 令牌（`token` 权限 + 确认页）：新 `token_urlsafe(32)` 覆盖 `DATA/mcp-token`（0600），旧令牌立即 401 |
-| POST | `/alerts/webhook` `/alerts/webhook/test` | 设置/测试（`token` 权限，仅公网 http/https 或空=关闭，写审计）。默认拒绝本机/私网/链路本地/多播/未指定地址以及解析到这些地址的域名；没有本机 relay 放行开关。保存、手测和后台发送使用相同校验；请求直连校验得到的 IP，不跟随重定向/环境代理，失败不回显原地址或令牌 |
+| POST | `/alerts/webhook` `/alerts/webhook/test` | 设置/测试（`token` 权限，仅公网 http/https 或空=关闭，写审计）。钉钉机器人「加签」：可选 `secret` 字段（存 `settings.alert_webhook_secret`，不回显；`clearsecret=1` 清除），发送到 `*.dingtalk.com` 时自动在 URL 追加 `timestamp`(毫秒) 与 `sign`=urlencode(Base64(HMAC-SHA256(secret, ts+"\n"+secret)))；`_webhook_connect_target` 只在比较主机名时转小写、路径/查询串保留原始大小写（sign 是 base64，大小写敏感）。默认拒绝本机/私网/链路本地/多播/未指定地址以及解析到这些地址的域名；没有本机 relay 放行开关。保存、手测和后台发送使用相同校验；请求直连校验得到的 IP，不跟随重定向/环境代理，失败不回显原地址或令牌 |
 | POST | `/alerts/ack` | 需关注告警确认 / 静默（仅 `approve` 角色，`viewer` POST → 403）：`device_id` + `kinds` + `mode=ack|1h|24h`，写 `alert_ack.until` 并审计；到期自动恢复；`/m` 不提供该操作 |
 | POST | `/register-key` | 轮换设备注册密钥 |
 | POST | `/api/v1/register` `/api/v1/report` | 设备注册（`X-Register-Key`）/ 心跳上报（`Authorization: Bearer <设备令牌>`），见「设备 API」 |

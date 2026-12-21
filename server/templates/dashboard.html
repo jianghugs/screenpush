@@ -293,6 +293,60 @@ a.ds-pgb:hover{color:var(--fg);border-color:var(--acc)}
   .wt-row{grid-template-columns:minmax(0,1fr)}
   .pg-legend{display:none}
 }
+
+/* ===== 负载总览 v2（2026-12-21）：描边高光 · 胶囊分区号 · 悬浮反馈 · 入场动画 ===== */
+body{background:
+  radial-gradient(1200px 480px at 10% -12%, color-mix(in srgb,var(--acc) 13%, transparent), transparent 62%),
+  radial-gradient(900px 380px at 96% -6%, color-mix(in srgb,var(--ok) 9%, transparent), transparent 58%),
+  var(--bg)}
+.dash .card{position:relative;border-radius:14px;border-color:color-mix(in srgb,var(--line) 80%, transparent);
+  transition:transform .2s cubic-bezier(.22,1,.36,1),box-shadow .2s ease,border-color .2s ease}
+.dash .card::before{content:"";position:absolute;left:16px;right:16px;top:0;height:1px;border-radius:1px;pointer-events:none;
+  background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--acc) 62%, transparent),transparent)}
+.dash .card:hover{transform:translateY(-2px);border-color:color-mix(in srgb,var(--acc) 34%, var(--line));
+  box-shadow:0 22px 46px -34px rgba(0,0,0,.55), 0 0 0 3px color-mix(in srgb,var(--acc) 8%, transparent)}
+.dash .card>h2 .eb{font-family:var(--mono);font-size:9.5px;letter-spacing:.14em;padding:3px 8px;border-radius:999px;
+  border:1px solid color-mix(in srgb,var(--acc) 30%, var(--line));
+  background:color-mix(in srgb,var(--acc) 9%, transparent);opacity:1}
+.dash .card>h2 .t{font-size:13.5px}
+.g-fg{filter:drop-shadow(0 0 4px color-mix(in srgb,var(--acc) 28%, transparent))}
+.g-wrap{transition:transform .18s cubic-bezier(.22,1,.36,1)}
+.gauge:hover .g-wrap{transform:scale(1.03)}
+.g-num b{font-weight:700;letter-spacing:-1px;transition:color .15s ease}
+.gauge:hover .g-num b{color:var(--acc)}
+.gcard{transition:transform .18s cubic-bezier(.22,1,.36,1),box-shadow .18s ease,border-color .18s ease}
+.gcard:hover{transform:translateY(-3px) scale(1.004);box-shadow:0 16px 32px -26px var(--acc)}
+.dtr i{box-shadow:0 2px 7px -3px color-mix(in srgb,currentColor 55%, transparent)}
+.dc{transition:transform .12s ease,color .12s ease}
+.drow:hover .dc{transform:scale(1.1);color:var(--fg)}
+.wt-row{transition:background-color .15s ease,box-shadow .15s ease,transform .15s ease}
+.wt-row:hover{transform:translateX(2px);box-shadow:inset 3px 0 0 var(--acc)}
+.ds-wrap{max-height:520px;overflow:auto;border:1px solid var(--line2);border-radius:11px}
+table.ds-tbl thead th{position:sticky;top:0;z-index:2;
+  background:color-mix(in srgb,var(--panel2) 94%, var(--panel));box-shadow:0 1px 0 var(--line)}
+table.ds-tbl tbody tr{transition:background-color .14s ease,box-shadow .14s ease}
+table.ds-tbl tbody tr:hover{box-shadow:inset 3px 0 0 var(--acc)}
+table.ds-tbl tbody tr:nth-child(even) td{background:color-mix(in srgb,var(--fg) 2.2%, transparent)}
+.ds-tbl .ds-dev{font-weight:600}
+.ds-pgb{border-radius:999px;transition:background-color .14s ease,transform .12s ease,border-color .14s ease}
+.ds-pgb:hover{transform:translateY(-1px)}
+.ds-pgb.on{box-shadow:0 4px 12px -8px var(--acc)}
+.tab{position:relative}
+.tab.on::after{content:"";position:absolute;left:9px;right:9px;bottom:0;height:2px;border-radius:2px;
+  background:linear-gradient(90deg,var(--acc),color-mix(in srgb,var(--acc) 30%, transparent))}
+.wt-whf input[type=password]{width:220px;max-width:100%;padding:4px 7px;font-size:11px;font-family:var(--mono)}
+.wt-whf .wh-clr{display:inline-flex;align-items:center;gap:4px}
+@keyframes v2-rise{from{opacity:0;transform:translateY(10px)} to{opacity:1;transform:none}}
+@media (prefers-reduced-motion: no-preference){
+  .dash>section.card,.dash>.card.rail,.dash>.dash-split{animation:v2-rise .46s cubic-bezier(.22,1,.36,1) both}
+  .dash>section.card:nth-of-type(1){animation-delay:.03s}
+  .dash>section.card:nth-of-type(2){animation-delay:.07s}
+  .dash>.card.rail{animation-delay:.1s}
+  .dash>section.card:nth-of-type(3){animation-delay:.13s}
+  .dash>section.card:nth-of-type(4){animation-delay:.17s}
+  .dash>section.card:nth-of-type(5){animation-delay:.21s}
+  .dash>.dash-split{animation-delay:.26s}
+}
 </style></head><body>
 <header><h1>手机集群 · 负载监控</h1>{{BANNER}}
 <div class="chips"><span class="chip">总计<b>{{C_TOTAL}}</b></span><span class="chip ok">在线<b>{{C_ON}}</b></span><span class="chip warn">高负载<b>{{C_HOT}}</b></span><span class="chip bad">过热<b>{{C_TEMP}}</b></span><span class="chip warn">低电量<b>{{C_LOW}}</b></span><span class="chip" title="{{C_PEND_TITLE}}">待认证{{C_PEND_LABEL}}<b>{{C_PEND}}</b></span></div>
@@ -367,4 +421,4 @@ a.ds-pgb:hover{color:var(--fg);border-color:var(--acc)}
 </div></div>
 </div>
 </div>
-</main></body></html>
+</main><script src="/static/app.js" defer></script></body></html>

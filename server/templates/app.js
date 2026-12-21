@@ -400,10 +400,76 @@
     }
   }
 
+
+  /* ---------------- 负载总览：数值滚动 / 仪表盘环 / 趋势线（动画） ---------------- */
+
+  function initDashboardFx() {
+    if (!document.querySelector(".dash")) return;
+    var reduce = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    if (reduce) return;
+
+    // 1) 状态环：stroke-dasharray 从 0 扫到数值（值原本写在 inline stroke-dasharray="234.0 251.3"）
+    var rings = document.querySelectorAll(".gauge .g-fg");
+    for (var i = 0; i < rings.length; i++) {
+      (function (el, idx) {
+        var da = el.getAttribute("stroke-dasharray") || "";
+        var parts = da.split(/[\s,]+/);
+        var val = parseFloat(parts[0]), gap = parseFloat(parts[1] || "251.3");
+        if (!(val > 0)) return;
+        el.style.transition = "stroke-dasharray .9s cubic-bezier(.22,1,.36,1)";
+        el.style.transitionDelay = (idx * 90) + "ms";
+        el.style.strokeDasharray = "0 " + gap;
+        requestAnimationFrame(function () {
+          requestAnimationFrame(function () { el.style.strokeDasharray = val + " " + gap; });
+        });
+      })(rings[i], i);
+    }
+
+    // 2) 仪表盘数字：0 → 当前值
+    var nums = document.querySelectorAll(".g-num b");
+    for (var j = 0; j < nums.length; j++) {
+      (function (el, idx) {
+        var txt = (el.textContent || "").trim();
+        if (!/^\d+$/.test(txt)) return;
+        var target = parseInt(txt, 10);
+        if (!(target > 0)) return;
+        var t0 = null, dur = 720;
+        el.textContent = "0";
+        function step(ts) {
+          if (t0 === null) t0 = ts;
+          var p = Math.min(1, (ts - t0) / dur);
+          var e = 1 - Math.pow(1 - p, 3);
+          el.textContent = String(Math.round(target * e));
+          if (p < 1) requestAnimationFrame(step);
+        }
+        requestAnimationFrame(step);
+      })(nums[j], j);
+    }
+
+    // 3) 02 趋势 sparkline：线条从左画出来
+    var lines = document.querySelectorAll("svg.tsp .tsp-line");
+    for (var k = 0; k < lines.length; k++) {
+      (function (el, idx) {
+        try {
+          var len = el.getTotalLength ? el.getTotalLength() : 0;
+          if (!len) return;
+          el.style.strokeDasharray = len + " " + len;
+          el.style.strokeDashoffset = String(len);
+          el.style.transition = "stroke-dashoffset 1.1s cubic-bezier(.22,1,.36,1)";
+          el.style.transitionDelay = (140 + idx * 90) + "ms";
+          requestAnimationFrame(function () {
+            requestAnimationFrame(function () { el.style.strokeDashoffset = "0"; });
+          });
+        } catch (e) {}
+      })(lines[k], k);
+    }
+  }
+
   function init() {
     bindForms(document);
     initDrafts();
     initDevicesFilter();
+    initDashboardFx();
     document.addEventListener('input', onEdit, true);
     document.addEventListener('change', onEdit, true);
     document.addEventListener('submit', onSubmit, true);

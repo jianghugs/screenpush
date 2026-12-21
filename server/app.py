@@ -256,13 +256,16 @@ select option{background:var(--panel);color:var(--fg)}
   .kpi,.ac,.gcard,.tcard{position:relative}
   .kpi::after,.ac::after,.gcard::after,.tcard::after{content:"";position:absolute;inset:0;padding:1px;border-radius:inherit;pointer-events:none;background:linear-gradient(110deg,transparent 35%,color-mix(in srgb,var(--acc) 58%,transparent) 48%,transparent 61%) 180% 0/220% 100% no-repeat;-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;opacity:.34;animation:spf-edge 5.5s linear infinite}
   .ac:hover::after,.gcard:hover::after,.tcard:hover::after{opacity:.8}
-  table tbody tr{animation:spf-row .3s cubic-bezier(.22,1,.36,1) both}
-  table tbody tr:nth-child(2){animation-delay:.025s}
-  table tbody tr:nth-child(3){animation-delay:.05s}
-  table tbody tr:nth-child(4){animation-delay:.075s}
-  table tbody tr:nth-child(5){animation-delay:.1s}
-  table tbody tr:nth-child(6){animation-delay:.125s}
-  table tbody tr:nth-child(n+7){animation-delay:.15s}
+  /* 只有前 8 行放入场动画：其余行必须默认可见（v1 把整表都挂在 opacity:0 上，动画没跑完就是一片空白） */
+  table tbody tr:nth-child(-n+8){animation:spf-row .3s cubic-bezier(.22,1,.36,1) both}
+  table tbody tr:nth-child(1){animation-delay:.03s}
+  table tbody tr:nth-child(2){animation-delay:.065s}
+  table tbody tr:nth-child(3){animation-delay:.1s}
+  table tbody tr:nth-child(4){animation-delay:.135s}
+  table tbody tr:nth-child(5){animation-delay:.17s}
+  table tbody tr:nth-child(6){animation-delay:.205s}
+  table tbody tr:nth-child(7){animation-delay:.24s}
+  table tbody tr:nth-child(8){animation-delay:.275s}
 }
 """
 
@@ -1710,6 +1713,8 @@ def _translate_sql(sql):
     # SQLite 里 ESCAPE '\'（SQL 文本是单个反斜杠）在 MySQL 会被当成转义引号 → 改成双反斜杠字面量
     # SQLite `result IS ?`（MySQL 不支持 IS ?，语义等于 NULL-safe 相等）：改 <=> ?
     s = re.sub(r"\bIS\s+\?", "<=> ?", s, flags=re.I)
+    # 占位符已在上方 ? → %s 转换过：这里补一条 %s 版，否则 MySQL 收到 "result IS %s" 直接语法错误（/audit 500）
+    s = re.sub(r"\bIS\s+%s\b", "<=> %s", s, flags=re.I)
     # SQLite 的 INDEXED BY / NOT INDEXED（优化器提示）
     s = re.sub(r"\s+NOT\s+INDEXED\b", "", s, flags=re.I)
     s = re.sub(r"\s+INDEXED\s+BY\s+\w+\b", "", s, flags=re.I)
@@ -2845,29 +2850,30 @@ def _webhook_host_is_public(host, port, schemes):
 
 def _webhook_connect_target(url):
     """返回 (解析协议, 主机头, 端口, 路径, [(地址族, IP), ...])；直连时只使用这里选出的地址。"""
-    h = str(url or "").lower()
-    pu = urlparse(h)
-    if pu.scheme not in ("http", "https") or not pu.hostname:
+    pu = urlparse(str(url or ""))
+    scheme = (pu.scheme or "").lower()
+    if scheme not in ("http", "https") or not pu.hostname:
         return None
-    host = pu.hostname
-    port = pu.port or (443 if pu.scheme == "https" else 80)
-    if not _webhook_host_is_public(host, port, (pu.scheme,)):
+    host = pu.hostname.lower()
+    port = pu.port or (443 if scheme == "https" else 80)
+    if not _webhook_host_is_public(host, port, (scheme,)):
         return None
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         addrs = list(dict.fromkeys((item[0], item[4][0].split("%")[0]) for item in infos))
-        if not addrs or not _webhook_host_is_public(host, port, (pu.scheme,)):
+        if not addrs or not _webhook_host_is_public(host, port, (scheme,)):
             return None
     else:
         addrs = [((socket.AF_INET6 if ip.version == 6 else socket.AF_INET), str(ip))]
     for family, addr in addrs:
         if family not in (socket.AF_INET, socket.AF_INET6):
             return None
-        if not _webhook_host_is_public(addr, port, (pu.scheme,)):
+        if not _webhook_host_is_public(addr, port, (scheme,)):
             return None
-    return pu.scheme, host, port, (pu.path or "/") + (("?" + pu.query) if pu.query else ""), addrs
+    # 路径/查询串保留原始大小写：钉钉加签的 sign 是 base64，大小写敏感（整串 lower() 会把签名弄坏）
+    return scheme, host, port, (pu.path or "/") + (("?" + pu.query) if pu.query else ""), addrs
 
 
 def _webhook_url_valid(url):
@@ -2926,13 +2932,29 @@ def _alert_webhook_body(url, payload, text):
         return {"msgtype": "text", "text": {"content": text}}
     return payload
 
-def _alert_webhook_post(url, body, timeout=5):
+def _dingtalk_sign(url, secret):
+    """钉钉自定义机器人「加签」：URL 追加 timestamp(ms) 与 sign=urlencode(Base64(HMAC-SHA256(secret, ts+"\n"+secret)))。"""
+    try:
+        ts = str(int(time.time() * 1000))
+        sig = base64.b64encode(hmac.new(secret.encode("utf-8"), (ts + "\n" + secret).encode("utf-8"),
+                                        hashlib.sha256).digest()).decode("ascii")
+        return url + ("&" if "?" in url else "?") + "timestamp=" + ts + "&sign=" + quote(sig, safe="")
+    except Exception:
+        return url
+
+
+def _alert_webhook_post(url, body, timeout=5, secret=""):
     """固定已校验 IP 直连（不走环境代理、不自动重定向）；返回 (ok, err)，异常不回显目标或凭据。"""
     conn = None
     try:
         checked = _webhook_url_valid(url)
         if not checked:
             return False, "目标地址不在允许范围"
+        if secret:
+            # 只有钉钉机器人用「加签」（其他地址带 secret 也照常发送，不拼签名参数）
+            _h = (urlparse(checked).hostname or "").lower()
+            if _h.endswith("dingtalk.com") or "dingtalk" in _h:
+                checked = _dingtalk_sign(checked, secret)
         pu = urlparse(checked)
         host = pu.hostname
         port = pu.port or (443 if pu.scheme == "https" else 80)
@@ -3050,6 +3072,7 @@ def alert_webhook_scan(tnow=None):
     url = _webhook_url_valid(db_setting("alert_webhook") or "")
     if not url:
         return 0
+    _wh_secret = (db_setting("alert_webhook_secret") or "").strip()
     scan = _alert_scan(tnow=tnow)
     if not scan["items"]:
         return 0
@@ -3102,7 +3125,7 @@ def alert_webhook_scan(tnow=None):
 
     def _deliver(job):
         key, did, rs, body, lease_id = job
-        ok, err = _alert_webhook_post(url, body, timeout=min(2, ALERT_WEBHOOK_TIMEOUT))
+        ok, err = _alert_webhook_post(url, body, timeout=min(2, ALERT_WEBHOOK_TIMEOUT), secret=_wh_secret)
         return key, lease_id, did, rs, ok, err
 
     n = 0
@@ -7360,21 +7383,30 @@ class H(BaseHTTPRequestHandler):
         if wh_url and not wh_ok:
             wh_state = '<span class="qi warn"><i></i>已保存的 Webhook 目标当前不可用；后台不会发送</span>'
         elif wh_ok:
-            wh_state = '<span class="qi"><i></i>告警 Webhook 已启用</span>'
+            wh_state = ('<span class="qi"><i></i>告警 Webhook 已启用%s</span>'
+                        % ("（钉钉加签）" if (self.setting("alert_webhook_secret") or "").strip() else ""))
         else:
             wh_state = '<span class="qi off"><i></i>未配置告警 Webhook：告警只在本页「需关注」显示，不会推送</span>'
         if "token" in _dperms:
+            _wh_sec = (self.setting("alert_webhook_secret") or "").strip()
+            _sec_ph = ("已设置加签密钥（留空保持不变）" if _wh_sec else "钉钉机器人加签 SEC…（可选）")
             wh_form = (
                 '<form class="wt-whf" method="post" action="/alerts/webhook">'
                 '<input type="hidden" name="csrf" value="%s">'
                 '<label for="aw-url">告警 Webhook</label>'
                 '<input id="aw-url" type="text" name="url" value="%s" maxlength="500" '
                 'placeholder="https://example.com/hook（留空=关闭）" spellcheck="false" autocomplete="off">'
+                '<label for="aw-sec">加签密钥</label>'
+                '<input id="aw-sec" type="password" name="secret" value="" maxlength="200" '
+                'placeholder="%s" spellcheck="false" autocomplete="off">'
+                '%s'
                 '<button class="mini primary" type="submit">保存</button>'
                 '<button class="mini" type="submit" formaction="/alerts/webhook/test" '
                 'title="用上面的地址（未保存也行）立即发送一条测试消息">发送测试</button>'
                 '</form>'
-                % (html.escape(u["csrf"]), html.escape(wh_url, quote=True))
+                % (html.escape(u["csrf"]), html.escape(wh_url, quote=True), html.escape(_sec_ph),
+                   ('<label class="wh-clr"><input type="checkbox" name="clearsecret" value="1"> 清除加签</label>'
+                    if _wh_sec else ""))
             )
             wh_hint = ('<span class="wt-whh">通用 JSON（type / device_id / name / kind / value / threshold / message / time），'
                        '企业微信 / 钉钉群机器人地址自动改用 text 消息格式。后台每 60 秒按「需关注」同口径扫描，'
@@ -10785,10 +10817,21 @@ class H(BaseHTTPRequestHandler):
         if url is None:
             return self.redirect("/?err=" + quote(_webhook_url_invalid() + "；留空=关闭"))
         old = self.setting("alert_webhook") or ""
+        old_sec = (self.setting("alert_webhook_secret") or "").strip()
+        raw_sec = (form.get("secret") or [""])[0].strip()
+        if raw_sec and (len(raw_sec) > 200 or any(ord(ch) < 32 for ch in raw_sec)):
+            return self.redirect("/?err=" + quote("加签密钥格式不正确（不能含控制字符，最长 200 字符）"))
         db_set_setting("alert_webhook", url)
+        _secnote = ""
+        if raw_sec:
+            db_set_setting("alert_webhook_secret", raw_sec)
+            _secnote = " · 加签密钥已设置"
+        elif form.get("clearsecret"):
+            db_set_setting("alert_webhook_secret", "")
+            _secnote = " · 加签密钥已清除"
         audit(u["username"], "修改告警 Webhook", target="alert_webhook",
-              detail="%s → %s" % ((_webhook_public_url(old) if old else "(未配置)"),
-                                (_webhook_public_url(url) if url else "(关闭)")), ip=ip)
+              detail="%s → %s%s" % ((_webhook_public_url(old) if old else "(未配置)"),
+                                   (_webhook_public_url(url) if url else "(关闭)"), _secnote), ip=ip)
         return self.redirect("/?info=" + quote("告警 Webhook 已保存" if url else "告警 Webhook 已关闭"))
 
     def do_alert_webhook_test(self, form, u):
@@ -10807,7 +10850,9 @@ class H(BaseHTTPRequestHandler):
         text = "【手机集群】告警 Webhook 测试消息 · " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
         payload = {"type": "fleet_alert_test", "message": text, "text": text,
                    "time": ts, "time_text": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))}
-        ok, err = _alert_webhook_post(url, _alert_webhook_body(url, payload, text), timeout=ALERT_WEBHOOK_TIMEOUT)
+        _ts = (form.get("secret") or [""])[0].strip() or (self.setting("alert_webhook_secret") or "").strip()
+        ok, err = _alert_webhook_post(url, _alert_webhook_body(url, payload, text), timeout=ALERT_WEBHOOK_TIMEOUT,
+                                      secret=_ts)
         _http_fail = re.match(r"http ([45]\d\d)$", err or "")
         if _http_fail:
             err = "HTTP " + _http_fail.group(1)
