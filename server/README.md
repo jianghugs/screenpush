@@ -113,11 +113,11 @@ python tools/migrate_sqlite_to_mysql.py --sqlite fleet_snapshot.db --host 192.16
 | --- | --- | --- |
 | GET | `/login` `/healthz` | 登录页、健康检查 |
 | GET | `/` `/?g=<gid>` | 负载总览（按分组过滤）；`?auto=30|60|120` 自动刷新；含按每台设备生效阈值计算的告警与「近 24h 集群趋势」。需关注默认前 10 条；`?watch=all` 展示 `_alert_scan` 全部告警（包含离线，最多 500 条），余量链接保留当前分组与自动刷新参数。告警操作按钮仅 `approve` 角色可见（POST `/alerts/ack`：`viewer` 403）；Webhook 设置地址与表单仅 `token` 权限可见。表格 `alert=hot|temp|low|offline|any` 可筛选（`offline`/`any` 与 `_alert_scan` 同口径，排除已确认/静默命中，`any` 也含离线；旧三值仍只筛在线命中） |
-| GET | `/devices` | 待认证 + 已认证设备，手填 ADB 序列号/备注与分组；已认证行操作列：保存（具备 `approve` 权限）；吊销 / 删除（仅具备 `token` 权限，POST `/devices/delete` 先出确认页）；机型下显示 APK 版本 / 重连；`?fver=old|latest` 筛 APK（以当前 APK 版本为准）；`?fcfg=pending` 筛配置待生效，计数跟随当前 `q`/`fgroup`/`fver`，复用 `_devices_where(..., include_state=False)` 口径；`?auto=30|60|120` 自动刷新（保留筛选/排序）。筛选支持 AJAX：`?frag=1` 只返回结果区片段 JSON（`html` / `opts` 各下拉选项 / `q`·`sort`·`dir`，见 `templates/devices_results.html`），前端用 `history.replaceState` 更新地址；无 JS 时整页 GET 仍然可用。底部「安装包下载」卡含当前版本信息、版本列表、上传新版本表单（仅 `token`）、`/m` 与下载链接二维码；另有一张「APK 版本分布」小表（已认证设备按 `app_ver` 分组计数/占比/旧版合计，可点进 `/devices?fver=old`） |
+| GET | `/devices` | 待认证 + 已认证设备，手填 ADB 序列号 / 位置（`pos`，数字序号）/ 备注与分组；`sort=pos` 按位置数字排序（未填（0）排最后）；已认证行操作列：保存（具备 `approve` 权限）；吊销 / 删除（仅具备 `token` 权限，POST `/devices/delete` 先出确认页）；机型下显示 APK 版本 / 重连；`?fver=old|latest` 筛 APK（以当前 APK 版本为准）；`?fcfg=pending` 筛配置待生效，计数跟随当前 `q`/`fgroup`/`fver`，复用 `_devices_where(..., include_state=False)` 口径；`?auto=30|60|120` 自动刷新（保留筛选/排序）。筛选支持 AJAX：`?frag=1` 只返回结果区片段 JSON（`html` / `opts` 各下拉选项 / `q`·`sort`·`dir`，见 `templates/devices_results.html`），前端用 `history.replaceState` 更新地址；无 JS 时整页 GET 仍然可用。底部「安装包下载」卡含当前版本信息、版本列表、上传新版本表单（仅 `token`）、`/m` 与下载链接二维码；另有一张「APK 版本分布」小表（已认证设备按 `app_ver` 分组计数/占比/旧版合计，可点进 `/devices?fver=old`） |
 | GET | `/m` | 移动快捷页（登录 + `view` 即可；未登录跳 `/login`）：待认证设备卡片（最多 20，含设备号/机型/ADB 名称/备注 + 批准（可选分组）/拒绝）、需关注告警前 10 条（设备名/原因/数值/状态，链接设备详情）、顶部快捷入口（看板/设备/下发/APK 下载 `/dl`）；移动端 CSS（大按钮 ≥46px/安全区/主题变量）、退出登录触控目标 ≥44px，不依赖 JS |
 | GET | `/dl` | 凭下载码进入的 APK 下载页（手机友好；`?k=<下载码>` 校验通过后给出带码的 `/push.apk?k=` 链接；已登录且有 `approve`/`token` 权限直接给链接；错误下载码按 `/push.apk` 同款限速） |
 | GET | `/devices.csv` | 按当前筛选导出设备清单 CSV（UTF-8 BOM，最多 5000 行；含 APK 版本/重连/自适应列）。与 `/devices` 共用 `_devices_where`，保留 `q`/`fgroup`/`st`/`fver`/`fcfg`/`alert`/`sort`/`dir`；`alert=hot/temp/low/offline/any` 与页面同一告警语义（`hot`/`temp`/`low`=在线且对应 kind 未确认；`offline`=离线未确认；`any`=全部未确认） |
-| GET | `/device?id=<device_id>` | 设备详情：指标、近 24h 趋势、当前生效配置及来源、配置层级、最近事件（需 audit 权限）；可用 JSON 编辑/清除单设备覆盖，也可直接编辑分组/ADB 序列号/备注，具备 `token` 权限时还有「删除设备」按钮；`?auto=30|60|120` 自动刷新 |
+| GET | `/device?id=<device_id>` | 设备详情：指标、近 24h 趋势、当前生效配置及来源、配置层级、最近事件（需 audit 权限）；可用 JSON 编辑/清除单设备覆盖，也可直接编辑分组/位置/ADB 序列号/备注，具备 `token` 权限时还有「删除设备」按钮；`?auto=30|60|120` 自动刷新 |
 | GET | `/dispatch` | 按模板下发：选模板后勾分组（批量）/ 勾单台或多台设备 |
 | GET | `/config-history?kind=template&id=<tid>` | 配置历史与字段差异：模板（`kind=template` 必须指定 `id`）或全局默认（`kind=global`），最近 200 条供查看；当前时间取全局 `config_history WHERE kind='global'` 的 `MAX(ts)`，无记录为 `0` 展示「—」。展示/确认/回滚/去重统一归一（`_cfg_norm_dict`：空键、`null`、空串等于缺省键，键序无关；`_cfg_diff` 与 `_cfg_json_clean` 同规范，显示「一致」即回滚判定「无需回滚」）。快照 `name` 记写入当时的模板名：改名/改配置时旧快照保留旧名、新快照记新名。历史插入与裁剪（`config_history_add`，按 `ts DESC, id DESC` 稳定保留最近 `CFG_HISTORY_KEEP`=50 条；裁剪失败与插入同滚动）与模板/全局默认保存、回滚在同一 `BEGIN IMMEDIATE` 事务内提交或回滚。仅 `dispatch` 角色可走回滚表单 |
 | GET | `/groups` `/templates` | 分组管理、配置模板管理 |
@@ -253,7 +253,7 @@ settings.device_base（全局默认，/templates 页底部「全局默认」保�
 - 配置历史写入（含裁剪）与上述状态变更在同一事务内：历史插入或裁剪失败时整个保存/回滚回滚，不会出现「模板已改但无历史」或「插入成功但裁剪失败」。
 - `POST /config-history/rollback`（`dispatch` + 服务端确认页）：确认页只展示准确的当前模板名（若存在）及历史快照名；实际提交在 `BEGIN IMMEDIATE` 后重读 `config_history` 的目标 id/类型/引用和当前模板（全局默认读取当前值）。模板已删除、快照不存在/已裁剪/非法 JSON 时给出明确错误，整单回滚，不 bump、不写历史；恢复、bump、回滚前后两条历史（含裁剪）任一失败也整单回滚。不会修改 `app/`。
 - 设备详情页可编辑**单设备覆盖 JSON**（`POST /device/override`，`dispatch`）。白名单与范围校验、16KB 上限不变，兼容含旧字段的 JSON，仍按整份覆盖保存记录。编辑表单和保存回执明确标示 `codec=h265`、`screen_off` 为 **APK 当前不读取、仅保存记录（未生效）**，与模板/设备页提示一致；不更改下发协议、配置数据格式或 APK。其余字段继续按心跳下发规则生效，不因保存记录推断新能力已生效。清除单设备覆盖用 `/devices/clear-cfg`，批量清除用 `/devices/bulk-clear-cfg`。
-- 配置变更读 `devices.cfg_version`/`cfg_changed_at`；`_alert_scan` 的告警不是配置下发，不因备注写入新增待生效设备。备注只改 `note`，写入仍走原子旧值守卫并留审计；`name` / `group_id` 真实变更及模板/全局默认/分组应用/下发路径继续 bump 版本。
+- 配置变更读 `devices.cfg_version`/`cfg_changed_at`；`_alert_scan` 的告警不是配置下发，不因备注写入新增待生效设备。备注只改 `note`、位置只改 `pos`，写入仍走原子旧值守卫并留审计；`name` / `group_id` 真实变更及模板/全局默认/分组应用/下发路径继续 bump 版本。
 
 ## 批量操作与下发生效回执
 

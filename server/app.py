@@ -1780,7 +1780,7 @@ def _db_is_mysql():
 
 
 _DEVICE_COLS = ("device_id", "approved", "cfg_version", "cfg_changed_at", "cfg_acked_at",
-                "group_id", "token_hash", "state", "last_seen", "name", "note")
+                "group_id", "token_hash", "state", "last_seen", "name", "note", "pos")
 
 
 def _qualify_devices_cols(where_sql):
@@ -2194,6 +2194,7 @@ _MYSQL_DDL = (
       token_hash VARCHAR(128), last_seen BIGINT, created_at BIGINT,
       approved TINYINT NOT NULL DEFAULT 0, cfg_version INT NOT NULL DEFAULT 0,
       last_ip VARCHAR(64), group_id INT NOT NULL DEFAULT 0,
+      pos INT NOT NULL DEFAULT 0,
       name VARCHAR(512) NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
       bitrate_kbps INT, app_ver VARCHAR(64) NOT NULL DEFAULT '', app_ver_code INT NOT NULL DEFAULT 0,
       reconnect TINYINT NULL, adaptive TINYINT NULL, online_win INT NULL,
@@ -2302,6 +2303,10 @@ def init_db():
     try:
         if _db_is_mysql():
             _mysql_init_db_schema(con)
+            if not _mysql_has_column(con, "devices", "pos"):
+                # 位置列（2026-12-21 新增）：位置序号，0=未设置
+                con.execute("ALTER TABLE devices ADD COLUMN pos INT NOT NULL DEFAULT 0")
+                con.commit()
             # settings 默认值 + 初始管理员（与原 SQLite 逻辑一致）
             if not con.execute("SELECT 1 FROM settings WHERE k='register_key'").fetchone():
                 con.execute("INSERT INTO settings(k,v) VALUES(?,?)",
@@ -2379,6 +2384,7 @@ def init_db():
             "ALTER TABLE devices ADD COLUMN cfg_version INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE devices ADD COLUMN last_ip TEXT",
             "ALTER TABLE devices ADD COLUMN group_id INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE devices ADD COLUMN pos INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE devices ADD COLUMN name TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE devices ADD COLUMN note TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE devices ADD COLUMN bitrate_kbps INTEGER",
@@ -3904,8 +3910,9 @@ class H(BaseHTTPRequestHandler):
             like = "%" + kw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             where.append("(coalesce(d.name,'') LIKE ? ESCAPE '\\' OR d.device_id LIKE ? ESCAPE '\\' "
                          "OR coalesce(d.note,'') LIKE ? ESCAPE '\\' OR coalesce(d.model,'') LIKE ? ESCAPE '\\' "
-                         "OR coalesce(d.app_ver,'') LIKE ? ESCAPE '\\')")
-            args += [like, like, like, like, like]
+                         "OR coalesce(d.app_ver,'') LIKE ? ESCAPE '\\' "
+                         "OR (COALESCE(d.pos,0)<>0 AND CAST(d.pos AS CHAR) LIKE ? ESCAPE '\\'))")
+            args += [like, like, like, like, like, like]
         if fver and latest_apk:
             if fver == "latest":
                 where.append("coalesce(d.app_ver,'')=?")
@@ -7431,7 +7438,7 @@ class H(BaseHTTPRequestHandler):
         st = (qs.get("st") or [""])[0]
         if st not in ("online", "offline"):
             st = ""
-        SORT_KEYS = ("group", "device", "name", "note", "model", "cpu", "mem", "disk",
+        SORT_KEYS = ("group", "pos", "device", "name", "note", "model", "cpu", "mem", "disk",
                      "temp", "battery", "state", "last_seen")
         sort = (qs.get("sort") or ["group"])[0].strip().lower()
         if sort not in SORT_KEYS:
@@ -7546,6 +7553,8 @@ class H(BaseHTTPRequestHandler):
         elif sort == "name":
             order = ("(CASE WHEN TRIM(COALESCE(d.name,''))='' THEN d.device_id ELSE d.name END) %s, d.device_id %s"
                      % (D, D))
+        elif sort == "pos":
+            order = "(COALESCE(d.pos,0)=0) ASC, d.pos %s, d.device_id %s" % (D, D)
         elif sort == "note":
             order = "COALESCE(d.note,'') %s, d.device_id %s" % (D, D)
         elif sort == "model":
@@ -7704,7 +7713,8 @@ class H(BaseHTTPRequestHandler):
                     '<input type="hidden" name="back" value="' + backv + '">'
                     '<input type="hidden" name="old_name" value="' + html.escape(nm) + '">'
                     '<input type="hidden" name="old_note" value="' + html.escape(nt) + '">'
-                '<button class="mini" title="保存 ADB 序列号 / 分组 / 备注">保存</button></form>'
+                    '<input type="hidden" name="old_pos" value="' + str(int(r["pos"] or 0)) + '">'
+                '<button class="mini" title="保存 ADB 序列号 / 分组 / 位置 / 备注">保存</button></form>'
                 )
             else:
                 a_ops = ""
@@ -7734,6 +7744,8 @@ class H(BaseHTTPRequestHandler):
                 + '" title="查看该设备详情">详情</a></span></td>'
                 '<td><select form="' + fid + '" name="group_id" class="in in-grp" aria-label="分组（' + did + '）"' + _ro + '>'
                 + gopts_for(r["group_id"] or 0) + '</select></td>'
+                '<td><input form="' + fid + '" type="text" name="pos" value="' + (str(int(r["pos"] or 0)) if int(r["pos"] or 0) else "")
+                + '" inputmode="numeric" pattern="[0-9]*" maxlength="5" placeholder="—" class="in in-pos" aria-label="位置（' + did + '）"' + _ro + '></td>'
                 '<td><input form="' + fid + '" type="text" name="note" value="' + html.escape(nt)
                 + '" placeholder="添加备注" maxlength="120" class="in in-note" aria-label="备注（' + did + '）"' + _ro + '></td>'
                 '<td class="c-model" title="' + apk_t + '"><span class="mm" title="' + mm_v + '">' + mm_h
@@ -7750,11 +7762,11 @@ class H(BaseHTTPRequestHandler):
             )
         if not act:
             if kw or fgroup or st or fver or fcfg or alert:
-                act.append('<tr><td colspan="13" class="emptycell"><div class="empty">' + ICO_EMPTY
+                act.append('<tr><td colspan="14" class="emptycell"><div class="empty">' + ICO_EMPTY
                            + '<div><b>没有符合条件的已认证设备</b><span>当前筛选没有命中任何设备。'
                            + '<a href="/devices">清除筛选</a></span></div></div></td></tr>')
             else:
-                act.append('<tr><td colspan="13" class="emptycell"><div class="empty">' + ICO_EMPTY
+                act.append('<tr><td colspan="14" class="emptycell"><div class="empty">' + ICO_EMPTY
                            + '<div><b>还没有已认证设备</b><span>安装 APK 并接入后，设备会先出现在「待认证」，批准后显示在这里。</span></div></div></td></tr>')
 
         # ---- 表头：首列「ADB 序列号 / APK 设备号」双排序（name、device）；其余列照旧，aria-sort 保持 ----
@@ -7775,7 +7787,7 @@ class H(BaseHTTPRequestHandler):
                '<th class="c-dev%s" scope="col" aria-sort="%s"><span class="thduo">%s'
                '<span class="sep" aria-hidden="true">/</span>%s</span></th>'
                 % (" on" if first_on else "", first_aria, th_link("name", "ADB 序列号"), th_link("device", "APK 设备号"))]
-        HEADCOLS = [("group", "分组", "c-group"), ("note", "备注", "c-note"), ("model", "机型", "c-model"),
+        HEADCOLS = [("group", "分组", "c-group"), ("pos", "位置", "c-pos"), ("note", "备注", "c-note"), ("model", "机型", "c-model"),
                     ("cpu", "CPU", "num c-met"), ("mem", "内存", "num c-met"), ("disk", "存储", "num c-met"),
                     ("temp", "温度", "num c-temp"), ("battery", "电量", "num c-bat"),
                     ("state", "状态", "c-state"), ("last_seen", "上次上报", "num c-last")]
@@ -9864,6 +9876,12 @@ class H(BaseHTTPRequestHandler):
         if not (back == "/devices" or back.startswith("/devices?") or back == "/device"
                 or back.startswith("/device?") or back == "/m" or back.startswith("/m?")) or len(back) > 300 or "\r" in back or "\n" in back:
             back = "/devices"
+        pos_in = None
+        if p in ("/devices/approve", "/devices/group") and "pos" in form:
+            _pos_raw = (form.get("pos") or [""])[0].strip()
+            if _pos_raw != "" and (not _pos_raw.isdigit() or len(_pos_raw) > 5):
+                return self.redirect(_with_flash(back, "err", "位置只能填数字（0-99999），未保存"))
+            pos_in = int(_pos_raw) if _pos_raw != "" else 0
         # 与 MCP / REST 同口径：超长或含控制字符直接报错，不再静默截断（避免用户以为已经保存）
         if p in ("/devices/approve", "/devices/group"):
             if "name" in form and (len(nm) > NAME_MAX or any(ord(ch) < 32 for ch in nm)):
@@ -9944,7 +9962,7 @@ class H(BaseHTTPRequestHandler):
                   detail=_b_detail, ip=ip)
             return self.redirect(_with_flash(back, "info", _b_msg))
         if p == "/devices/group":
-            old = q("SELECT name, note, group_id FROM devices WHERE device_id=?", (did,), one=True)
+            old = q("SELECT name, note, group_id, pos FROM devices WHERE device_id=?", (did,), one=True)
             if not old:
                 return self.redirect(_with_flash(back, "err", "设备不存在（可能已被删除），未保存"))
             oldnm_raw = ((old["name"] if old else "") or "")
@@ -9952,6 +9970,7 @@ class H(BaseHTTPRequestHandler):
             oldnm = oldnm_raw.strip()
             oldnote = oldnote_raw.strip()
             oldgid = int(old["group_id"] or 0)
+            oldpos = int(old["pos"] or 0)
             if "group_id" not in form:
                 # 表单缺 group_id（老页面 / 字段被裁掉）：保留库中原分组，绝不静默移出分组（与 /devices/approve 一致）
                 gid = oldgid
@@ -9963,6 +9982,7 @@ class H(BaseHTTPRequestHandler):
             # 老页面缺字段时保留库中原值，绝不用空串覆盖
             new_nm = nm if "name" in form else oldnm
             new_note = note if "note" in form else oldnote
+            new_pos = pos_in if pos_in is not None else oldpos
             # 兼容旧页面/测试里把 old_name、old_note 留空的情况：空旧值只在数据库当前值也为空时匹配；
             # 若库中已是非空值，空 old_name 不覆盖原值、old_note 空时按当前备注值处理（防假冲突/假变更）。
             if "old_name" in form:
@@ -9975,17 +9995,24 @@ class H(BaseHTTPRequestHandler):
                 exp_note = _ot if (_ot or not oldnote) else oldnote
             else:
                 exp_note = oldnote_raw
-            if new_nm == oldnm and new_note == oldnote and gid == oldgid:
-                return self.redirect(_with_flash(back, "info", "没有修改（ADB 序列号 / 分组 / 备注均未变化）"))
+            if "old_pos" in form:
+                try:
+                    exp_pos = int((form.get("old_pos") or ["0"])[0] or 0)
+                except Exception:
+                    exp_pos = oldpos
+            else:
+                exp_pos = oldpos
+            if new_nm == oldnm and new_note == oldnote and gid == oldgid and new_pos == oldpos:
+                return self.redirect(_with_flash(back, "info", "没有修改（ADB 序列号 / 分组 / 备注 / 位置均未变化）"))
             # 旧值为空的兼容请求按“不改名称/备注”处理，只改备注时不推进配置版本；
             # 只有真实名称/分组变化才 bump cfg_version。
             oldnm_cmp = oldnm if ("old_name" not in form or (form.get("old_name") or [""])[0].strip()) else new_nm
             oldnote_cmp = oldnote if ("old_note" not in form or (form.get("old_note") or [""])[0].strip()) else new_note
             _cfg_changed = oldnm_cmp != new_nm or oldgid != gid
             _bump = ", cfg_version=cfg_version+1" if _cfg_changed else ""
-            n = qx("UPDATE devices SET group_id=?, name=?, note=?" + _bump +
-                   " WHERE device_id=? AND COALESCE(name,'')=? AND COALESCE(note,'')=?",
-                   (gid, new_nm, new_note, did, exp_nm, exp_note))
+            n = qx("UPDATE devices SET group_id=?, name=?, note=?, pos=?" + _bump +
+                   " WHERE device_id=? AND COALESCE(name,'')=? AND COALESCE(note,'')=? AND COALESCE(pos,0)=?",
+                   (gid, new_nm, new_note, new_pos, did, exp_nm, exp_note, exp_pos))
             if not n:
                 still = q("SELECT 1 FROM devices WHERE device_id=?", (did,), one=True)
                 if not still:
@@ -9993,6 +10020,7 @@ class H(BaseHTTPRequestHandler):
                 return self.redirect(_with_flash(back, "err", "设备信息已被他人修改，请刷新后重试"))
             extra = "" if oldnm == new_nm else (" · ADB 序列号 %s→%s" % (oldnm or "(空)", new_nm or "(空)"))
             nextra = "" if oldnote == new_note else (" · 备注 %s→%s" % (oldnote or "(空)", new_note or "(空)"))
+            pextra = "" if oldpos == new_pos else (" · 位置 %s→%s" % (oldpos or "(空)", new_pos or "(空)"))
             gextra = ""
             if oldgid != gid:
                 oldgname = "未分组"
@@ -10001,7 +10029,7 @@ class H(BaseHTTPRequestHandler):
                     if _og:
                         oldgname = _og["name"]
                 gextra = " · 分组 %s→%s" % (oldgname, gname)
-            audit(u["username"], "调整设备分组", target=did, detail="→ %s%s%s%s" % (gname, gextra, extra, nextra), ip=ip)
+            audit(u["username"], "调整设备分组", target=did, detail="→ %s%s%s%s%s" % (gname, gextra, extra, nextra, pextra), ip=ip)
             return self.redirect(_with_flash(back, "info", "已保存设备信息"))
         if p == "/devices/bulk-group":
             # 批量修改已认证设备分组：ids=多个 device_id（复选），group_id=目标分组（0=未分组）
@@ -11067,15 +11095,19 @@ class H(BaseHTTPRequestHandler):
             edit_html = (
                 '<details class="editbox">'
                 '<summary><span class="eb-ico" aria-hidden="true">✎</span>编辑设备信息'
-                '<span class="eb-hint">分组 / ADB 序列号 / 备注 · 保存后回到本页</span></summary>'
+                '<span class="eb-hint">分组 / 位置 / ADB 序列号 / 备注 · 保存后回到本页</span></summary>'
                 '<form class="editform" method="post" action="/devices/group">'
                 '<input type="hidden" name="csrf" value="' + esc(u["csrf"]) + '">'
                 '<input type="hidden" name="device_id" value="' + esc(device_id) + '">'
                 '<input type="hidden" name="back" value="' + esc(back_edit) + '">'
                 '<input type="hidden" name="old_name" value="' + esc(name) + '">'
                 '<input type="hidden" name="old_note" value="' + esc(row["note"] or "") + '">'
+                '<input type="hidden" name="old_pos" value="' + str(int(row["pos"] or 0)) + '">'
                 '<div class="field"><label for="ed-g">分组</label><select id="ed-g" name="group_id">'
                 + "".join(gopts) + '</select></div>'
+                '<div class="field"><label for="ed-pos">位置</label><input id="ed-pos" type="text" name="pos" value="'
+                + (str(int(row["pos"] or 0)) if int(row["pos"] or 0) else "")
+                + '" inputmode="numeric" pattern="[0-9]*" maxlength="5" placeholder="数字，可留空"></div>'
                 '<div class="field"><label for="ed-n">ADB 序列号</label><input id="ed-n" type="text" name="name" value="'
                 + esc(name) + '" maxlength="32" placeholder="ADB 序列号"></div>'
                 '<div class="field note"><label for="ed-note">备注</label><input id="ed-note" type="text" name="note" value="'
@@ -11767,6 +11799,7 @@ class H(BaseHTTPRequestHandler):
             "LAST_SEEN_ABS": last_seen_abs,
             "UPTIME": uptime_html,
             "TRAFFIC_HTML": traffic_html,
+            "POS": _show((str(int(row["pos"] or 0)) if int(row["pos"] or 0) else "")),
             "NOTE": _show(row["note"]),
             "CFG_ROWS": cfg_rows,
             "LAYER_BASE": layer_base,
@@ -12013,7 +12046,7 @@ class H(BaseHTTPRequestHandler):
         fcfg = (qs.get("fcfg") or [""])[0].strip().lower()
         if fcfg != "pending":
             fcfg = ""
-        SORT_KEYS = ("group", "device", "name", "note", "model", "cpu", "mem", "disk",
+        SORT_KEYS = ("group", "pos", "device", "name", "note", "model", "cpu", "mem", "disk",
                      "temp", "battery", "state", "last_seen")
         sort = (qs.get("sort") or ["group"])[0].strip().lower()
         if sort not in SORT_KEYS:
@@ -12036,6 +12069,8 @@ class H(BaseHTTPRequestHandler):
         elif sort == "name":
             order = ("(CASE WHEN TRIM(COALESCE(d.name,''))='' THEN d.device_id ELSE d.name END) %s, d.device_id %s"
                      % (D, D))
+        elif sort == "pos":
+            order = "(COALESCE(d.pos,0)=0) ASC, d.pos %s, d.device_id %s" % (D, D)
         elif sort == "note":
             order = "COALESCE(d.note,'') %s, d.device_id %s" % (D, D)
         elif sort == "model":
@@ -12064,7 +12099,7 @@ class H(BaseHTTPRequestHandler):
 
         buf = io.StringIO()
         wr = csv.writer(buf, lineterminator="\r\n")
-        wr.writerow(["APK 设备号", "ADB 序列号", "分组", "备注", "机型", "系统/安卓",
+        wr.writerow(["APK 设备号", "ADB 序列号", "分组", "位置", "备注", "机型", "系统/安卓",
                      "APK版本", "APK versionCode", "断流重连", "自适应",
                      "CPU%", "内存%", "存储%", "温度℃", "电量%", "状态",
                      "上次上报", "最后IP", "本间隔rx", "本间隔tx", "开机时长s", "配置状态"])
@@ -12072,7 +12107,8 @@ class H(BaseHTTPRequestHandler):
             live = _device_online(r["approved"], r["last_seen"], r["online_win"])
             last_seen = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["last_seen"])) if r["last_seen"] else ""
             wr.writerow([cell(x) for x in (
-                r["device_id"], (r["name"] or "").strip(), r["gname"] or "未分组", (r["note"] or "").strip(),
+                r["device_id"], (r["name"] or "").strip(), r["gname"] or "未分组",
+                ("" if not int(r["pos"] or 0) else int(r["pos"] or 0)), (r["note"] or "").strip(),
                 r["model"] or "", r["android"] or "",
                 r["app_ver"] or "",
                 ("" if not r["app_ver_code"] else r["app_ver_code"]),
