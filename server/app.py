@@ -6993,40 +6993,47 @@ class H(BaseHTTPRequestHandler):
             did = _txt(r, "device_id")
             href = "/device?id=" + quote(did, safe="")
             if nm:
-                idc = ('<div class="wt-idc"><span class="wt-dot"></span><div class="wt-idc-t">'
-                       '<a class="wt-nm" href="%s" title="%s">%s</a>'
-                       '<span class="wt-dev">%s</span></div></div>'
-                       % (_esc(href), _esc(did), _esc(nm), _esc(did)))
+                name_html = ('<a class="wt-nm" href="%s" title="%s">%s</a>'
+                             % (_esc(href), _esc(did), _esc(nm)))
             else:
-                idc = ('<div class="wt-idc"><span class="wt-dot"></span><div class="wt-idc-t">'
-                       '<a class="wt-nm mono" href="%s" title="%s">%s</a></div></div>'
-                       % (_esc(href), _esc(did), _esc(did)))
+                name_html = ('<a class="wt-nm mono" href="%s" title="%s">%s</a>'
+                             % (_esc(href), _esc(did), _esc(did)))
+            dev_html = ('<span class="wt-dev">%s</span>' % _esc(did)) if nm else ""
             gpill = ('<span class="pill">%s</span>' % _esc(r["gname"])) if r["gname"] else '<span class="pill off">未分组</span>'
             badges = "".join('<span class="pill %s" title="%s">%s</span>' % (c, _esc(tip), _esc(lab))
                              for lab, c, tip in rs)
             if _live(r):
                 mets = []
                 if r["cpu"] is not None:
-                    mets.append('<span class="mv %s"><em>CPU</em><b>%s%%</b></span>'
-                                % (_cls_cpu_d(r["cpu"], _lr["cpu_limit"]), _esc(r["cpu"])))
+                    _v = r["cpu"]
+                    mets.append('<span class="wt-mv %s" title="CPU %s%% · 生效上限 %s%%"><em>CPU</em><b>%s%%</b>'
+                                '<span class="wt-mk"><i style="width:%d%%"></i></span><small>上限 %s%%</small></span>'
+                                % (_cls_cpu_d(_v, _lr["cpu_limit"]), _esc(_v), _esc(_lr["cpu_limit"]),
+                                   _esc(_v), max(0, min(100, int(_v))), _esc(_lr["cpu_limit"])))
                 if r["temp"] is not None:
-                    mets.append('<span class="mv %s"><em>温度</em><b>%s°C</b></span>'
-                                % (_cls_tmp_d(r["temp"], _lr["temp_limit"]), _esc(r["temp"])))
+                    _v = r["temp"]
+                    mets.append('<span class="wt-mv %s" title="温度 %s°C · 生效上限 %s°C"><em>温度</em><b>%s°C</b>'
+                                '<span class="wt-mk"><i style="width:%d%%"></i></span><small>上限 %s°C</small></span>'
+                                % (_cls_tmp_d(_v, _lr["temp_limit"]), _esc(_v), _esc(_lr["temp_limit"]),
+                                   _esc(_v), max(0, min(100, int(_v * 100.0 / 60.0))), _esc(_lr["temp_limit"])))
                 if r["battery"] is not None:
-                    mets.append('<span class="mv %s"><em>电量</em><b>%s%%</b></span>'
-                                % (_cls_bat_d(r["battery"], _lr["battery_stop"]), _esc(r["battery"])))
+                    _v = r["battery"]
+                    mets.append('<span class="wt-mv %s" title="电量 %s%% · 低于 %s%% 停推"><em>电量</em><b>%s%%</b>'
+                                '<span class="wt-mk"><i style="width:%d%%"></i></span><small>阈值 %s%%</small></span>'
+                                % (_cls_bat_d(_v, _lr["battery_stop"]), _esc(_v), _esc(_lr["battery_stop"]),
+                                   _esc(_v), max(0, min(100, int(_v))), _esc(_lr["battery_stop"])))
                 if not mets:
-                    mets.append('<span class="mv none"><em>指标</em><b>—</b></span>')
+                    mets.append('<span class="wt-mv none"><em>指标</em><b>—</b></span>')
                 met_html = "".join(mets)
             else:
                 age_ = _age(r["last_seen"]) if r["last_seen"] else "从未上报"
-                met_html = '<span class="mv none"><em>最后上报</em><b>%s</b></span>' % _esc(age_)
+                met_html = '<span class="wt-mv none"><em>最后上报</em><b>%s</b></span>' % _esc(age_)
             if any(x[1] == "bad" for x in rs):
-                s = "s-bad"
+                s = "s-bad"; _ico = "⚠"
             elif any(x[1] == "warn" for x in rs):
-                s = "s-warn"
+                s = "s-warn"; _ico = "!"
             else:
-                s = "s-off"
+                s = "s-off"; _ico = "–"
             _kinds = ",".join(x["kind"] for x in it["reasons"])
             ack_form = ('<form class="wt-ackf" method="post" action="/alerts/ack">'
                         '<input type="hidden" name="csrf" value="%s">'
@@ -7040,11 +7047,18 @@ class H(BaseHTTPRequestHandler):
                         '<button class="mini" type="submit" name="mode" value="24h" '
                         'title="静默 24 小时：本设备这些告警 24 小时内不再显示 / 不推送">静默 24h</button>'
                         '</form>' % (_ack_csrf, _esc(did), _esc(_kinds), _ack_back))
-            wrows.append('<div class="wt-row %s">%s<span class="wt-grp">%s</span>'
-                         '<span class="wt-bd">%s</span><span class="wt-mets">%s</span>'
-                         '<span class="wt-act">%s</span></div>'
-                         % (s, idc, gpill, badges, met_html, ack_form if _can_approve else ""))
+            _age_t = _age(r["last_seen"]) if (r["last_seen"] and _live(r)) else ""   # 离线的「最后上报」已写在指标行，右侧不再重复
+            wrows.append('<div class="wt-card %s">'
+                         '<span class="wt-bar" aria-hidden="true"></span>'
+                         '<span class="wt-ico" aria-hidden="true">%s</span>'
+                         '<div class="wt-main"><div class="wt-line1">%s%s%s%s</div>'
+                         '<div class="wt-line2">%s</div></div>'
+                         '<div class="wt-side">%s%s</div></div>'
+                         % (s, _ico, name_html, dev_html, gpill, badges, met_html,
+                            ('<span class="wt-time">%s</span>' % _esc(_age_t)) if _age_t else "",
+                            ack_form if _can_approve else ""))
 
+        watch_sum = ""
         if not devs:
             watch_html = ('<div class="empty-box"><b>当前范围内还没有已认证设备</b>'
                           '<span>设备完成认证后会出现在这里，告警与离线情况将自动汇总。</span></div>')
@@ -7056,7 +7070,7 @@ class H(BaseHTTPRequestHandler):
                               '<path d="M7.5 12.4l3.1 3.1 6-6.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path></svg></span>'
                               '<div><b>当前没有未处理的告警</b><span>另有 %d 条告警已确认 / 静默中，到期后自动恢复。</span></div></div>'
                               % n_acked)
-                watch_info = '<span class="qi all">已静默 %d 条</span>' % n_acked
+                watch_info = "无未处理告警 · 已静默 %d 条" % n_acked
             else:
                 watch_html = ('<div class="wt-ok"><span class="wt-ck" aria-hidden="true">'
                               '<svg viewBox="0 0 24 24" width="22" height="22"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.6"></circle>'
@@ -7071,7 +7085,7 @@ class H(BaseHTTPRequestHandler):
                 if watch_all:
                     watch_html += ('<div class="wt-more" id="watch-all">共 %d 条，已显示前 %d 条（上限 %d）%s</div>'
                                    % (watch_total, len(watch_shown), ALERT_WATCH_ALL_MAX,
-                                      ("，其余请用表格告警筛选缩小范围" if watch_total > len(watch_shown) else "。")
+                                      ("，其余 %d 条未逐条列出" % (watch_total - len(watch_shown)) if watch_total > len(watch_shown) else "。")
                                       + '<a href="/?%s#alerts">返回前 10 条</a>' % html.escape(urlencode(
                                           [(k, v) for k, v in (("g", gid), ("auto", auto)) if v]))))
                 else:
@@ -7081,18 +7095,16 @@ class H(BaseHTTPRequestHandler):
                     watch_total, html.escape(urlencode([(k, v) for k, v in (("g", gid), ("auto", auto)) if v])))
             if n_acked:
                 watch_html += ('<div class="wt-acked">已确认 / 静默中 %d 条（到期自动恢复）</div>' % n_acked)
-            segs = []
-            if n_sev:
-                segs.append('<span class="qi bad"><i></i>%d 严重</span>' % n_sev)
-            if n_rem:
-                segs.append('<span class="qi warn"><i></i>%d 提醒</span>' % n_rem)
-            if n_off:
-                segs.append('<span class="qi off"><i></i>%d 离线</span>' % n_off)
-            if n_acked:
-                segs.append('<span class="qi all"><i></i>已静默 %d</span>' % n_acked)
-            watch_info = ('<span class="qi all">共 %d 条</span>' % watch_total) + "".join(segs)
+            watch_sum = ('<div class="watch-sum">'
+                         '<span class="ws"><b>%d</b> 条</span>' % watch_total
+                         + '<span class="ws bad%s"><i></i>严重 <b>%d</b></span>' % (" zero" if not n_sev else "", n_sev)
+                         + '<span class="ws warn%s"><i></i>提醒 <b>%d</b></span>' % (" zero" if not n_rem else "", n_rem)
+                         + '<span class="ws%s"><i></i>离线 <b>%d</b></span>' % (" zero" if not n_off else "", n_off)
+                         + (('<span class="ws">已静默 <b>%d</b></span>' % n_acked) if n_acked else "")
+                         + '</div>')
+            watch_info = "按设备生效阈值判定 · 与告警推送同源"
             if watch_all:
-                watch_info += ' <span class="qi">全部告警视图 · 最多 %d 条</span>' % ALERT_WATCH_ALL_MAX
+                watch_info += " · 全部告警视图 · 最多 %d 条" % ALERT_WATCH_ALL_MAX
 
         if not devs:
             state_badge = '<span class="pg-state none"><i></i>等待设备上报</span>'
@@ -7120,12 +7132,6 @@ class H(BaseHTTPRequestHandler):
         for g in glist:
             if g["id"] == gid:
                 gsel = g
-        cfg = self.base_full()
-        if gsel and gsel["template_id"]:
-            t = self.cfg_of_template(gsel["template_id"])
-            if t:
-                cfg.update({k: v for k, v in t.items() if v not in ("", None)})
-        gname = html.escape(gsel["name"]) if gsel else "全部分组（全局默认）"
         scope_name = html.escape(gsel["name"]) if gsel else "全部分组"
         _ok = (qp.get("ok") or [""])[0] == "1"
         _finfo = (qp.get("info") or [""])[0].strip()[:200]
@@ -7155,28 +7161,6 @@ class H(BaseHTTPRequestHandler):
                          "优先级：全局默认 → 分组模板 → 单设备覆盖。在线 = 近 2×上报间隔（默认 30 分钟）内有心跳。")
 
         _dperms = PERM.get(u["role"], set())
-        if "dispatch" in _dperms:
-            if gsel:
-                # 只服务当前 ?g= 的组：group_id 用 hidden 固定，不能再自由改选（防止把 A 模板设到 B 组并清 B 覆盖）
-                g_tpl_form = (
-                    '<form method="post" action="/groups/apply"><input type="hidden" name="csrf" value="%s">'
-                    '<input type="hidden" name="back" value="%s">'
-                    '<input type="hidden" name="group_id" value="%d">'
-                    '<div class="field"><label>当前分组</label><div class="gs-fix"><b>%s</b> <span class="dim mono">#%d</span></div></div>'
-                    '<div class="field"><label for="dash-tsel">默认模板（0 = 沿用全局默认）</label>'
-                    '<select id="dash-tsel" name="template_id">%s</select></div>'
-                    '<div class="hint" style="margin-bottom:9px">应用会<b>清除该分组内全部单设备覆盖</b>（与「分组」页 / 下发页一致，不可恢复）；'
-                    '模板未变时不会清除。要改别的分组，先在上方分组条或分组卡片切到那个组。</div>'
-                    '<button class="primary" style="width:100%%">应用到当前分组</button></form>'
-                    % (u["csrf"], html.escape(_strip_flash(self.path)[:300]), gid, gname, gid,
-                       self.template_opts(gsel["template_id"] if gsel else 0)))
-            else:
-                g_tpl_form = ('<div class="hint">本表单只作用于当前查看的分组：<b>先在分组条选一个组</b>'
-                              '（点上方任意分组标签 / 卡片），再回来设置该组的默认模板。</div>')
-            dispatch_link = '<a class="linkbtn" href="/templates#gdef">去模板页改全局默认</a>'
-        else:
-            g_tpl_form = '<div class="hint">只读角色：不能修改分组默认模板。</div>'
-            dispatch_link = ""
 
         # ---------- 告警 Webhook 设置（看板小表单；仅 token 权限 = 管理员可改；空 = 关闭） ----------
         wh_url = (self.setting("alert_webhook") or "").strip()
@@ -7225,7 +7209,11 @@ class H(BaseHTTPRequestHandler):
         if "token" in _dperms and wh_url and not wh_ok:
             wh_form = wh_form.replace(' value="' + html.escape(wh_url, quote=True) + '"',
                                       ' value="" placeholder="重新填写公网 http(s) 地址（原地址已隐藏）"', 1)
-        alert_webhook_box = '<div class="wt-wh">%s%s%s</div>' % (wh_state, wh_form, wh_hint)
+        if wh_form:
+            alert_webhook_box = ('<div class="wt-wh">%s<details class="wt-whd"><summary>设置告警推送</summary>%s%s</details></div>'
+                                 % (wh_state, wh_form, wh_hint))
+        else:
+            alert_webhook_box = '<div class="wt-wh">%s%s</div>' % (wh_state, wh_hint)
 
         body = tpl("dashboard.html", {
             "USERMENU": self.umenu(u), "NAV": self.nav_html(u["role"], "/"), "BANNER": banner,
@@ -7243,15 +7231,9 @@ class H(BaseHTTPRequestHandler):
             "DIST_CPU": dist_cpu, "DIST_MEM": dist_mem, "DIST_TEMP": dist_tmp, "DIST_ONLINE": dist_online,
             "GROUP_CARDS": group_cards, "GROUP_NOTE": group_note,
             "WATCH_TITLE": ("全部告警（仅已认证设备）" if watch_all else "需关注（仅已认证设备）"),
-            "WATCH_INFO": watch_info, "WATCH_LIST": watch_html,
+            "WATCH_INFO": watch_info, "WATCH_SUM": watch_sum, "WATCH_LIST": watch_html,
             "ALERT_WEBHOOK_BOX": alert_webhook_box,
             "G_CHIPS": "".join(chips),
-            "G_NAME": gname,
-            "G_TPL_FORM": g_tpl_form, "DISPATCH_LINK": dispatch_link,
-            "V_RTMP": html.escape(str(cfg.get("rtmp") or "（未设置）")),
-            "V_SIZE": "%s×%s · %s kbps · %s fps" % (cfg.get("width"), cfg.get("height"), cfg.get("bitrate_kbps"), cfg.get("fps")),
-            "V_LIMITS": "CPU %s%% / %s°C" % (cfg.get("cpu_limit"), cfg.get("temp_limit")),
-            "V_BATREP": "电量 %s%% 停推 / 每 %s 秒上报" % (cfg.get("battery_stop"), cfg.get("report_sec")),
         })
         return self._send(200, body)
 
