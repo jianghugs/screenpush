@@ -3,211 +3,285 @@
 {{AUTO_META}}
 <title>设备 · 手机集群</title><link rel="stylesheet" href="/static/app.css">
 <style>
-/* ===== 设备页 · 控制台布局（仅本页作用域，app.css 不动） ===== */
-.devpage{--in-bg:color-mix(in srgb,var(--acc) 7%,var(--bg));--row-alt:color-mix(in srgb,var(--acc) 11%,var(--bg));--row-hover:color-mix(in srgb,var(--acc) 19%,var(--bg));--thead:color-mix(in srgb,var(--acc) 11%,var(--bg))}
+/* ===== 设备页 v2 · 海盐浅色主题（.devpage 作用域隔离，不改全站 header/tabs/USERMENU） ===== */
+.devpage{--bg:#edf2f4;--panel:#ffffff;--panel2:#e2eaee;--line:#c8d6de;--line2:#dce6ec;--fg:#1e2a31;--dim:#4f5d66;--dim2:#59676f;--ok:#236b4c;--warn:#7d4f00;--bad:#b3261e;--acc:#2b5f78;--in-bg:#f3f7f9;--row-alt:#f7fafb;--row-hover:#eaf3f8;--thead:#e9f0f3;max-width:100%;min-width:0;color:var(--fg)}
+.devpage *,.devpage *::before,.devpage *::after{box-sizing:border-box}
 .devpage :focus-visible{outline:2px solid var(--acc);outline-offset:2px}
-.devpage input:focus-visible,.devpage select:focus-visible{outline:none;border-color:color-mix(in srgb,var(--acc) 59%,var(--bg));box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 18%,transparent)}
-.sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+.devpage input:focus-visible,.devpage select:focus-visible{outline:none;border-color:var(--acc);box-shadow:0 0 0 3px rgba(43,95,120,.16)}
+.devpage .sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 .devpage .dim{color:var(--dim)}
 .devpage .dim2{color:var(--dim2)}
-.devpage>.card+.card{margin-top:12px}
-.devpage .card>h2{font-size:13px;color:var(--fg);font-weight:600;letter-spacing:.2px;padding:11px 15px;gap:8px;flex-wrap:wrap}
-.devpage .card>h2 .r{font-weight:400;color:var(--dim2)}
-.sec-ico{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:none;border:1px solid var(--line);border-radius:6px;background:var(--panel2);color:var(--dim)}
-.sec-ico svg{width:13px;height:13px;display:block}
-.cnt{display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:20px;padding:0 7px;border-radius:10px;border:1px solid var(--line);background:var(--panel2);color:var(--dim);font:600 11.5px var(--mono)}
-.cnt.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 25%,var(--bg));background:color-mix(in srgb,var(--warn) 9%,var(--bg))}
-.cnt.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 32%,var(--bg));background:color-mix(in srgb,var(--ok) 10%,var(--bg))}
-
-/* 待认证：批量批准条 */
-.batch{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 15px;background:color-mix(in srgb,var(--acc) 11%,var(--bg));border-bottom:1px solid var(--line2)}
-.batch form{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0;width:100%}
-.batch label{font:11.5px var(--mono);color:var(--dim)}
-.batch select{width:auto;min-width:150px;height:30px;padding:4px 8px;font-size:12px;border-radius:6px;background:var(--in-bg);border:1px solid var(--line)}
-.batch .mini{height:30px;padding:0 12px;border-radius:6px}
-.batch .bhint{font:11px var(--mono);color:var(--dim2)}
-.batchnote{padding:9px 13px 0;font:11px var(--mono);color:var(--dim2)}
-
-/* 已认证：批量设置分组条 + 勾选列 */
-.bulkbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 15px;background:color-mix(in srgb,var(--acc) 8%,var(--bg));border-bottom:1px solid var(--line2)}
-.bulkbar form{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0;width:100%}
-.bulkbar label{font:11.5px var(--mono);color:var(--dim);white-space:nowrap}
-.bulkbar select{width:auto;min-width:150px;height:30px;padding:4px 8px;font-size:12px;border-radius:6px;background:var(--in-bg);border:1px solid var(--line);color:var(--fg)}
-.bulkbar input[type=text]{width:auto;min-width:180px;height:30px;padding:4px 8px;font-size:12px;border-radius:6px;background:var(--in-bg);border:1px solid var(--line);color:var(--fg)}
-.bulkbar .mini{height:30px;padding:0 12px;border-radius:6px}
-.bulkbar .bhint{font:11px var(--mono);color:var(--dim2)}
-.bulkbar .bcksel{display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--dim);font:11px var(--mono);white-space:nowrap}
-.bulkbar .bcksel input{width:14px;height:14px;margin:0;accent-color:var(--acc)}
-.bulkbar .bcksel b{color:var(--fg);font-weight:600}
-.data-tbl th.ck,.data-tbl td.ck{width:34px;min-width:34px;padding-left:8px;padding-right:2px;text-align:center}
-.data-tbl td.ck input[type=checkbox]{width:14px;height:14px;margin:0;accent-color:var(--acc);vertical-align:middle;cursor:pointer}
+.devpage a{color:var(--acc);text-decoration:none}
+.devpage a:hover{text-decoration:underline}
+.devpage>.card,.devpage>.pend-fold{margin-top:12px}
+.devpage .card{background:var(--panel);border:1px solid var(--line2);border-radius:12px;overflow:hidden;min-width:0;max-width:100%;box-shadow:0 1px 2px rgba(30,42,49,.03)}
+.devpage .card>h2{margin:0;font-size:14px;color:var(--fg);font-weight:650;letter-spacing:.1px;padding:11px 15px;gap:8px;flex-wrap:wrap;background:var(--panel);border-bottom:1px solid var(--line2)}
+.devpage .card>h2 .r{font-weight:400;color:var(--dim);font-size:11.5px;margin-left:auto}
+.devpage .sec-ico{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:none;border:1px solid var(--line);border-radius:6px;background:var(--panel2);color:var(--dim)}
+.devpage .sec-ico svg{width:13px;height:13px;display:block}
+.devpage .cnt{display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:20px;padding:0 7px;border-radius:999px;border:1px solid var(--line);background:var(--panel2);color:var(--dim);font:600 11.5px var(--mono)}
+.devpage .cnt.warn{color:var(--warn);border-color:#e3c488;background:#fdf4e3}
+.devpage .cnt.ok{color:var(--ok);border-color:#b8d8c5;background:#eaf5ee}
 
 /* 顶部操作反馈条（?info= / ?err=） */
-.dvnote{display:flex;align-items:center;gap:8px;margin:0 0 12px;padding:9px 13px;border:1px solid color-mix(in srgb,var(--ok) 42%,var(--line));border-radius:8px;background:color-mix(in srgb,var(--ok) 12%,var(--panel));color:var(--fg);font-size:12px}
-.dvnote.err{border-color:color-mix(in srgb,var(--bad) 45%,var(--line));background:color-mix(in srgb,var(--bad) 12%,var(--panel))}
-.dvnote span:first-child{color:var(--ok);font-weight:700;flex:none}
-.dvnote.err span:first-child{color:var(--bad)}
+.devpage .dvnote{display:flex;align-items:center;gap:8px;margin:0 0 10px;padding:9px 13px;border:1px solid #b8d8c5;border-radius:9px;background:#eaf5ee;color:var(--fg);font-size:12px}
+.devpage .dvnote.err{border-color:#e7b2ad;background:#fcebe9}
+.devpage .dvnote span:first-child{color:var(--ok);font-weight:700;flex:none}
+.devpage .dvnote.err span:first-child{color:var(--bad)}
+
+/* 待认证折叠条：0 台默认收起只占一行，>0 由后端 PEND_OPEN 自动展开 */
+.devpage .pend-fold{background:var(--panel);border:1px solid var(--line2);border-radius:11px;overflow:hidden;min-width:0;max-width:100%;box-shadow:0 1px 2px rgba(30,42,49,.03)}
+.devpage .pend-fold>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:9px 14px;font-size:12.5px;color:var(--dim);background:var(--panel);user-select:none}
+.devpage .pend-fold>summary::-webkit-details-marker{display:none}
+.devpage .pend-fold>summary:hover{background:#f6f9fb}
+.devpage .pend-fold>summary .ptitle{font-weight:650;color:var(--fg);display:inline-flex;align-items:center;gap:7px}
+.devpage .pend-fold>summary .pdesc{font-size:12px;color:var(--dim)}
+.devpage .pend-fold>summary .ptoggle{margin-left:auto;display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--acc);font-weight:600;white-space:nowrap}
+.devpage .pend-fold>summary .ptoggle::after{content:"";width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(45deg) translateY(-2px);transition:transform .15s}
+.devpage .pend-fold[open]>summary{border-bottom:1px solid var(--line2)}
+.devpage .pend-fold[open]>summary .ptoggle::after{transform:rotate(225deg) translateY(-1px)}
+.devpage .pend-body{min-width:0}
+.devpage .batch{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 15px;background:#f0f6fa;border-bottom:1px solid var(--line2)}
+.devpage .batch form{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0;width:100%;min-width:0}
+.devpage .batch label{font-size:11.5px;color:var(--dim)}
+.devpage .batch select{width:auto;max-width:100%;min-width:150px;height:30px;padding:4px 8px;font-size:12px;border-radius:6px;background:var(--in-bg);border:1px solid var(--line);color:var(--fg)}
+.devpage .batch .mini{height:30px;padding:0 12px;border-radius:6px}
+.devpage .batchnote{padding:9px 13px;font-size:11.5px;color:var(--dim2);line-height:1.65;border-bottom:1px solid var(--line2);background:#fbfcfd}
 
 /* 已认证：筛选条 */
-.filters{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 15px;background:var(--panel2);border-bottom:1px solid var(--line2)}
-.filters label{display:inline-flex;align-items:center;gap:6px;font:11px var(--mono);color:var(--dim2);white-space:nowrap}
-.filters input[type=text],.filters select{width:auto;height:32px;padding:5px 9px;border-radius:6px;background:var(--in-bg);border:1px solid var(--line);color:var(--fg);font:12px var(--mono)}
-.filters select{min-width:128px}
-.filters .btn{height:32px;padding:0 14px;border-radius:6px;font-size:12px}
-.filters .btnlink{display:inline-flex;align-items:center;height:32px;padding:0 12px;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--dim);font-size:12px;white-space:nowrap}
-.filters .btnlink:hover{color:var(--fg);border-color:color-mix(in srgb,var(--acc) 51%,var(--bg));background:color-mix(in srgb,var(--acc) 18%,var(--bg))}
-.searchbox{position:relative;flex:1 1 260px;max-width:420px;min-width:200px}
-.searchbox svg{position:absolute;left:9px;top:50%;transform:translateY(-50%);width:14px;height:14px;color:var(--dim2);pointer-events:none}
-.filters .searchbox input[type=text]{width:100%;padding-left:30px}
+.devpage .filters{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 14px;background:#f4f7f9;border-bottom:1px solid var(--line2)}
+.devpage .filters label{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--dim);white-space:nowrap;max-width:100%}
+.devpage .filters input[type=text],.devpage .filters select{width:auto;max-width:100%;height:31px;padding:4px 9px;border-radius:7px;background:var(--panel);border:1px solid var(--line);color:var(--fg);font-size:12px}
+.devpage .filters select{min-width:112px}
+.devpage .filters .btn{height:31px;padding:0 14px;border-radius:7px;font-size:12px;min-height:31px;background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+.devpage .filters .btn:hover{background:#234d61;border-color:#234d61}
+.devpage .filters .btnlink{display:inline-flex;align-items:center;height:31px;padding:0 12px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--dim);font-size:12px;white-space:nowrap;text-decoration:none}
+.devpage .filters .btnlink:hover{color:var(--acc);border-color:var(--acc);background:#eaf3f8;text-decoration:none}
+.devpage .searchbox{position:relative;flex:1 1 260px;max-width:420px;min-width:240px}
+.devpage .searchbox svg{position:absolute;left:9px;top:50%;transform:translateY(-50%);width:14px;height:14px;color:var(--dim2);pointer-events:none}
+.devpage .filters .searchbox input[type=text]{width:100%;padding-left:30px}
 
 /* 当前筛选摘要 */
-.fbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 15px;background:color-mix(in srgb,var(--acc) 10%,var(--bg));border-bottom:1px solid var(--line2)}
-.hits{font:11.5px var(--mono);color:var(--dim);white-space:nowrap}
-.hits b{color:var(--fg);font-weight:600}
-.hits .sep{color:var(--line);margin:0 5px}
-.fchips{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
-.fchip{display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border:1px solid color-mix(in srgb,var(--acc) 42%,var(--bg));border-radius:999px;background:color-mix(in srgb,var(--acc) 18%,var(--bg));color:var(--fg);font:11px var(--mono);text-decoration:none;white-space:nowrap}
-a.fchip:hover{border-color:color-mix(in srgb,var(--acc) 63%,var(--bg));background:color-mix(in srgb,var(--acc) 25%,var(--bg))}
-.fchip .x{color:var(--dim2);font-size:13px;line-height:1}
-a.fchip:hover .x{color:var(--bad)}
-.fchip.all{border-style:dashed;border-color:var(--line);background:transparent;color:var(--dim)}
-a.fchip.clr{border-color:transparent;background:transparent;color:var(--acc);padding-left:3px}
-a.fchip.clr:hover{border-color:transparent;background:transparent;color:var(--acc);text-decoration:underline}
+.devpage .fbar{display:flex;align-items:center;gap:9px;flex-wrap:wrap;padding:8px 14px;background:var(--panel);border-bottom:1px solid var(--line2)}
+.devpage .hits{font-size:11.5px;color:var(--dim);white-space:nowrap}
+.devpage .hits b{color:var(--fg);font-weight:650;font-family:var(--mono)}
+.devpage .hits .sep{color:var(--line);margin:0 5px}
+.devpage .fchips{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.devpage .fchip{display:inline-flex;align-items:center;gap:6px;padding:2px 9px;border:1px solid #bfd4df;border-radius:999px;background:#edf5fa;color:var(--acc);font-size:11px;text-decoration:none;white-space:nowrap}
+.devpage a.fchip:hover{border-color:var(--acc);background:#e1eef5;text-decoration:none}
+.devpage .fchip .x{color:var(--dim2);font-size:13px;line-height:1}
+.devpage a.fchip:hover .x{color:var(--bad)}
+.devpage .fchip.all{border-style:dashed;border-color:var(--line);background:transparent;color:var(--dim)}
+.devpage a.fchip.clr{border-color:transparent;background:transparent;color:var(--acc);padding-left:3px}
+.devpage a.fchip.clr:hover{border-color:transparent;background:transparent;color:var(--acc);text-decoration:underline}
+.devpage .fchip.on{border-color:#e3c488;background:#fdf4e3;color:var(--warn);font-weight:600}
+.devpage .auto-links{margin-left:auto;font-size:11px;color:var(--dim2)}
 
-/* 表格滚动容器（表头粘性 + 横向滚动 + 操作列吸附） */
-.tscroll{overflow:auto;max-height:min(72vh,860px);overscroll-behavior:contain;background:var(--panel)}
-.tscroll.pend{max-height:min(56vh,620px)}
-.tscroll:focus-visible{outline:2px solid var(--acc);outline-offset:-2px}
-.data-tbl{width:100%;table-layout:fixed;border-collapse:separate;border-spacing:0}
-.dev-tbl{min-width:1400px}
-.data-tbl th.ops,.data-tbl td.ops{min-width:168px;width:168px}
-.opsrow{flex-wrap:wrap;row-gap:4px}
-@media (max-width:640px){.opsrow button.mini{min-height:36px;padding:6px 10px}}
-.pend-tbl{min-width:1180px}
-.data-tbl thead th{position:sticky;top:0;z-index:2;background:var(--thead);color:var(--dim2);font:600 10.5px var(--mono);letter-spacing:.3px;padding:9px 8px;border-bottom:1px solid var(--line);white-space:nowrap;text-align:left}
-.data-tbl thead th.num{text-align:right}
-.data-tbl th a.srt{display:inline-flex;align-items:center;gap:4px;color:var(--dim);text-decoration:none;border-radius:4px;padding:1px 2px}
-.data-tbl th a.srt:hover{color:var(--fg)}
-.data-tbl th.on{background:color-mix(in srgb,var(--acc) 21%,var(--bg))}
-.data-tbl th.on a.srt{color:var(--fg);font-weight:600}
-.data-tbl th .ar{font-size:8px;color:var(--acc);line-height:1}
-.thduo{display:inline-flex;align-items:baseline;gap:4px}
-.thduo .sep{color:var(--line);font-weight:400}
-.data-tbl tbody td{padding:6px 8px;border-bottom:1px solid var(--line2);vertical-align:middle;background:var(--panel);font-size:12px}
-.data-tbl tbody tr:nth-child(even) td{background:var(--row-alt)}
-.data-tbl tbody tr:hover td{background:var(--row-hover)}
-.data-tbl td.num{font:11.5px var(--mono);text-align:right;white-space:nowrap}
-.data-tbl th.ops,.data-tbl td.ops{position:sticky;right:0;white-space:nowrap;box-shadow:-1px 0 0 var(--line2)}
-.data-tbl thead th.ops{z-index:3;background:var(--thead)}
-.data-tbl tbody td.ops{background:var(--panel)}
-.data-tbl tbody tr:nth-child(even) td.ops{background:var(--row-alt)}
-.data-tbl tbody tr:hover td.ops{background:var(--row-hover)}
+/* 批量操作条 */
+.devpage .bulkbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 14px;background:#eef5f9;border-bottom:1px solid var(--line2)}
+.devpage .bulkbar form{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0;width:100%;min-width:0}
+.devpage .bulkbar label{font-size:11.5px;color:var(--dim);white-space:nowrap}
+.devpage .bulkbar select{width:auto;max-width:100%;min-width:140px;height:29px;padding:3px 7px;font-size:12px;border-radius:6px;background:var(--panel);border:1px solid var(--line);color:var(--fg)}
+.devpage .bulkbar input[type=text]{width:auto;max-width:100%;min-width:130px;height:29px;padding:3px 8px;font-size:12px;border-radius:6px;background:var(--panel);border:1px solid var(--line);color:var(--fg)}
+.devpage .bulkbar input#bulk-pos{min-width:78px;width:84px}
+.devpage .bulkbar .mini{height:29px;padding:0 10px;border-radius:6px;min-height:29px}
+.devpage .bulkbar .bhint{font-size:11px;color:var(--dim2);margin-left:auto}
+.devpage .bulkbar .bcksel{display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--fg);font-size:11.5px;white-space:nowrap;margin-left:4px}
+.devpage .bulkbar .bcksel input{width:14px;height:14px;margin:0;accent-color:var(--acc)}
+.devpage .bulkbar .bcksel b{color:var(--fg);font-weight:650}
 
-/* 行内编辑控件 */
-.data-tbl .in{width:100%;min-width:0;height:27px;padding:3px 6px;border:1px solid color-mix(in srgb,var(--acc) 25%,var(--bg));border-radius:5px;background:var(--in-bg);color:var(--fg);font:11.5px var(--mono);line-height:1.4}
-.data-tbl .in:hover{border-color:color-mix(in srgb,var(--acc) 44%,var(--bg));background:color-mix(in srgb,var(--acc) 10%,var(--bg))}
-.data-tbl .in:focus{border-color:color-mix(in srgb,var(--acc) 59%,var(--bg));background:color-mix(in srgb,var(--acc) 5%,var(--bg));box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 16%,transparent)}
-.data-tbl .in::placeholder{color:var(--dim2);opacity:.65}
-.data-tbl select.in{padding:2px 4px;font-size:11px}
-.data-tbl input.in-nm{height:26px;font:600 12px/1.35 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
-.c-dev .did{display:block;margin:3px 2px 0;font:10.5px var(--mono);color:var(--dim2);overflow-wrap:anywhere;line-height:1.35}
-.c-dev .did a.dtl{display:inline-block;margin-left:4px;color:var(--acc);font-weight:600;text-decoration:none;border-bottom:1px dashed color-mix(in srgb,var(--acc) 55%,transparent)}
-.c-dev .did a.dtl:hover{color:var(--fg);border-bottom-color:var(--fg)}
-.c-model .mm{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dim);font-size:11.5px}
-.c-model .sub{display:block;margin-top:2px;font:10.5px var(--mono);color:var(--dim2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 表格滚动容器：横向滚动仅在 .tscroll 内发生 */
+.devpage .tscroll{overflow:auto;max-width:100%;max-height:min(72vh,860px);overscroll-behavior:contain;background:var(--panel);-webkit-overflow-scrolling:touch}
+.devpage .tscroll.pend{max-height:min(56vh,620px)}
+.devpage .data-tbl{width:100%;table-layout:fixed;border-collapse:separate;border-spacing:0}
+.devpage .dev-tbl{min-width:1588px}
+.devpage .pend-tbl{min-width:1180px}
+.devpage .data-tbl th.ck,.devpage .data-tbl td.ck{width:34px;min-width:34px;padding-left:7px;padding-right:3px;text-align:center}
+.devpage .data-tbl td.ck input[type=checkbox],.devpage .data-tbl th.ck input[type=checkbox]{width:14px;height:14px;margin:0;accent-color:var(--acc);vertical-align:middle;cursor:pointer}
+.devpage .data-tbl thead th{position:sticky;top:0;z-index:2;background:var(--thead);color:var(--dim);font-size:11.5px;font-weight:600;padding:8px 7px;border-bottom:1px solid var(--line);white-space:nowrap;text-align:left}
+.devpage .data-tbl thead th.num{text-align:right}
+.devpage .data-tbl th a.srt{display:inline-flex;align-items:center;gap:3px;color:var(--dim);text-decoration:none;border-radius:4px;padding:1px 2px}
+.devpage .data-tbl th a.srt:hover{color:var(--acc)}
+.devpage .data-tbl th.on{background:#dfeaf0}
+.devpage .data-tbl th.on a.srt,.devpage .data-tbl th a.srt.on{color:var(--acc);font-weight:600}
+.devpage .data-tbl th .ar{font-size:9px;color:var(--acc);line-height:1}
+.devpage .thduo{display:inline-flex;align-items:baseline;gap:4px}
+.devpage .thduo .sep{color:var(--line);font-weight:400}
+.devpage .data-tbl tbody td{padding:7px 7px;border-bottom:1px solid var(--line2);vertical-align:middle;background:var(--panel);font-size:12px;color:var(--fg)}
+.devpage .data-tbl tbody tr:nth-child(even) td{background:var(--row-alt)}
+.devpage .data-tbl tbody tr:hover td{background:var(--row-hover)}
+.devpage .data-tbl td.num{font:11.5px var(--mono);text-align:right;white-space:nowrap}
+.devpage .data-tbl th.ops,.devpage .data-tbl td.ops{width:168px;min-width:168px;white-space:nowrap;box-shadow:-1px 0 0 var(--line2)}
+.devpage .data-tbl th.ops{position:sticky;right:0;z-index:3;background:var(--thead)}
+.devpage .data-tbl td.ops{position:sticky;right:0;z-index:1;background:var(--panel)}
+.devpage .data-tbl tbody tr:nth-child(even) td.ops{background:var(--row-alt)}
+.devpage .data-tbl tbody tr:hover td.ops{background:var(--row-hover)}
 
-/* CPU / 内存 / 存储：统一条 + 数字 */
-.mt{display:flex;align-items:center;justify-content:flex-end;gap:5px;white-space:nowrap}
-.mt .bar{flex:1 1 auto;width:auto;min-width:24px;max-width:48px;height:5px;border-radius:3px;background:color-mix(in srgb,var(--acc) 22%,var(--bg))}
-.mt .mono{flex:none;min-width:32px;text-align:right;font:11px var(--mono);color:var(--fg)}
-.mt .dim{flex:none;text-align:right}
+/* 行内编辑控件：所有 .in 不撑爆 td */
+.devpage .data-tbl .in{width:100%;min-width:0;max-width:100%;height:28px;padding:3px 7px;border:1px solid #d4e0e6;border-radius:6px;background:var(--in-bg);color:var(--fg);font:12px var(--mono);line-height:1.4}
+.devpage .data-tbl .in:hover{border-color:#9fbac8;background:#fff}
+.devpage .data-tbl .in:focus{border-color:var(--acc);background:#fff;box-shadow:0 0 0 3px rgba(43,95,120,.15)}
+.devpage .data-tbl .in::placeholder{color:var(--dim2);opacity:.7}
+.devpage .data-tbl select.in{padding:2px 4px;font-size:11.5px;font-family:var(--mono)}
+.devpage .data-tbl input.in-nm{height:27px;font:600 12.5px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;color:var(--fg)}
+.devpage .c-dev .did{display:block;margin:3px 1px 0;font:10.5px var(--mono);color:var(--dim2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.4}
+.devpage .c-dev .did a.dtl{display:inline-block;margin-left:5px;color:var(--acc);font-weight:600;text-decoration:none}
+.devpage .c-dev .did a.dtl:hover{color:var(--fg);text-decoration:underline}
+.devpage td.c-pos .in-pos{text-align:center;font-family:var(--mono)}
 
-/* 温度 / 电量数值 */
-.v{color:var(--fg)}
-.v.warn{color:var(--warn)}
-.v.bad{color:var(--bad);font-weight:600}
+/* 备注列：加粗醒目 + has-note 浅底色提示 + 下方名称/短ID 小灰字 */
+.devpage .in-note{font-weight:600;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif!important;color:var(--fg)!important}
+.devpage td.c-note.has-note .in-note,.devpage .data-tbl .in-note.has-note{background:#fff8e8;border-color:#e3c488;color:#24323a!important;font-weight:700}
+.devpage .c-note .nid-sub{display:block;margin:3px 2px 0;font:10.5px/1.35 var(--mono);color:var(--dim2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
-/* 在线状态徽标 */
-.st{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border:1px solid var(--line);border-radius:999px;font:600 11px var(--mono);white-space:nowrap;color:var(--dim);background:var(--panel2)}
-.st .dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
-.st.on{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 38%,var(--bg));background:color-mix(in srgb,var(--ok) 12%,var(--bg))}
-.st.on .dot{background:var(--ok)}
-.st.off{color:var(--dim);border-color:var(--line2);background:color-mix(in srgb,var(--acc) 9%,var(--bg))}
-.st.off .dot{background:var(--dim2)}
+/* 机型 + APK 版本 / 旧版标识 */
+.devpage .c-model .mm{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg);font-size:12px;font-weight:500}
+.devpage .c-model .sub{display:block;margin-top:3px;font:10.5px/1.4 var(--mono);color:var(--dim2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.devpage .old-pill{display:inline-flex;align-items:center;margin-left:4px;padding:0 5px;border:1px solid #e3c488;border-radius:4px;background:#fdf4e3;color:#7d4f00;font:600 10px/1.6 var(--sans,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif);white-space:nowrap;vertical-align:1px}
+.devpage .c-model .old-pill{margin-left:0;margin-right:4px;font-family:inherit}
 
-/* 待认证行 */
-.pid{font:600 11.5px var(--mono);color:var(--fg);overflow-wrap:anywhere;line-height:1.4}
-.revpill{display:inline-flex;align-items:center;gap:4px;margin-top:5px;padding:2px 7px;border:1px solid color-mix(in srgb,var(--warn) 42%,var(--bg));border-radius:5px;background:color-mix(in srgb,var(--warn) 15%,var(--bg));color:color-mix(in srgb,var(--warn) 55%,var(--fg));font:600 10.5px var(--mono);white-space:nowrap}
-.revpill svg{width:11px;height:11px;flex:none}
-.pend-tbl tr.isrev td:first-child{box-shadow:inset 3px 0 0 var(--warn)}
-.pend-tbl .c-env .mm{font-size:11.5px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pend-tbl .c-env .sub{font:10.5px var(--mono);color:var(--dim2);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ipc{font-size:11px;color:var(--dim2)}
+/* 当前方案列：胶囊 + 来源小灰字 */
+.devpage .tpl-badge{display:inline-block;max-width:100%;padding:2px 8px;border:1px solid #bfd3de;border-radius:999px;background:#e9f2f7;color:#28556b;font-size:11px;font-weight:600;line-height:1.4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
+.devpage .tpl-badge.ovr,.devpage .tpl-badge.override{border-color:#9ec4d6;background:#dcecf5;color:#1d4e68}
+.devpage .c-cfg .src-sub{display:block;margin-top:3px;font-size:10.5px;line-height:1.3;color:var(--dim2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* CPU / 内存 / 存储负载条 */
+.devpage .mt{display:flex;align-items:center;justify-content:flex-end;gap:5px;white-space:nowrap}
+.devpage .mt .bar{display:block;flex:1 1 auto;width:auto;min-width:22px;max-width:44px;height:6px;border-radius:3px;background:#dde7ec;overflow:hidden}
+.devpage .mt .bar i{display:block;height:100%;border-radius:3px;background:var(--acc)}
+.devpage .mt .bar.warn i{background:#c9902b}
+.devpage .mt .bar.bad i{background:var(--bad)}
+.devpage .mt .mono{flex:none;min-width:31px;text-align:right;font:11px var(--mono);color:var(--fg)}
+
+/* 离线行：只灰化负载/弱化遥测，名称与备注保持高对比可读 */
+.devpage .data-tbl tbody tr.is-off td{background:#fafbfc}
+.devpage .data-tbl tbody tr.is-off:hover td{background:#f1f5f7}
+.devpage tr.is-off td.c-met{opacity:.55}
+.devpage tr.is-off .bar{background:#dce3e8}
+.devpage tr.is-off .bar i{background:#9aa8b2!important}
+.devpage tr.is-off td.c-temp,.devpage tr.is-off td.c-bat{opacity:.62}
+.devpage tr.is-off .c-model .mm{color:var(--dim)}
+.devpage .data-tbl tbody tr.is-off td.ops{background:#fafbfc}
+.devpage .data-tbl tbody tr.is-off:hover td.ops{background:#f1f5f7}
+
+/* 温度 / 电量数值（浅底对比度 >= 4.5:1） */
+.devpage .v{color:var(--fg)}
+.devpage .v.warn,.devpage .warn-txt{color:#7d4f00}
+.devpage .v.bad,.devpage .bad-txt{color:#b3261e;font-weight:600}
+
+/* 在线 / 离线状态 pill */
+.devpage .st{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border:1px solid var(--line);border-radius:999px;font-size:11.5px;font-weight:600;white-space:nowrap;color:var(--dim);background:#eef2f4}
+.devpage .st .dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
+.devpage .st.on{color:var(--ok);border-color:#b8d8c5;background:#eaf5ee}
+.devpage .st.on .dot{background:var(--ok)}
+.devpage .st.off{color:#5b6871;border-color:#d5dfe5;background:#edf1f4}
+.devpage .st.off .dot{background:#97a5ae}
 
 /* 行内操作按钮 */
-.opsrow{display:flex;align-items:center;gap:4px}
-.opsrow form{display:flex;margin:0}
-.opsrow button{transition:background .12s,border-color .12s}
+.devpage .opsrow{display:flex;align-items:center;gap:4px;flex-wrap:nowrap}
+.devpage .opsrow form{display:flex;margin:0}
+.devpage .opsrow button.mini{padding:4px 8px;font-size:11.5px;min-height:28px;border-radius:6px}
+.devpage button.mini{border-radius:6px}
+.devpage button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.devpage button.primary:hover{background:#234d61;border-color:#234d61}
+
+/* 待认证行 */
+.devpage .pid{font:600 11.5px var(--mono);color:var(--fg);overflow-wrap:anywhere;line-height:1.4}
+.devpage .revpill{display:inline-flex;align-items:center;gap:4px;margin-top:5px;padding:2px 7px;border:1px solid #e3c488;border-radius:5px;background:#fdf4e3;color:var(--warn);font:600 10.5px var(--mono);white-space:nowrap}
+.devpage .revpill svg{width:11px;height:11px;flex:none}
+.devpage .pend-tbl tr.isrev td:first-child{box-shadow:inset 3px 0 0 var(--warn)}
+.devpage .pend-tbl .c-env .mm{font-size:11.5px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.devpage .pend-tbl .c-env .sub{font:10.5px var(--mono);color:var(--dim2);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.devpage .ipc{font-size:11px;color:var(--dim2)}
 
 /* 空态 */
-.emptycell{padding:26px 16px!important;background:var(--panel)!important}
-.data-tbl tbody tr:hover td.emptycell{background:var(--panel)!important}
-.empty{display:flex;align-items:center;justify-content:center;gap:10px;color:var(--dim);text-align:left}
-.empty svg{width:22px;height:22px;color:var(--dim2);flex:none}
-.empty b{display:block;color:var(--fg);font-weight:500;font-size:12.5px}
-.empty span{display:block;color:var(--dim2);font-size:11.5px;margin-top:2px}
-.empty a{color:var(--acc)}
-.empty a:hover{text-decoration:underline}
+.devpage .emptycell{padding:26px 16px!important;background:var(--panel)!important}
+.devpage .empty{display:flex;align-items:center;justify-content:center;gap:10px;color:var(--dim);text-align:left}
+.devpage .empty svg{width:22px;height:22px;color:var(--dim2);flex:none}
+.devpage .empty b{display:block;color:var(--fg);font-weight:600;font-size:12.5px}
+.devpage .empty span{display:block;color:var(--dim2);font-size:11.5px;margin-top:2px}
+.devpage .empty a{color:var(--acc)}
 
 /* 分页条 */
-.pager{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 15px;border-top:1px solid var(--line2);background:color-mix(in srgb,var(--acc) 10%,var(--bg))}
-.pginfo{font:11.5px var(--mono);color:var(--dim);white-space:nowrap}
-.pginfo b{color:var(--fg);font-weight:600}
-.pg{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
-.pg a,.pg span{display:inline-flex;align-items:center;justify-content:center;min-width:28px;height:27px;padding:0 8px;border:1px solid var(--line);border-radius:6px;background:var(--panel2);color:var(--dim);font:11.5px var(--mono);text-decoration:none;white-space:nowrap}
-.pg a:hover{color:var(--fg);border-color:color-mix(in srgb,var(--acc) 51%,var(--bg));background:color-mix(in srgb,var(--acc) 18%,var(--bg))}
-.pg .on{border-color:color-mix(in srgb,var(--acc) 52%,var(--bg));background:color-mix(in srgb,var(--acc) 25%,var(--bg));color:var(--fg);font-weight:600}
-.pg .off{opacity:.35}
+.devpage .pager{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 14px;border-top:1px solid var(--line2);background:var(--panel)}
+.devpage .pginfo{font-size:11.5px;color:var(--dim);white-space:nowrap}
+.devpage .pginfo b{color:var(--fg);font-weight:600;font-family:var(--mono)}
+.devpage .pg{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.devpage .pg a,.devpage .pg span{display:inline-flex;align-items:center;justify-content:center;min-width:28px;height:27px;padding:0 8px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--dim);font-size:11.5px;text-decoration:none;white-space:nowrap}
+.devpage .pg a:hover{color:var(--acc);border-color:var(--acc);background:#edf5fa}
+.devpage .pg .on{border-color:var(--acc);background:#e2eef4;color:var(--acc);font-weight:600}
+.devpage .pg .off{opacity:.42}
 
-/* 底部：安装包 / 接入鉴权 */
-.rcol{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(360px,100%),1fr));gap:12px;margin-top:12px;align-items:start}
-.rcol .pad{padding:14px 15px}
-.rcol .field label{font:11px var(--mono);color:var(--dim2);letter-spacing:.2px}
-.rcol .ro{font-size:11.5px;color:var(--fg);background:var(--in-bg);border-color:var(--line2)}
-.rcol .ro:focus{border-color:color-mix(in srgb,var(--acc) 59%,var(--bg));box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 16%,transparent)}
-.rcol .hint{margin-top:11px}
-.rcol button.wide{width:100%;padding:7px 10px}
-/* 底部 APK：多版本列表 / 上传表单 / 二维码 / 版本分布 */
-.apkvhd{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;font:600 11.5px var(--mono);color:var(--dim);letter-spacing:.2px;margin:12px 0 7px}
-.apkvhd span{font-weight:400;color:var(--dim2)}
-.apkvers{margin-top:4px}
-.apkvrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 8px;border:1px solid var(--line2);border-radius:8px;background:var(--in-bg);margin-bottom:6px}
-.apkvrow.cur{border-color:color-mix(in srgb,var(--ok) 38%,var(--line))}
-.apkvmain{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;flex:1 1 200px}
-.apkvver{font:600 12.5px var(--mono);color:var(--fg);white-space:nowrap}
-.apkvmeta{font:10.5px var(--mono);color:var(--dim2)}
-.apkvnote{flex:1 1 100%;font-size:11.5px;color:var(--dim);overflow-wrap:anywhere}
-.apkvops{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
-.apkvops form{display:flex;margin:0}
-.apkup{margin-top:12px;padding-top:4px;border-top:1px dashed var(--line2)}
-.rcol .apkup input[type=text]{height:32px;padding:5px 9px;font-size:12px}
-.rcol .apkup input[type=file]{width:100%;font:11.5px var(--mono);color:var(--dim);padding:7px 8px;border:1px dashed var(--line);border-radius:7px;background:var(--in-bg)}
-.rcol .apkup .field{margin-bottom:8px}
-.qrbox{display:flex;gap:14px;flex-wrap:wrap;margin:12px 0 2px}
-.qrfig{margin:0;text-align:center;font:10.5px var(--mono);color:var(--dim2);line-height:1.55}
-.qrfig svg.qr{display:block;width:112px;height:112px;padding:5px;background:#fff;border:1px solid var(--line);border-radius:9px;margin-bottom:5px}
-.vdlist{display:flex;flex-direction:column;gap:6px}
-.vdrow{display:grid;grid-template-columns:minmax(0,1fr) 64px 52px 42px;gap:6px;align-items:center;padding:5px 8px;border:1px solid var(--line2);border-radius:7px;background:var(--in-bg);color:var(--fg);font-size:11.5px;text-decoration:none}
-.vdrow:hover{border-color:color-mix(in srgb,var(--acc) 45%,var(--bg));background:color-mix(in srgb,var(--acc) 10%,var(--bg))}
-.vdv{display:flex;align-items:center;gap:5px;font-family:var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.vdbar{height:5px;border-radius:3px;background:color-mix(in srgb,var(--acc) 18%,var(--bg));overflow:hidden}
-.vdbar i{display:block;height:100%;background:var(--acc)}
-.vdn,.vdp{font:10.5px var(--mono);color:var(--dim);text-align:right;white-space:nowrap}
-.vdfoot{margin-top:9px;font:11px var(--mono);color:var(--dim2);line-height:1.75}
+/* 底部 tab 收纳卡片 */
+.devpage .bt-tabs .bt-tablist{display:flex;align-items:flex-end;gap:4px;padding:9px 14px 0;border-bottom:1px solid var(--line2);overflow-x:auto;max-width:100%;scrollbar-width:thin}
+.devpage .bt-tabs .bt-tab{appearance:none;background:transparent;border:0;border-bottom:2px solid transparent;border-radius:0;padding:7px 13px 9px;font-size:12.5px;color:var(--dim);font-weight:500;white-space:nowrap;flex:none;cursor:pointer}
+.devpage .bt-tabs .bt-tab:hover{background:#f2f7fa;color:var(--fg)}
+.devpage .bt-tabs .bt-tab[aria-selected="true"]{color:var(--acc);font-weight:650;border-bottom-color:var(--acc);background:transparent}
+.devpage .bt-tabs .bt-panel{min-width:0}
+.devpage .bt-tabs .bt-panel[hidden]{display:none}
+.devpage .bt-pad{padding:14px 16px;min-width:0}
+.devpage .dl-grid{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:14px 24px;align-items:start}
+.devpage .dl-grid .dl-left,.devpage .dl-grid .dl-right{min-width:0}
+.devpage .bt-tabs .field label{font-size:11.5px;color:var(--dim);margin-bottom:5px}
+.devpage .bt-tabs .ro{width:100%;font-size:11.5px;color:var(--fg);background:var(--in-bg);border:1px solid var(--line2);border-radius:6px;padding:7px 9px}
+.devpage .bt-tabs .hint{margin-top:9px;color:var(--dim);font-size:11.5px;line-height:1.7;overflow-wrap:anywhere}
+.devpage .bt-tabs .apkup input[type=text]{height:32px;padding:5px 9px;font-size:12px}
+.devpage .bt-tabs .apkup input[type=file]{width:100%;max-width:100%;font-size:11.5px;color:var(--dim);padding:6px 8px;border:1px dashed var(--line);border-radius:7px;background:var(--in-bg)}
+.devpage .apkvhd{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;font-size:11.5px;font-weight:600;color:var(--dim);margin:12px 0 7px}
+.devpage .apkvhd span{font-weight:400;color:var(--dim2)}
+.devpage .apkvers{margin-top:4px}
+.devpage .apkvrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 9px;border:1px solid var(--line2);border-radius:8px;background:var(--in-bg);margin-bottom:6px}
+.devpage .apkvrow.cur{border-color:#b8d8c5;background:#f3faf5}
+.devpage .apkvmain{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;flex:1 1 200px}
+.devpage .apkvver{font:600 12.5px var(--mono);color:var(--fg);white-space:nowrap}
+.devpage .apkvmeta{font:10.5px var(--mono);color:var(--dim2)}
+.devpage .apkvnote{flex:1 1 100%;font-size:11.5px;color:var(--dim);overflow-wrap:anywhere}
+.devpage .apkvops{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.devpage .apkvops form{display:flex;margin:0}
+.devpage .apkup{margin-top:12px;padding-top:4px;border-top:1px dashed var(--line2)}
+.devpage .qrbox{display:flex;gap:14px;flex-wrap:wrap;margin:8px 0 4px}
+.devpage .qrfig{margin:0;text-align:center;font-size:10.5px;color:var(--dim2);line-height:1.55}
+.devpage .qrfig svg.qr{display:block;width:112px;height:112px;padding:5px;background:#fff;border:1px solid var(--line);border-radius:9px;margin-bottom:5px}
+.devpage .vdlist{display:flex;flex-direction:column;gap:6px;max-width:820px}
+.devpage .vdrow{display:grid;grid-template-columns:minmax(0,1fr) minmax(70px,180px) 58px 46px;gap:10px;align-items:center;padding:7px 10px;border:1px solid var(--line2);border-radius:7px;background:var(--in-bg);color:var(--fg);font-size:12px;text-decoration:none}
+.devpage .vdrow:hover{border-color:var(--acc);background:#edf5fa;text-decoration:none}
+.devpage .vdv{display:flex;align-items:center;gap:5px;font-family:var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.devpage .vdbar{height:6px;border-radius:3px;background:#dce7ee;overflow:hidden}
+.devpage .vdbar i{display:block;height:100%;background:var(--acc)}
+.devpage .vdn,.devpage .vdp{font:11px var(--mono);color:var(--dim);text-align:right;white-space:nowrap}
+.devpage .vdfoot{margin-top:10px;font-size:11.5px;color:var(--dim);line-height:1.75}
+
+@media (max-width:900px){
+  .devpage .dl-grid{grid-template-columns:minmax(0,1fr)}
+  .devpage .card>h2 .r{margin-left:0;flex-basis:100%}
+  .devpage .auto-links{margin-left:0}
+}
 @media (max-width:640px){
-  .devpage{padding-left:12px;padding-right:12px}
-  /* 窄屏取消操作列 sticky，避免 168px 的固定操作列占掉大半屏 */
-  .data-tbl th.ops,.data-tbl td.ops{position:static;box-shadow:none}
+  .devpage{padding-left:10px;padding-right:10px;overflow-x:clip}
+  .devpage .card,.devpage .pend-fold{border-radius:10px}
+  .devpage .card>h2{padding:10px 12px;font-size:13px}
+  .devpage .pend-fold>summary{gap:7px;padding:9px 12px}
+  .devpage .pend-fold>summary .pdesc{flex:1 1 100%;order:3}
+  .devpage .pend-fold>summary .ptoggle{margin-left:auto}
+  .devpage .filters{padding:9px 10px;gap:7px}
+  .devpage .searchbox{flex:1 1 100%;max-width:none;min-width:0;width:100%}
+  .devpage .filters label{min-width:0;flex:1 1 auto}
+  .devpage .filters select{min-width:0;max-width:100%;flex:1 1 auto}
+  .devpage .bulkbar,.devpage .bulkbar form{gap:6px;padding-left:10px;padding-right:10px}
+  .devpage .bulkbar form{padding:0}
+  .devpage .bulkbar select{min-width:0;flex:1 1 150px;max-width:100%}
+  .devpage .bulkbar input[type=text]{min-width:0;flex:1 1 130px;max-width:100%}
+  .devpage .bulkbar input#bulk-pos{flex:0 1 88px;width:88px}
+  .devpage .bulkbar .bhint{margin-left:0;flex:1 1 100%;white-space:normal}
+  .devpage .fbar{padding:8px 10px}
+  .devpage .opsrow button.mini{min-height:36px;padding:6px 10px}
+  /* 窄屏取消操作列 sticky，宽表只在 .tscroll 内横滚 */
+  .devpage .data-tbl th.ops,.devpage .data-tbl td.ops{position:static;right:auto;box-shadow:none}
+  .devpage .bt-tabs .bt-tablist{padding:7px 8px 0;gap:2px}
+  .devpage .bt-tabs .bt-tab{padding:7px 10px 8px;font-size:12px}
+  .devpage .bt-pad{padding:11px 12px}
+  .devpage .vdrow{grid-template-columns:minmax(0,1fr) 50px 40px;gap:6px}
+  .devpage .vdrow .vdbar{display:none}
 }
 </style></head><body>
 <header><h1>设备与认证</h1>
@@ -216,23 +290,9 @@ a.fchip.clr:hover{border-color:transparent;background:transparent;color:var(--ac
 <div class="tabs">{{NAV}}</div>
 <main class="devpage">
 {{BANNER}}
-<div class="hint" style="margin:0 0 10px">AI / MCP 按显式映射填写 ADB 序列号：<a href="/mcp">查看接入说明 →</a></div>
-
-<section class="card" id="pending" aria-labelledby="h-pending">
-<h2 id="h-pending"><span class="sec-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 13l2.5-7.5A2 2 0 0 1 7.4 4h9.2a2 2 0 0 1 1.9 1.5L21 13v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/><path d="M3 13h5l1.5 2.5h5L16 13h5"/></svg></span>待认证<span class="cnt warn">{{STAT_PEND}}</span><span class="r">已吊销的设备会回到这里：需设备重新注册后再批准，或直接拒绝 / 删除</span></h2>
-{{BATCHBAR}}
-<div class="batchnote">批量批准可选统一归入分组（不选 = 保持各设备原分组），不批准「已吊销」设备（需设备重新注册后再批准）；ADB 序列号 / 备注请逐台点「批准」保存。</div>
-<div class="tscroll pend" tabindex="0" role="region" aria-label="待认证设备表格，可横向滚动">
-<table class="data-tbl pend-tbl">
-<caption class="sr">待认证设备</caption>
-<colgroup><col style="width:34px"><col style="width:190px"><col style="width:140px"><col style="width:140px"><col style="width:180px"><col style="width:160px"><col style="width:128px"><col style="width:92px"><col style="width:152px"></colgroup>
-<thead><tr><th class="ck" scope="col"><span class="sr">选择</span></th><th class="c-dev" scope="col">APK 设备号</th><th scope="col">ADB 序列号</th><th scope="col">分组</th><th scope="col">备注</th><th scope="col">机型 / 系统</th><th scope="col">来源 IP</th><th class="num" scope="col">最近请求</th><th class="ops" scope="col">操作</th></tr></thead>
-<tbody>{{PENDING}}</tbody>
-</table></div>
-</section>
 
 <section class="card" id="active" aria-labelledby="h-active">
-<h2 id="h-active"><span class="sec-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/></svg></span>已认证设备<span class="cnt ok">{{STAT_ACTIVE}}</span><span class="r">改完点「保存」· 点表头排序 · 吊销 = 清空令牌并退回待认证 · 删除 = 永久删记录/覆盖/历史</span></h2>
+<h2 id="h-active"><span class="sec-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/></svg></span>已认证设备<span class="cnt ok">{{STAT_ACTIVE}}</span><span class="r">改完自动保存，也可点「保存」 · 离线行显示最后上报值（灰色） · <a href="/mcp">MCP 接入说明 →</a></span></h2>
 <form method="get" action="/devices" class="filters" role="search" aria-label="筛选已认证设备">
 <input type="hidden" name="sort" value="{{SORT}}">
 <input type="hidden" name="dir" value="{{DIR}}">
@@ -243,45 +303,153 @@ a.fchip.clr:hover{border-color:transparent;background:transparent;color:var(--ac
 </div>
 <label>分组<select name="fgroup">{{FGROUP_OPTS}}</select></label>
 <label>状态<select name="st">{{ST_OPTS}}</select></label>
-<label>APK<select name="fver">{{FVER_OPTS}}</select></label>
+<label>APK<select name="fver" aria-label="按 APK 版本筛选">{{FVER_OPTS}}</select></label>
 <label>告警<select name="alert" aria-label="按告警筛选">{{ALERT_OPTS}}</select></label>
 <label>配置<select name="fcfg">{{FCFG_OPTS}}</select></label>
-<button class="btn primary">筛选</button>
+<label>方案<select name="ftpl">{{FTPL_OPTS}}</select></label>
+<button class="btn primary" type="submit">筛选</button>
 <a class="btnlink" href="/devices">重置</a>
 <a class="btnlink" href="{{CSV_URL}}" title="按当前筛选与排序导出全部匹配设备（最多 5000 条）">导出 CSV</a>
 </form>
 <div id="devres">{{RESULTS}}</div>
 </section>
 
-<div class="rcol">
-<section class="card" aria-labelledby="h-dl">
-<h2 id="h-dl"><span class="sec-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 4v10"/><path d="M8 10.5l4 4 4-4"/><path d="M5 18.5h14"/></svg></span>安装包下载<span class="r">push.apk</span></h2>
-<div class="pad">
+<details class="pend-fold" id="pending"{{PEND_OPEN}}>
+<summary><span class="ptitle">待认证<span class="cnt warn">{{STAT_PEND}}</span><span>台</span></span><span class="pdesc">新设备装好 APK 注册后会出现在这里（已吊销退回的设备也在这里）</span><span class="ptoggle">展开 / 收起</span></summary>
+<div class="pend-body">
+{{BATCHBAR}}
+<div class="batchnote">批量批准可选统一归入分组（不选 = 保持各设备原分组），不批准「已吊销」设备（需设备重新注册后再批准）；ADB 序列号 / 备注请逐台点「批准」保存。</div>
+<div class="tscroll pend" tabindex="0" role="region" aria-label="待认证设备表格，可横向滚动">
+<table class="data-tbl pend-tbl">
+<caption class="sr">待认证设备</caption>
+<colgroup><col style="width:34px"><col style="width:190px"><col style="width:140px"><col style="width:140px"><col style="width:180px"><col style="width:160px"><col style="width:128px"><col style="width:92px"><col style="width:152px"></colgroup>
+<thead><tr><th class="ck" scope="col"><span class="sr">选择</span></th><th class="c-dev" scope="col">APK 设备号</th><th scope="col">ADB 序列号</th><th scope="col">分组</th><th scope="col">备注</th><th scope="col">机型 / 系统</th><th scope="col">来源 IP</th><th class="num" scope="col">最近请求</th><th class="ops" scope="col">操作</th></tr></thead>
+<tbody>{{PENDING}}</tbody>
+</table></div>
+</div>
+</details>
+
+<section class="card bt-tabs" aria-label="安装包、版本分布与接入鉴权">
+<div class="bt-tablist" role="tablist" aria-label="设备接入信息">
+<button type="button" class="bt-tab" role="tab" id="bt-tab-apk" aria-selected="true" aria-controls="bt-panel-apk" data-bt-tab="apk">安装包与版本</button>
+<button type="button" class="bt-tab" role="tab" id="bt-tab-dist" aria-selected="false" aria-controls="bt-panel-dist" data-bt-tab="dist" tabindex="-1">APK 版本分布</button>
+<button type="button" class="bt-tab" role="tab" id="bt-tab-auth" aria-selected="false" aria-controls="bt-panel-auth" data-bt-tab="auth" tabindex="-1">接入鉴权</button>
+</div>
+<div class="bt-panel" role="tabpanel" id="bt-panel-apk" aria-labelledby="bt-tab-apk" data-bt-panel="apk">
+<div class="bt-pad dl-grid">
+<div class="dl-left">
 <div class="field"><label for="dl-url">下载地址（手机浏览器打开即下载）</label><input id="dl-url" class="ro" type="text" value="{{DLURL}}" readonly></div>
 <div class="field"><label for="dl-key">下载码</label><input id="dl-key" class="ro" type="text" value="{{DLKEY}}" readonly></div>
 {{DLROTATE}}
 <div class="hint" id="dlinfo">{{DLINFO}}</div>
 {{APKQR}}
+</div>
+<div class="dl-right">
 {{APKUP}}
 {{APKVERS}}
 <div class="hint">链接已带下载码，可直接发到任意一台设备去装；更换下载码后旧链接立即失效。<br>装完打开 App 会自动注册，然后到「待认证」里批准并选好分组，即开始上报。</div>
 </div>
-</section>
-<section class="card" aria-labelledby="h-apkdist">
-<h2 id="h-apkdist"><span class="sec-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 19V5"/><path d="M4 19h16"/><path d="M8 16v-5"/><path d="M12.5 16V8"/><path d="M17 16v-3"/></svg></span>APK 版本分布<span class="r">已认证设备 · 按 app_ver</span></h2>
-<div class="pad">{{APKDIST}}</div>
-</section>
-<section class="card" aria-labelledby="h-auth">
-<h2 id="h-auth"><span class="sec-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="7.5" cy="15.5" r="3.5"/><path d="M10 13L20 3"/><path d="M16 7l3 3"/><path d="M13 10l2 2"/></svg></span>接入鉴权</h2>
-<div class="pad">
+</div>
+</div>
+<div class="bt-panel" role="tabpanel" id="bt-panel-dist" aria-labelledby="bt-tab-dist" data-bt-panel="dist" hidden>
+<div class="bt-pad">{{APKDIST}}</div>
+</div>
+<div class="bt-panel" role="tabpanel" id="bt-panel-auth" aria-labelledby="bt-tab-auth" data-bt-panel="auth" hidden>
+<div class="bt-pad">
 <div class="field"><label for="reg-key">注册密钥（APK 注册时用 X-Register-Key）</label><input id="reg-key" class="ro" type="text" value="{{REGKEY}}" readonly></div>
 {{REGKEY_ROT}}
 <div class="hint">· 换密钥后旧密钥立即失效，已认证设备不受影响。<br>
 · 新设备注册后停在「待认证」，批准并指定分组后才开始上报数据。<br>
 · 上报表头 Authorization: Bearer &lt;设备令牌&gt;，上报间隔默认 600 秒。</div>
 </div>
-</section>
 </div>
+</section>
 </main>
 <script src="/static/app.js" defer></script>
+<script>
+(function () {
+  'use strict';
+
+  function rowChecks() {
+    return document.querySelectorAll('#devres .data-tbl tbody input[name="ids"][form="bulkf"]');
+  }
+
+  function syncCkAll() {
+    var all = document.getElementById('dev-ck-all');
+    if (!all) return;
+    var rows = rowChecks();
+    var n = 0;
+    for (var i = 0; i < rows.length; i++) if (rows[i].checked) n++;
+    all.checked = rows.length > 0 && n === rows.length;
+    all.indeterminate = n > 0 && n < rows.length;
+  }
+
+  document.addEventListener('change', function (e) {
+    var t = e.target;
+    if (!t) return;
+    if (t.id === 'dev-ck-all') {
+      var rows = rowChecks();
+      for (var i = 0; i < rows.length; i++) rows[i].checked = t.checked;
+      t.indeterminate = false;
+      return;
+    }
+    if (t.matches && t.matches('#devres .data-tbl tbody input[name="ids"][form="bulkf"]')) {
+      syncCkAll();
+    }
+  });
+
+  document.addEventListener('click', function (e) {
+    var el = e.target && e.target.closest ? e.target : null;
+    if (!el || !el.closest) return;
+    if (el.closest('#devres a[href], #devres button, .filters button, .filters a[href]')) {
+      setTimeout(syncCkAll, 0);
+      setTimeout(syncCkAll, 400);
+    }
+  });
+
+  function initObserver() {
+    var res = document.getElementById('devres');
+    if (res && window.MutationObserver) {
+      var mo = new MutationObserver(function () { syncCkAll(); });
+      mo.observe(res, { childList: true, subtree: true });
+    }
+    syncCkAll();
+  }
+
+  var tabsRoot = document.querySelector('.devpage .bt-tabs');
+  if (tabsRoot) {
+    var tabs = tabsRoot.querySelectorAll('[role="tab"]');
+    var panels = tabsRoot.querySelectorAll('[role="tabpanel"]');
+    function activateTab(tab) {
+      var key = tab.getAttribute('data-bt-tab');
+      for (var i = 0; i < tabs.length; i++) {
+        var on = tabs[i] === tab;
+        tabs[i].setAttribute('aria-selected', on ? 'true' : 'false');
+        tabs[i].tabIndex = on ? 0 : -1;
+      }
+      for (var j = 0; j < panels.length; j++) {
+        panels[j].hidden = panels[j].getAttribute('data-bt-panel') !== key;
+      }
+    }
+    for (var k = 0; k < tabs.length; k++) {
+      tabs[k].addEventListener('click', function () { activateTab(this); });
+      tabs[k].addEventListener('keydown', function (e) {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        var idx = -1;
+        for (var m = 0; m < tabs.length; m++) if (tabs[m] === this) idx = m;
+        var next = (idx + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+        e.preventDefault();
+        tabs[next].focus();
+        activateTab(tabs[next]);
+      });
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initObserver);
+  } else {
+    initObserver();
+  }
+})();
+</script>
 </body></html>

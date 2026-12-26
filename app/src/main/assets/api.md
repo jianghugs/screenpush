@@ -77,6 +77,7 @@ curl -X POST http://<手机IP>:8866/api/v1/start -H 'Content-Type: application/j
 - `POST /api/v1/targets` 新增/更新目标
 - `DELETE /api/v1/targets?id=xxx` 删除目标
 - `GET /api/v1/version` 版本信息
+- `POST /api/v1/fleet/sync` 立即异步触发一次集群上报并拉取/应用最新配置（v4.5 起，局域网可调）
 - `GET /doc` 本文档（HTML）
 - `GET /openapi.json` OpenAPI 3.0 描述
 
@@ -110,8 +111,8 @@ curl http://<手机IP>:8866/api/v1/status
   "consentCached": false,
   "consentReusable": false,
   "serviceAlive": true,
-  "version": "4.4",
-  "versionCode": 20,
+  "version": "4.5",
+  "versionCode": 21,
   "port": 8866
 }
 ```
@@ -232,7 +233,7 @@ curl -X DELETE 'http://<手机IP>:8866/api/v1/targets?id=t2'
 只接受 `GET`，其它方法返回 **405** `method_not_allowed`。
 
 ```json
-{"ok": true, "app": "屏幕推流器", "package": "com.dsh.screenpush", "version": "4.4", "versionCode": 20, "apiVersion": "1", "port": 8866, "auth": "none"}
+{"ok": true, "app": "屏幕推流器", "package": "com.dsh.screenpush", "version": "4.5", "versionCode": 21, "apiVersion": "1", "port": 8866, "auth": "none"}
 ```
 
 ---
@@ -254,6 +255,61 @@ curl -X PUT http://127.0.0.1:8866/api/v1/fleet -H 'Content-Type: application/jso
 
 上报器行为：`401`（令牌失效）**不会**自动清令牌重注册（避免服务端把已批准设备降级为 pending），
 状态变为「令牌失效，需重新授权」并退避 1 小时；只有显式 `resetToken` 才清空令牌重新注册。`403` = 已注册但未获 Web 批准，保留令牌等批准（每分钟重试）。
+
+### POST /api/v1/fleet/sync（v4.5 起，局域网可调用）
+
+供 fleet-web 服务端在下发模板 / 配置提交后**主动推送触发**：手机收到请求后立即在后台异步执行一次
+「`POST /api/v1/report` 上报 + 应用响应里的 `config`」（与正常心跳同一套热生效逻辑，不是只发空心跳）。
+
+- **来源限制**：与 `PUT /api/v1/config` 等局域网控制端点一致，**局域网内任何 IP 都可调用**，
+  **不受** `/api/v1/fleet` 写操作的 `127.0.0.1` 回环限制；只读/触发同步，不能改集群地址或密钥。
+- **Origin / CSRF 规则**：沿用全局规则——带 `Origin` 头，或带非 `none` 的 `Sec-Fetch-Site` 头返回 **403** `cross_site_blocked`。
+  Python `urllib` / `requests` / curl 默认不带 `Origin`，正常放行。
+- **Content-Type / body**：body 为空（`Content-Length: 0`）或 `{}` 都接受；只要带非空 body，就必须带
+  `Content-Type: application/json`（不区分大小写，可带 `; charset=utf-8`），否则 **415** `unsupported_media_type`。
+- **异步非阻塞**：HTTP 请求线程只把任务投递到 `FleetReporter` 单线程执行器，**不等待上报网络往返**，立即返回 HTTP 200。
+- **并发合并**：已有同步任务在排队或执行中时，后续请求直接合并复用，不重复拉取。
+- **版本兼容**：仅 **v4.5（versionCode 21）及以上**支持；旧版 APK 无此路由返回 **404** `not_found`，调用方应忽略并回退到正常心跳。
+
+```bash
+curl -X POST http://<手机IP>:8866/api/v1/fleet/sync \
+  -H 'Content-Type: application/json' -d '{}'
+```
+
+Python `urllib`（fleet-web 服务端调用方式，body `{}` 或空 bytes 均可）：
+
+```python
+import urllib.request
+req = urllib.request.Request(
+    "http://<手机IP>:8866/api/v1/fleet/sync",
+    data=b"{}",  # 也可 data=b""（空 body）
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=1.2) as resp:
+    print(resp.status, resp.read().decode("utf-8"))
+```
+
+新投递任务时（HTTP 200）：
+
+```json
+{"code": 0, "ok": true, "queued": true}
+```
+
+已有同步任务在排队/执行中、本次合并复用时（HTTP 200）：
+
+```json
+{"code": 0, "ok": true, "already_running": true}
+```
+
+投递异常时（HTTP 500）：
+
+```json
+{"code": 500, "ok": false, "msg": "异常类名: 原因"}
+```
+
+其它错误码：非 POST 方法返回 **405** `method_not_allowed`；Origin/Sec-Fetch-Site 拦截返回 **403**；
+带 body 但 Content-Type 非 JSON 返回 **415**；请求体超 64KB 返回 **413**；旧版 APK 返回 **404**。
 
 ---
 

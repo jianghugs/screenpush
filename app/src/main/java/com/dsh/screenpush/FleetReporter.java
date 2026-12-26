@@ -24,6 +24,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 集群上报器：注册拿令牌 → 按间隔上报负载 → 收到配置即热生效。
@@ -42,6 +43,8 @@ public class FleetReporter {
     private static long pendingRx = -1, pendingTx = -1;
     /** 下一次允许上报的时间点（毫秒）：成功按 report_sec 调度，失败按类型快速重试 */
     private static volatile long nextTryAt = 0;
+    /** 防并发重入：已有 requestSync 投递的同步任务在排队或执行中时，合并后续触发 */
+    private static final AtomicBoolean syncPending = new AtomicBoolean(false);
 
     public static synchronized void start(Context c) {
         if (ex != null) return;
@@ -65,6 +68,37 @@ public class FleetReporter {
                 try { nextTryAt = 0; tick(app); } catch (Throwable t) { lastErr = brief(t); }
             }
         });
+    }
+
+    /**
+     * 非阻塞投递一次「立即上报 + 拉取并应用最新 config」（复用 tick 的 /api/v1/report + apply 路径）。
+     * 投递到 FleetReporter 单线程执行器，调用方（如 HTTP 线程）不等待网络往返。
+     * 返回 true 表示新投递了任务；返回 false 表示已有同步任务在排队/执行中，本次合并复用。
+     */
+    public static boolean requestSync(Context c) {
+        start(c);
+        final Context app = c.getApplicationContext();
+        final ScheduledExecutorService e = ex;
+        if (e == null) throw new IllegalStateException("FleetReporter executor unavailable");
+        if (!syncPending.compareAndSet(false, true)) return false;
+        try {
+            e.execute(new Runnable() {
+                @Override public void run() {
+                    try {
+                        nextTryAt = 0;
+                        tick(app);
+                    } catch (Throwable t) {
+                        lastErr = brief(t);
+                    } finally {
+                        syncPending.set(false);
+                    }
+                }
+            });
+            return true;
+        } catch (Throwable t) {
+            syncPending.set(false);
+            throw t;
+        }
     }
 
     public static String statusLine(Context c) {

@@ -2,8 +2,8 @@
   "openapi": "3.0.3",
   "info": {
     "title": "屏幕推流器 内置接口",
-    "version": "4.4",
-    "description": "App 内置 HTTP 接口，无鉴权，局域网可直连。可远程启动/停止推流、读写配置与目标。录屏授权 token 需在手机上人工授权一次。v4.4 起：带 Origin 或非顶层导航 Sec-Fetch-Site 的浏览器请求返回 403；POST/PUT 带请求体必须 Content-Type: application/json（否则 415）；请求体上限 64KB（超限 413）；参数非法 400 bad_param；/fleet 远程写仅限本机回环（adb forward）。"
+    "version": "4.5",
+    "description": "App 内置 HTTP 接口，无鉴权，局域网可直连。可远程启动/停止推流、读写配置与目标。录屏授权 token 需在手机上人工授权一次。v4.4 起：带 Origin 或非顶层导航 Sec-Fetch-Site 的浏览器请求返回 403；POST/PUT 带请求体必须 Content-Type: application/json（否则 415）；请求体上限 64KB（超限 413）；参数非法 400 bad_param；/fleet 远程写仅限本机回环（adb forward）。v4.5 起：新增 POST /api/v1/fleet/sync 局域网异步触发集群上报并拉取/应用最新配置。"
   },
   "servers": [
     {
@@ -238,6 +238,104 @@
           },
           "415": {
             "description": "unsupported_media_type"
+          }
+        }
+      }
+    },
+    "/api/v1/fleet/sync": {
+      "post": {
+        "summary": "立即异步触发一次集群上报并拉取/应用最新配置（v4.5 起）",
+        "description": "供 fleet-web 下发模板后主动推送触发。允许局域网非回环来源调用（不受 /api/v1/fleet 写操作的 127.0.0.1 限制），不改集群地址/密钥。复用 FleetReporter 心跳的 /api/v1/report + apply(config) 路径。请求线程不阻塞等待网络往返，投递到后台单线程执行器后立即返回 200；已有同步任务排队/执行中时合并复用。请求头要求：不要带 Origin 或 Sec-Fetch-Site（非 none）头（否则 403 cross_site_blocked）；body 为空或 {} 均接受，带非空 body 时 Content-Type 必须以 application/json 开头（可带 charset，否则 415）。旧版 APK（<4.5）返回 404，调用方应静默回退心跳。",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              },
+              "example": {}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "已接受（异步执行，不保证本次上报网络往返已完成）。queued=true 表示新投递任务；already_running=true 表示已有同步任务在排队或执行中、已合并复用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "example": 0
+                    },
+                    "ok": {
+                      "type": "boolean",
+                      "example": true
+                    },
+                    "queued": {
+                      "type": "boolean",
+                      "description": "新投递了同步任务时为 true"
+                    },
+                    "already_running": {
+                      "type": "boolean",
+                      "description": "已有同步任务在排队/执行中、本次合并复用时为 true"
+                    }
+                  }
+                },
+                "examples": {
+                  "queued": {
+                    "value": {
+                      "code": 0,
+                      "ok": true,
+                      "queued": true
+                    }
+                  },
+                  "alreadyRunning": {
+                    "value": {
+                      "code": 0,
+                      "ok": true,
+                      "already_running": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "cross_site_blocked（带 Origin 或 Sec-Fetch-Site 非 none）"
+          },
+          "405": {
+            "description": "method_not_allowed（仅支持 POST）"
+          },
+          "413": {
+            "description": "payload_too_large（请求体超过 65536 字节）"
+          },
+          "415": {
+            "description": "unsupported_media_type（带非空 body 但 Content-Type 不是 application/json）"
+          },
+          "500": {
+            "description": "投递异常：{\"code\":500,\"ok\":false,\"msg\":\"...\"}",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "example": 500
+                    },
+                    "ok": {
+                      "type": "boolean",
+                      "example": false
+                    },
+                    "msg": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }

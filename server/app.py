@@ -709,12 +709,12 @@ def _heartbeat_tx(did, fields, hb_values, ack_aliases, report_t):
             if update_ack:
                 vals_tail = tuple(vals_tail)
                 n = con.execute(
-                    "UPDATE devices SET " + fields + ", cfg_applied_version=MAX(COALESCE(cfg_applied_version,0),?), "
+                    "UPDATE devices SET " + fields + ", mon_paused=0, cfg_applied_version=MAX(COALESCE(cfg_applied_version,0),?), "
                     "cfg_acked_at=MAX(COALESCE(cfg_acked_at,0),?) WHERE device_id=? AND approved=1 "
                     "AND COALESCE(cfg_version,0)>=?",
                     tuple(hb_values) + (ack, int(report_t), did, ack)).rowcount
             else:
-                n = con.execute("UPDATE devices SET " + fields + " WHERE device_id=? AND approved=1", vals_tail).rowcount
+                n = con.execute("UPDATE devices SET " + fields + ", mon_paused=0 WHERE device_id=? AND approved=1", vals_tail).rowcount
             con.commit()
             return "ok" if (n == 1 and update_ack) else "rejected"
         except Exception:
@@ -1979,7 +1979,7 @@ def _db_raw_connect():
                             client_flag=pymysql.constants.CLIENT.FOUND_ROWS,
                             connect_timeout=10, read_timeout=60, write_timeout=60)
         return _Conn(c, 0)
-    return sqlite3.connect(DB, timeout=15)
+    return sqlite3.connect(DB, timeout=15, check_same_thread=False)
 
 
 class _PoolConn:
@@ -2207,7 +2207,8 @@ _MYSQL_DDL = (
       bitrate_kbps INT, app_ver VARCHAR(64) NOT NULL DEFAULT '', app_ver_code INT NOT NULL DEFAULT 0,
       reconnect TINYINT NULL, adaptive TINYINT NULL, online_win INT NULL,
       cfg_changed_at BIGINT NOT NULL DEFAULT 0,
-      cfg_applied_version INT NOT NULL DEFAULT 0, cfg_acked_at BIGINT NOT NULL DEFAULT 0
+      cfg_applied_version INT NOT NULL DEFAULT 0, cfg_acked_at BIGINT NOT NULL DEFAULT 0,
+      mon_paused TINYINT NOT NULL DEFAULT 0
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci""",
     """CREATE TABLE IF NOT EXISTS settings(
       k VARCHAR(128) PRIMARY KEY, v TEXT
@@ -2315,6 +2316,10 @@ def init_db():
                 # 位置列（2026-12-21 新增）：位置序号，0=未设置
                 con.execute("ALTER TABLE devices ADD COLUMN pos INT NOT NULL DEFAULT 0")
                 con.commit()
+            if not _mysql_has_column(con, "devices", "mon_paused"):
+                # 暂停监控列：暂停离线告警（恢复上报自动清 0）
+                con.execute("ALTER TABLE devices ADD COLUMN mon_paused TINYINT NOT NULL DEFAULT 0")
+                con.commit()
             # settings 默认值 + 初始管理员（与原 SQLite 逻辑一致）
             if not con.execute("SELECT 1 FROM settings WHERE k='register_key'").fetchone():
                 con.execute("INSERT INTO settings(k,v) VALUES(?,?)",
@@ -2404,6 +2409,7 @@ def init_db():
             "ALTER TABLE devices ADD COLUMN cfg_changed_at INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE devices ADD COLUMN cfg_applied_version INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE devices ADD COLUMN cfg_acked_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE devices ADD COLUMN mon_paused INTEGER NOT NULL DEFAULT 0",
         ):
             try:
                 con.execute(ddl)
@@ -2725,6 +2731,79 @@ def _alert_ack_map(tnow=None):
         pass
     return out
 
+_LAN_NETS = tuple(ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+
+def _lan_ipv4_ok(ip):
+    try:
+        a = ipaddress.IPv4Address(str(ip or "").strip())
+    except Exception:
+        return False
+    return any(a in net for net in _LAN_NETS)
+
+def _push_fleet_sync(dids, actor="fleet"):
+    """下发/模板应用提交后：后台守护线程向内网设备的 8866 /api/v1/fleet/sync 主动推送同步通知。
+    立即返回不阻塞请求；仅连 RFC1918 私网地址，单请求超时 1.2s，总预算 ~5s；
+    旧版 APK 返回 404 / 不可达一律静默忽略并回退下次心跳。"""
+    _ids = sorted(set(str(d or "").strip() for d in (dids or []) if str(d or "").strip()))
+    if not _ids:
+        return
+    def _worker():
+        t0 = time.time()
+        ips = set()
+        try:
+            for i in range(0, len(_ids), 300):
+                ch = _ids[i:i + 300]
+                for r in q("SELECT last_ip FROM devices WHERE approved=1 AND device_id IN (%s)" % ",".join("?" * len(ch)), tuple(ch)):
+                    ip = str(r["last_ip"] or "").strip()
+                    if _lan_ipv4_ok(ip):
+                        ips.add(ip)
+        except Exception:
+            pass
+        ok_n, fail_n = 0, 0
+        if ips:
+            import concurrent.futures
+            def _one(ip):
+                if time.time() - t0 > 4.5:
+                    return 0
+                conn = None
+                try:
+                    conn = http.client.HTTPConnection(ip, 8866, timeout=1.2)
+                    conn.request("POST", "/api/v1/fleet/sync", body=b"{}",
+                                 headers={"Content-Type": "application/json", "Accept": "application/json"})
+                    resp = conn.getresponse()
+                    resp.read()
+                    return 1 if resp.status == 200 else 0
+                except Exception:
+                    return 0
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=16)
+            try:
+                futs = [ex.submit(_one, ip) for ip in sorted(ips)]
+                for f in futs:
+                    try:
+                        if f.result(timeout=max(0.05, 5.0 - (time.time() - t0))):
+                            ok_n += 1
+                        else:
+                            fail_n += 1
+                    except Exception:
+                        fail_n += 1
+            finally:
+                ex.shutdown(wait=False)
+        try:
+            print("[fleet-push] targets=%d ok=%d fallback=%d elapsed=%.2fs" % (len(ips), ok_n, fail_n, time.time() - t0), flush=True)
+        except Exception:
+            pass
+    try:
+        threading.Thread(target=_worker, name="fleet-sync-push", daemon=True).start()
+    except Exception:
+        pass
+
+
 def _alert_scan(tnow=None, include_acked=False, group_id=0):
     """总览「需关注」的唯一口径：已认证设备里，在线按各自生效阈值判高负载/过热/低电量；
     离线单列「离线」。include_acked=False 时排除仍处于确认/静默期（alert_ack.until>now）的
@@ -2760,6 +2839,8 @@ def _alert_scan(tnow=None, include_acked=False, group_id=0):
                                 "label": "低电量 <%d%%" % lr["battery_stop"],
                                 "tip": "电量 %s%% < 生效阈值 %d%%（%s）" % (r["battery"], lr["battery_stop"], lr["src_battery_stop"])})
         else:
+            if "mon_paused" in r.keys() and int(r["mon_paused"] or 0):
+                continue  # 已暂停监控的离线设备不进需关注 / 不推 Webhook（恢复上报自动恢复）
             reasons.append({"kind": "offline", "severity": "off", "value": None, "threshold": None,
                             "label": "离线", "tip": "近 2×上报间隔（默认 30 分钟）无心跳"})
         if not reasons:
@@ -3447,6 +3528,26 @@ USERMENU = ('<div class="umenu"><span class="un"><b>%s</b></span><span>%s</span>
 # 全局脚本 /static/app.js（templates/app.js）：未保存保护 / 设备行自动保存 / 草稿 / 设备页筛选 AJAX。
 # 页面不再有内联 <script>，CSP 用 script-src 'self' 放行同源外部脚本。
 _CSP_SCRIPT_SRC = "script-src 'self'"
+_INLINE_SCRIPT_RE = re.compile(r"<script\b([^>]*)>(.*?)</script\s*>", re.I | re.S)
+
+
+def _inline_script_csp_src(body):
+    """为页面内非 src 的可执行 <script> 块计算 CSP sha256 白名单（application/json 等数据块跳过）。"""
+    hashes = []
+    if not isinstance(body, str) or "<script" not in body.lower():
+        return ""
+    for attrs, content in _INLINE_SCRIPT_RE.findall(body):
+        al = attrs.lower()
+        if "src=" in al:
+            continue
+        mt = re.search(r"\btype\s*=\s*(['\"]?)([a-z0-9/+.-]+)\1", al)
+        if mt and mt.group(2) not in ("text/javascript", "application/javascript", "module"):
+            continue
+        h = base64.b64encode(hashlib.sha256(content.encode("utf-8")).digest()).decode("ascii")
+        tok = "'sha256-%s'" % h
+        if tok not in hashes:
+            hashes.append(tok)
+    return (" " + " ".join(hashes)) if hashes else ""
 
 
 class H(BaseHTTPRequestHandler):
@@ -3523,9 +3624,10 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Robots-Tag", "noindex, nofollow")
         self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        _csp_ss = (_CSP_SCRIPT_SRC + _inline_script_csp_src(body)) if (isinstance(body, str) and ctype.startswith("text/html")) else _CSP_SCRIPT_SRC
         self.send_header("Content-Security-Policy",
                          "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-                         + _CSP_SCRIPT_SRC + "; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+                         + _csp_ss + "; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         for k, v in extra:
             self.send_header(k, v)
         if self.command == "POST" and urlparse(self.path or "").path.rstrip("/") == "/login":
@@ -5122,6 +5224,8 @@ class H(BaseHTTPRequestHandler):
             return self.do_alert_webhook_test(form, u)
         if p == "/alerts/ack":
             return self.do_alerts_ack(form, u)
+        if p == "/alerts/monpause":
+            return self.do_alerts_monpause(form, u)
         if p == "/dispatch/apply":
             return self.do_dispatch_apply(form, u)
         if p in ("/groups/save", "/groups/delete", "/groups/apply", "/groups/move"):
@@ -6741,7 +6845,12 @@ class H(BaseHTTPRequestHandler):
         _lab_tmp = ("<35°C", "35–40°C", "40–45°C", "≥45°C")
         dist_cpu = _dist("CPU", "cpu", _edge_pct, _lab_pct, _cls4)
         dist_mem = _dist("内存", "mem", _edge_pct, _lab_pct, _cls4)
-        dist_tmp = _dist("温度", "temp", _edge_tmp, _lab_tmp, _cls4)
+        _tvals_all = [r["temp"] for r in devs if r["temp"] is not None]
+        if _tvals_all and max(_tvals_all) < 40:
+            dist_tmp = ('<div class="dist dist-calm"><div class="dist-h"><b>温度</b><span>最高 %d°C</span></div>'
+                        '<p class="dist-ok">✓ 当前设备温度均低于 40°C，无偏高或过热设备</p></div>' % int(max(_tvals_all)))
+        else:
+            dist_tmp = _dist("温度", "temp", _edge_tmp, _lab_tmp, _cls4)
 
         off_n = scope_total - scope_on
         on_ratio = (scope_on * 100.0 / scope_total) if scope_total else 0.0
@@ -6949,9 +7058,16 @@ class H(BaseHTTPRequestHandler):
             grate = (n_on * 100.0 / n) if n else 0.0
             r_cls = ("ok" if grate >= 90 else ("warn" if grate >= 60 else "bad")) if n else ""
             gname_ = _esc(g["name"])
+            _gtpl_tmap = getattr(self, '_dash_tmap_cache', None)
+            if _gtpl_tmap is None:
+                _gtpl_tmap = {int(t['id']): str(t['name'] or '') for t in self.template_list()}
+                self._dash_tmap_cache = _gtpl_tmap
+            _plan_nm = _gtpl_tmap.get(int(g['template_id'] or 0), '')
+            _plan_txt = '默认方案：%s' % (_plan_nm if _plan_nm else '全局默认（未绑定方案）')
             return ('<a class="gcard%s" href="%s" title="切换到 %s">'
                     '<div class="gc-h"><b title="%s">%s</b><span class="gc-n">%d 台</span></div>'
                     '<div class="gc-track"><i class="%s" style="width:%.1f%%"></i></div>'
+                    '<div class="gc-plan">%s</div>'
                     '<div class="gc-kv"><span>在线</span><b>%d / %d</b><em>%s</em></div>'
                     '<div class="gc-cells">'
                     '<div class="gc-cell"><span>平均 CPU</span><b class="%s">%s</b></div>'
@@ -6959,7 +7075,7 @@ class H(BaseHTTPRequestHandler):
                     '<div class="gc-cell"><span>最高温</span><b class="%s">%s</b></div>'
                     '</div></a>'
                     % (" on" if gid == g["id"] else "", _esc(_url(g=g["id"])), gname_,
-                       gname_, gname_, n, r_cls, grate, n_on, n,
+                       gname_, gname_, n, r_cls, grate, _esc(_plan_txt), n_on, n,
                        ("%d%%" % int(round(grate))) if n else "—",
                        _cls_pct(a_cpu), ("—" if a_cpu is None else "%d%%" % int(round(a_cpu))),
                        _cls_tmp(a_tmp), ("—" if a_tmp is None else "%d°C" % int(round(a_tmp))),
@@ -6980,7 +7096,14 @@ class H(BaseHTTPRequestHandler):
         n_acked = _scan["acked_count"]
         watch_total = len(watch)
         _can_approve = "approve" in PERM.get(u["role"], set())
-        watch_shown = watch[:ALERT_WATCH_ALL_MAX] if watch_all else watch[:10]
+        def _is_stale_w(it):
+            if it['online']:
+                return False
+            ls = int(it.get('last_seen') or 0)
+            return (not ls) or (ls <= tnow - 86400)
+        recent_watch = [it for it in watch if not _is_stale_w(it)]
+        stale_watch = [it for it in watch if _is_stale_w(it)]
+        watch_shown = recent_watch[:ALERT_WATCH_ALL_MAX] if watch_all else recent_watch[:10]
         n_sev = sum(1 for it in watch if any(x["severity"] == "bad" for x in it["reasons"]))
         n_live_iss = sum(1 for it in watch if it["online"])
         n_rem = n_live_iss - n_sev
@@ -7121,56 +7244,122 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             _hist_txt = ""
 
+        # 近24h新离线 / 实时告警（WATCH_RECENT，同时兼容 WATCH_LIST）
+        _ok_ico = ('<span class="wt-ck" aria-hidden="true">'
+                   '<svg viewBox="0 0 24 24" width="22" height="22"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.6"></circle>'
+                   '<path d="M7.5 12.4l3.1 3.1 6-6.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path></svg></span>')
         watch_sum = ""
         if not devs:
             watch_html = ('<div class="empty-box"><b>当前范围内还没有已认证设备</b>'
                           '<span>设备完成认证后会出现在这里，告警与离线情况将自动汇总。</span></div>')
             watch_info = "0 条"
-        elif not watch:
-            if n_acked:
-                watch_html = ('<div class="wt-ok"><span class="wt-ck" aria-hidden="true">'
-                              '<svg viewBox="0 0 24 24" width="22" height="22"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.6"></circle>'
-                              '<path d="M7.5 12.4l3.1 3.1 6-6.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path></svg></span>'
-                              '<div><b>当前没有未处理的告警</b><span>另有 %d 条告警已确认 / 静默中，到期后自动恢复。</span></div></div>'
-                              % n_acked)
-                watch_info = "无未处理告警 · 已静默 %d 条" % n_acked
-            else:
-                watch_html = ('<div class="wt-ok"><span class="wt-ck" aria-hidden="true">'
-                              '<svg viewBox="0 0 24 24" width="22" height="22"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.6"></circle>'
-                              '<path d="M7.5 12.4l3.1 3.1 6-6.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path></svg></span>'
-                              '<div><b>当前范围内一切正常</b><span>没有超过设备生效阈值的高负载、过热、低电量或离线设备。</span></div></div>')
-                watch_info = "无告警"
+        elif not recent_watch:
+            watch_html = ('<div class="wt-ok">%s<div><b>近 24 小时暂无新离线或实时负载告警</b>'
+                          '<span>%s</span></div></div>'
+                          % (_ok_ico, ('离线超 24 小时的设备见下方胶囊列表。' if stale_watch else
+                                        ('另有 %d 条告警已确认 / 静默中，到期后自动恢复。' % n_acked if n_acked else '没有超过设备生效阈值的高负载、过热、低电量或离线设备。'))))
+            watch_info = "近24h无未处理告警"
             if _acked_block:
                 watch_html += _acked_block
         else:
             watch_html = "".join(wrows)
-            if watch_total > len(watch_shown):
-                _range_ = ("&amp;g=%d" % gid if gid else "") + ("&amp;auto=%d" % auto if auto else "")
-                _more_link = '<a href="/?watch=all%s#watch-all">查看其余 %d 条 →</a>' % (_range_, watch_total - len(watch_shown))
+            if len(recent_watch) > len(watch_shown):
+                _more_link = '<a href="%s#alerts">查看其余 %d 条 →</a>' % (
+                    html.escape(_url(watch='all')), len(recent_watch) - len(watch_shown))
                 if watch_all:
                     watch_html += ('<div class="wt-more" id="watch-all">共 %d 条，已显示前 %d 条（上限 %d）%s</div>'
-                                   % (watch_total, len(watch_shown), ALERT_WATCH_ALL_MAX,
-                                      ("，其余 %d 条未逐条列出" % (watch_total - len(watch_shown)) if watch_total > len(watch_shown) else "。")
-                                      + '<a href="/?%s#alerts">返回前 10 条</a>' % html.escape(urlencode(
-                                          [(k, v) for k, v in (("g", gid), ("auto", auto)) if v]))))
+                                   % (len(recent_watch), len(watch_shown), ALERT_WATCH_ALL_MAX,
+                                      ("，其余 %d 条未逐条列出" % (len(recent_watch) - len(watch_shown)) if len(recent_watch) > len(watch_shown) else "。")
+                                      + '<a href="%s#alerts">返回前 10 条</a>' % html.escape(_url(watch=''))))
                 else:
-                    watch_html += ('<div class="wt-more">共 %d 条，仅显示前 10 条 <span class="sep">·</span> %s</div>' % (watch_total, _more_link))
+                    watch_html += ('<div class="wt-more">共 %d 条，仅显示前 10 条 <span class="sep">·</span> %s</div>' % (len(recent_watch), _more_link))
             elif watch_all:
-                watch_html += '<div class="wt-more" id="watch-all">已显示全部 %d 条 · <a href="/?%s#alerts">返回前 10 条</a></div>' % (
-                    watch_total, html.escape(urlencode([(k, v) for k, v in (("g", gid), ("auto", auto)) if v])))
+                watch_html += '<div class="wt-more" id="watch-all">已显示全部 %d 条 · <a href="%s#alerts">返回前 10 条</a></div>' % (
+                    len(recent_watch), html.escape(_url(watch='')))
             if _acked_block:
                 watch_html += _acked_block
+            watch_info = "按设备生效阈值判定 · 与告警推送同源"
+            watch_info += _hist_txt
+        if watch:
             watch_sum = ('<div class="watch-sum">'
-                         '<span class="ws"><b>%d</b> 条</span>' % watch_total
+                         '<span class="ws"><b>%d</b> 条未处理</span>' % watch_total
                          + '<span class="ws bad%s"><i></i>严重 <b>%d</b></span>' % (" zero" if not n_sev else "", n_sev)
                          + '<span class="ws warn%s"><i></i>提醒 <b>%d</b></span>' % (" zero" if not n_rem else "", n_rem)
                          + '<span class="ws%s"><i></i>离线 <b>%d</b></span>' % (" zero" if not n_off else "", n_off)
                          + (('<span class="ws">已静默 <b>%d</b></span>' % n_acked) if n_acked else "")
                          + '</div>')
-            watch_info = "按设备生效阈值判定 · 与告警推送同源"
-            if watch_all:
-                watch_info += " · 全部告警视图 · 最多 %d 条" % ALERT_WATCH_ALL_MAX
-            watch_info += _hist_txt
+
+        # 离线超 24h：紧凑胶囊列表（静默 1h/24h + 暂停监控）
+        _sp_items = []
+        for _it in stale_watch[:ALERT_WATCH_ALL_MAX]:
+            _sr = _it['row']
+            _sdid = _txt(_sr, 'device_id')
+            _snm = (_sr['name'] or '').strip()
+            _sls = int(_sr['last_seen'] or 0)
+            _soff = max(0, tnow - _sls) if _sls else 0
+            _sdur = ('离线 %d 天' % (_soff // 86400)) if _soff >= 86400 else (('从未上报') if not _sls else ('离线 %d 小时' % (_soff // 3600)))
+            _shref = '/device?id=' + quote(_sdid, safe='')
+            _sname = ('<a class="wt-sp-nm" href="%s" title="%s">%s</a>' % (_esc(_shref), _esc(_sdid), _esc(_snm))) if _snm else ('<a class="wt-sp-nm mono" href="%s" title="%s">%s</a>' % (_esc(_shref), _esc(_sdid), _esc(_sdid)))
+            _sgp = _esc(_sr['gname']) if _sr['gname'] else '未分组'
+            _sage = _esc(_age(_sls)) if _sls else '从未上报'
+            _sops = ''
+            if _can_approve:
+                _mute_f = ('<form class="wt-ackf" method="post" action="/alerts/ack">'
+                           '<input type="hidden" name="csrf" value="%s"><input type="hidden" name="device_id" value="%s">'
+                           '<input type="hidden" name="kinds" value="offline"><input type="hidden" name="back" value="%s">'
+                           '<button class="mini" type="submit" name="mode" value="1h" title="静默 24h 内继续告警：先静默 1 小时">静默 1h</button>'
+                           '<button class="mini" type="submit" name="mode" value="24h" title="静默 24 小时">静默 24h</button></form>'
+                           % (_ack_csrf, _esc(_sdid), _ack_back))
+                _pause_f = ('<form class="wt-ackf mp-f" method="post" action="/alerts/monpause">'
+                            '<input type="hidden" name="csrf" value="%s"><input type="hidden" name="device_id" value="%s">'
+                            '<input type="hidden" name="mode" value="pause"><input type="hidden" name="back" value="%s">'
+                            '<button class="mini mp-btn" type="submit" title="暂停离线告警：不再出现在需关注与推送中，设备恢复上报自动恢复">暂停监控</button></form>'
+                            % (_ack_csrf, _esc(_sdid), _ack_back))
+                _sops = '<div class="wt-sp-ops">%s%s</div>' % (_mute_f, _pause_f)
+            _sp_items.append('<div class="wt-spill" data-did="%s">'
+                             '<div class="wt-sp-top">%s<span class="pill off">%s</span></div>'
+                             '<div class="wt-sp-sub">%s · 最后上报 %s</div>%s</div>'
+                             % (_esc(_sdid), _sname, _esc(_sdur), _sgp, _sage, _sops))
+        stale_html = ('<div class="wt-stale-list">%s</div>' % ''.join(_sp_items)) if _sp_items else \
+            '<div class="wt-sp-empty dim">当前没有离线超过 24 小时的设备</div>'
+
+        # 已暂停监控设备提示条（可一键全部恢复 / 展开单台恢复）
+        _paused_rows = []
+        try:
+            for _pr in q('SELECT d.device_id, d.name, d.approved, d.last_seen, d.online_win, d.group_id FROM devices d '
+                         'WHERE d.approved=1 AND COALESCE(d.mon_paused,0)=1 ORDER BY d.device_id'):
+                if gid and int(_pr['group_id'] or 0) != gid:
+                    continue
+                if not _live(_pr):
+                    _paused_rows.append(_pr)
+        except Exception:
+            _paused_rows = []
+        mon_paused_bar = ""
+        if _paused_rows:
+            _mp_detail = ''
+            if _can_approve:
+                _mp_rows_html = []
+                for _pr in _paused_rows[:80]:
+                    _pnm = (_pr['name'] or '').strip() or _pr['device_id']
+                    _mp_rows_html.append(
+                        '<div class="mp-row"><span class="mp-nm">%s</span><span class="dim">%s</span>'
+                        '<form class="wt-ackf" method="post" action="/alerts/monpause">'
+                        '<input type="hidden" name="csrf" value="%s"><input type="hidden" name="device_id" value="%s">'
+                        '<input type="hidden" name="mode" value="resume"><input type="hidden" name="back" value="%s">'
+                        '<button class="mini" type="submit">恢复</button></form></div>'
+                        % (_esc(_pnm), _esc(_pr['device_id']), _ack_csrf, _esc(_pr['device_id']), _ack_back))
+                _mp_detail = ('<details class="mp-list"><summary>查看暂停明细 / 单台恢复（%d）</summary>%s</details>'
+                              % (len(_paused_rows), ''.join(_mp_rows_html)))
+            _mp_resume_all = ''
+            if _can_approve:
+                _mp_resume_all = ('<form class="wt-ackf mp-all-f" method="post" action="/alerts/monpause">'
+                                  '<input type="hidden" name="csrf" value="%s"><input type="hidden" name="mode" value="resume_all">'
+                                  '<input type="hidden" name="gid" value="%d"><input type="hidden" name="back" value="%s">'
+                                  '<button class="mini" type="submit">全部恢复监控</button></form>'
+                                  % (_ack_csrf, gid, _ack_back))
+            mon_paused_bar = ('<div class="mon-paused-bar" role="status">'
+                              '<span class="mp-tip">已暂停监控 <b>%d</b> 台（设备恢复上报会自动恢复告警监控）</span>%s%s</div>'
+                              % (len(_paused_rows), _mp_resume_all, _mp_detail))
 
         if not devs:
             state_badge = '<span class="pg-state none"><i></i>等待设备上报</span>'
@@ -7298,6 +7487,9 @@ class H(BaseHTTPRequestHandler):
             "GROUP_CARDS": group_cards, "GROUP_NOTE": group_note,
             "WATCH_TITLE": ("全部告警（仅已认证设备）" if watch_all else "需关注（仅已认证设备）"),
             "WATCH_INFO": watch_info, "WATCH_SUM": watch_sum, "WATCH_LIST": watch_html,
+            "WATCH_RECENT": watch_html, "WATCH_RECENT_COUNT": str(len(recent_watch)),
+            "WATCH_STALE": stale_html, "WATCH_STALE_COUNT": str(len(stale_watch)),
+            "MON_PAUSED_COUNT": str(len(_paused_rows)), "MON_PAUSED_BAR": mon_paused_bar,
             "UNDO_BAR": undo_bar,
             "ALERT_WEBHOOK_BOX": alert_webhook_box,
             "G_CHIPS": "".join(chips),
@@ -7327,6 +7519,57 @@ class H(BaseHTTPRequestHandler):
         _gids = {int(g["id"]) for g in glist}
         if fgroup > 0 and fgroup not in _gids:
             fgroup = 0
+        # 当前生效方案映射：单设备非空覆盖 → 分组模板 → 全局默认（行展示与 ftpl 筛选共用）
+        _tlist_all = self.template_list()
+        _tpl_names = {int(t['id']): str(t['name'] or '') for t in _tlist_all}
+        _tpl_clean = {}
+        for _t in _tlist_all:
+            try:
+                _tj = json.loads(_t['json'] or '{}')
+            except Exception:
+                _tj = {}
+            _tpl_clean[int(_t['id'])] = _cfg_json_clean(_tj if isinstance(_tj, dict) else {})
+        _gtpl_map = {int(g['id']): int(g['template_id'] or 0) for g in glist}
+        _ov_map = {}
+        try:
+            for _orow in q("SELECT device_id, json FROM device_cfg WHERE json IS NOT NULL AND json<>''"):
+                try:
+                    _oj = json.loads(_orow['json'] or '{}')
+                except Exception:
+                    _oj = {}
+                if isinstance(_oj, dict) and _cfg_norm_dict(_oj):
+                    _ov_map[_orow['device_id']] = _cfg_json_clean(_oj)
+        except Exception:
+            _ov_map = {}
+
+        def _plan_of(did, group_id):
+            gtid = _gtpl_map.get(int(group_id or 0), 0)
+            gj = _ov_map.get(did)
+            if gj is not None:
+                _mtid = 0
+                for _tid2, _cj in _tpl_clean.items():
+                    if _cj == gj:
+                        _mtid = _tid2
+                        break
+                return ((_tpl_names.get(_mtid) or '自定义配置') if _mtid else '自定义配置', '单设备覆盖', _mtid, True)
+            if gtid and gtid in _tpl_names:
+                return (_tpl_names[gtid], '分组默认', gtid, False)
+            return ('全局默认', '全局默认', 0, False)
+
+        ftpl = (qs.get('ftpl') or [''])[0].strip()[:32]
+        if not (ftpl in ('', 'custom', 'global') or (ftpl.isdigit() and int(ftpl) > 0 and int(ftpl) in _tpl_names)):
+            ftpl = ''
+        _ftpl_dids = None
+        if ftpl:
+            _ftpl_dids = []
+            for _dr in q('SELECT device_id, group_id FROM devices WHERE approved=1'):
+                _bid, _src, _mtid, _isov = _plan_of(_dr['device_id'], _dr['group_id'])
+                if ftpl == 'custom' and _isov:
+                    _ftpl_dids.append(_dr['device_id'])
+                elif ftpl == 'global' and (not _isov) and _mtid == 0:
+                    _ftpl_dids.append(_dr['device_id'])
+                elif ftpl.isdigit() and (not _isov) and _mtid == int(ftpl):
+                    _ftpl_dids.append(_dr['device_id'])
         st = (qs.get("st") or [""])[0]
         if st not in ("online", "offline"):
             st = ""
@@ -7370,14 +7613,14 @@ class H(BaseHTTPRequestHandler):
 
         # 导出 CSV：保留当前筛选 / 排序（参数与 page_devices 的 q/fgroup/st/sort/dir 完全一致）
         csv_pairs = [("q", kw), ("fgroup", str(fgroup) if fgroup else ""), ("st", st), ("fver", fver),
-                     ("fcfg", fcfg), ("alert", alert),
+                     ("fcfg", fcfg), ("alert", alert), ("ftpl", ftpl),
                      ("sort", sort), ("dir", dr)]
         csv_url = "/devices.csv" + ("?" + urlencode([(k, v) for k, v in csv_pairs if v])
                                     if any(v for _, v in csv_pairs) else "")
 
         def durl(page_no=1, **over):
             kv = {"q": kw, "fgroup": (str(fgroup) if fgroup else ""), "st": st, "fver": fver,
-                  "fcfg": fcfg, "alert": alert,
+                  "fcfg": fcfg, "alert": alert, "ftpl": ftpl,
                   "sort": sort, "dir": dr, "auto": (str(auto) if auto else "")}
             kv.update(over)
             kvs = [(k, v) for k, v in kv.items() if v != ""]
@@ -7425,6 +7668,13 @@ class H(BaseHTTPRequestHandler):
         # 告警筛选（alert=hot|temp|low|offline|any）统一由 _devices_where → _alert_filter_ids → _alert_scan 唯一来源：
         # hot/temp/low 只保留在线对应 kind 且未确认（ack/mute 期内 _alert_scan 不返回）；offline 只保留离线未确认；any 全部未确认项。
         wsql, a = self._devices_where(kw, fgroup, st, fver, fcfg, alert=alert, tnow=cut)
+        a = list(a)
+        if _ftpl_dids is not None:
+            if _ftpl_dids:
+                wsql += " AND d.device_id IN (%s)" % ",".join("?" * len(_ftpl_dids))
+                a = a + list(_ftpl_dids)
+            else:
+                wsql += " AND 1=0"
         total = q("SELECT COUNT(*) c FROM devices d WHERE " + wsql, tuple(a), one=True)["c"]
         pages = max(1, (total + per - 1) // per)
         try:
@@ -7625,40 +7875,50 @@ class H(BaseHTTPRequestHandler):
                 )
             if not a_ops:
                 a_ops = '<span class="dim">只读角色</span>'
+            _btxt, _bsrc, _mtid, _isov = _plan_of(r['device_id'], r['group_id'])
+            _cfg_cls = 'tpl-badge own' if _isov else 'tpl-badge'
+            _raw_did = str(r['device_id'] or '')
+            _short_id = (_raw_did[:10] + '…') if len(_raw_did) > 10 else _raw_did
+            _sub_txt = ((nm + ' · ') if nm else '') + _short_id
+            _nt_cls = 'in in-note has-note' if nt else 'in in-note'
+            _old_pill = '<span class="old-pill">旧版</span>' if ((not av) or (latest_apk and av != latest_apk)) else ''
+            _tr_cls = '<tr>' if live else '<tr class="is-off">'
             act.append(
-                '<tr>'
-                '<td class="ck">' + ck_h + '</td>'
-                '<td class="c-dev">'
-                '<input form="' + fid + '" type="text" name="name" value="' + html.escape(nm)
+                _tr_cls
+                + '<td class="ck">' + ck_h + '</td>'
+                + '<td class="c-dev">'
+                + '<input form="' + fid + '" type="text" name="name" value="' + html.escape(nm)
                 + '" placeholder="ADB 序列号" maxlength="32" class="in in-nm" aria-label="ADB 序列号（' + did + '）"' + _ro + '>'
-                '<span class="did" title="APK 设备号">' + did
+                + '<span class="did" title="APK 设备号">' + did
                 + ' <a class="dtl" href="/device?id=' + html.escape(quote(r["device_id"], safe=""))
                 + '" title="查看该设备详情">详情</a></span></td>'
-                '<td><select form="' + fid + '" name="group_id" class="in in-grp" aria-label="分组（' + did + '）"' + _ro + '>'
+                + '<td><select form="' + fid + '" name="group_id" class="in in-grp" aria-label="分组（' + did + '）"' + _ro + '>'
                 + gopts_for(r["group_id"] or 0) + '</select></td>'
-                '<td><input form="' + fid + '" type="text" name="pos" value="' + (str(int(r["pos"] or 0)) if int(r["pos"] or 0) else "")
+                + '<td><input form="' + fid + '" type="text" name="pos" value="' + (str(int(r["pos"] or 0)) if int(r["pos"] or 0) else "")
                 + '" inputmode="numeric" pattern="[0-9]*" maxlength="5" placeholder="—" class="in in-pos" aria-label="位置（' + did + '）"' + _ro + '></td>'
-                '<td><input form="' + fid + '" type="text" name="note" value="' + html.escape(nt)
-                + '" placeholder="添加备注" maxlength="120" class="in in-note" aria-label="备注（' + did + '）"' + _ro + '></td>'
-                '<td class="c-model" title="' + apk_t + '"><span class="mm" title="' + mm_v + '">' + mm_h
-                + '</span><span class="sub">' + apk_h + '</span></td>'
-                '<td class="num c-met"><div class="mt">' + self.pct(r["cpu"]) + '</div></td>'
-                '<td class="num c-met"><div class="mt">' + self.pct(r["mem"]) + '</div></td>'
-                '<td class="num c-met"><div class="mt">' + self.pct(r["disk"]) + '</div></td>'
-                '<td class="num c-temp">' + t_h + '</td>'
-                '<td class="num c-bat">' + b_h + '</td>'
-                '<td class="c-state">' + st_h + '</td>'
-                '<td class="num dim" title="' + age_t + '">' + age_s + '</td>'
-                '<td class="ops"><div class="opsrow">'
+                + '<td class="c-note"><input form="' + fid + '" type="text" name="note" value="' + html.escape(nt)
+                + '" placeholder="添加备注" maxlength="120" class="' + _nt_cls + '" aria-label="备注（' + did + '）"' + _ro + '>'
+                + '<span class="nid-sub" title="' + html.escape(_sub_txt, quote=True) + '">' + html.escape(_sub_txt) + '</span></td>'
+                + '<td class="c-model" title="' + html.escape(apk_t, quote=True) + '"><span class="mm" title="' + mm_v + '">' + mm_h
+                + '</span><span class="sub">' + apk_h + '</span>' + _old_pill + '</td>'
+                + '<td class="c-cfg"><span class="' + _cfg_cls + '">' + html.escape(_btxt) + '</span><span class="src-sub">' + _bsrc + '</span></td>'
+                + '<td class="num c-met"><div class="mt">' + self.pct(r["cpu"]) + '</div></td>'
+                + '<td class="num c-met"><div class="mt">' + self.pct(r["mem"]) + '</div></td>'
+                + '<td class="num c-met"><div class="mt">' + self.pct(r["disk"]) + '</div></td>'
+                + '<td class="num c-temp">' + t_h + '</td>'
+                + '<td class="num c-bat">' + b_h + '</td>'
+                + '<td class="c-state">' + st_h + '</td>'
+                + '<td class="num dim" title="' + age_t + '">' + age_s + '</td>'
+                + '<td class="ops"><div class="opsrow">'
                 + a_ops + '</div></td></tr>'
             )
         if not act:
-            if kw or fgroup or st or fver or fcfg or alert:
-                act.append('<tr><td colspan="14" class="emptycell"><div class="empty">' + ICO_EMPTY
+            if kw or fgroup or st or fver or fcfg or alert or ftpl:
+                act.append('<tr><td colspan="15" class="emptycell"><div class="empty">' + ICO_EMPTY
                            + '<div><b>没有符合条件的已认证设备</b><span>当前筛选没有命中任何设备。'
                            + '<a href="/devices">清除筛选</a></span></div></div></td></tr>')
             else:
-                act.append('<tr><td colspan="14" class="emptycell"><div class="empty">' + ICO_EMPTY
+                act.append('<tr><td colspan="15" class="emptycell"><div class="empty">' + ICO_EMPTY
                            + '<div><b>还没有已认证设备</b><span>安装 APK 并接入后，设备会先出现在「待认证」，批准后显示在这里。</span></div></div></td></tr>')
 
         # ---- 表头：首列「ADB 序列号 / APK 设备号」双排序（name、device）；其余列照旧，aria-sort 保持 ----
@@ -7675,7 +7935,7 @@ class H(BaseHTTPRequestHandler):
 
         first_on = sort in ("name", "device")
         first_aria = ("ascending" if dr == "asc" else "descending") if first_on else "none"
-        ths = ['<th class="ck" scope="col"><span class="sr">选择</span></th>',
+        ths = ['<th class="ck" scope="col"><input type="checkbox" id="dev-ck-all" aria-label="全选本页"></th>',
                '<th class="c-dev%s" scope="col" aria-sort="%s"><span class="thduo">%s'
                '<span class="sep" aria-hidden="true">/</span>%s</span></th>'
                 % (" on" if first_on else "", first_aria, th_link("name", "ADB 序列号"), th_link("device", "APK 设备号"))]
@@ -7689,6 +7949,7 @@ class H(BaseHTTPRequestHandler):
             ths.append('<th class="%s%s" scope="col" aria-sort="%s">%s</th>'
                        % (cls, " on" if on else "", aria, th_link(key, label)))
         ths.append('<th class="ops" scope="col">操作</th>')
+        ths.insert(6, '<th class="c-cfg" scope="col">当前方案</th>')
         active_head = "".join(ths)
 
         # ---- 页码条：首页 / 上一页 / 当前±2 / 下一页 / 尾页，全部保留 q/fgroup/st/sort/dir ----
@@ -7739,6 +8000,11 @@ class H(BaseHTTPRequestHandler):
             '<a class="fchip%s" href="%s" title="配置已变更、设备尚未按新配置上报（点击按待生效筛选）">配置待生效 %d</a>'
             % (" on" if fcfg == "pending" else "",
                html.escape(durl(1, fcfg=("" if fcfg == "pending" else "pending"))), cnt_cfg_pending))
+        ftpl_opts = ''.join([
+            '<option value=""%s>全部方案</option>' % (' selected' if not ftpl else ''),
+            '<option value="global"%s>全局默认（未绑定方案）</option>' % (' selected' if ftpl == 'global' else ''),
+            '<option value="custom"%s>单设备自定义覆盖</option>' % (' selected' if ftpl == 'custom' else ''),
+        ] + ['<option value="%d"%s>%s</option>' % (int(t['id']), ' selected' if ftpl == str(int(t['id'])) else '', html.escape(str(t['name'] or ''))) for t in _tlist_all])
         # Alert filter dropdown + removable chip; links inherit q/fgroup/st/fver/fcfg/auto.
         _alabels = [("", "全部告警"), ("hot", "高负载"), ("temp", "过热"), ("low", "低电量"),
                     ("offline", "离线告警"), ("any", "任一告警")]
@@ -7768,6 +8034,12 @@ class H(BaseHTTPRequestHandler):
         if fcfg == "pending":
             fchips.append('<a class="fchip" href="%s" title="移除配置待生效筛选">配置待生效<span class="x" aria-hidden="true">×</span></a>'
                           % html.escape(durl(1, fcfg="")))
+        if ftpl:
+            _ftpl_lab = {'global': '全局默认（未绑定方案）', 'custom': '单设备自定义覆盖'}.get(ftpl)
+            if _ftpl_lab is None and ftpl.isdigit():
+                _ftpl_lab = _tpl_names.get(int(ftpl), ftpl)
+            fchips.append('<a class="fchip" href="%s" title="移除当前方案筛选">方案：%s<span class="x" aria-hidden="true">×</span></a>'
+                          % (html.escape(durl(1, ftpl="")), html.escape(_ftpl_lab or ftpl)))
         if fchips:
             fchips.append('<a class="fchip clr" href="/devices" title="清除全部筛选">清除全部</a>')
             fchips_html = "".join(fchips)
@@ -8023,6 +8295,7 @@ class H(BaseHTTPRequestHandler):
             "ACTIVE_HEAD": active_head, "PAGER": pager,
             "FQ": html.escape(kw), "FGROUP_OPTS": "".join(fopts), "ST_OPTS": st_opts,
             "FVER_OPTS": fver_opts, "FCFG_OPTS": fcfg_opts, "ALERT_OPTS": alert_opts, "CFG_PENDING_LINK": cfg_pending_link,
+            "FTPL_OPTS": ftpl_opts, "PEND_OPEN": (" open" if int(tot["p"] or 0) > 0 else ""),
             "FCHIPS": fchips_html, "SORT": sort, "DIR": dr, "F_ALERT": html.escape(alert),
             "BULKBAR": bulkbar, "BATCHBAR": batchbar, "REGKEY_ROT": _regkey_rot,
             "CSV_URL": html.escape(csv_url), "BANNER": banner_html,
@@ -8044,7 +8317,7 @@ class H(BaseHTTPRequestHandler):
                 "html": _repl["RESULTS"],
                 "opts": {"fgroup": _repl["FGROUP_OPTS"], "st": _repl["ST_OPTS"],
                          "fver": _repl["FVER_OPTS"], "alert": _repl["ALERT_OPTS"],
-                         "fcfg": _repl["FCFG_OPTS"]},
+                         "fcfg": _repl["FCFG_OPTS"], "ftpl": _repl["FTPL_OPTS"]},
                 "q": kw, "sort": sort, "dir": dr,
             })
         body = tpl("devices.html", _repl)
@@ -8653,11 +8926,47 @@ class H(BaseHTTPRequestHandler):
         tplwarn = "" if tpls else (
             '<div class="dw-empty dw-empty-inline"><b>还没有模板</b>'
             '<span>先到 <a href="/templates">「模板」页</a> 新建模板，再回来下发。</span></div>')
+        _uc_map = {}
+        try:
+            for _gr in q('SELECT name, template_id FROM groups WHERE template_id<>0 ORDER BY sort, id'):
+                _k = int(_gr['template_id'] or 0)
+                if _k:
+                    _uc_map.setdefault(_k, []).append(str(_gr['name'] or ''))
+        except Exception:
+            _uc_map = {}
+        _tcards = []
+        for t in tpls:
+            _tid_i = int(t['id'])
+            try:
+                _tj = json.loads(t['json'] or '{}')
+            except Exception:
+                _tj = {}
+            if not isinstance(_tj, dict):
+                _tj = {}
+            def _cv(k, _j=_tj):
+                v = _j.get(k)
+                if v in (None, ''):
+                    v = _base_d.get(k)
+                return '' if v is None else str(v)
+            _rt = _cv('rtmp') or '继承全局默认（未设置推流地址）'
+            _res = '%s×%s' % (_cv('width') or '—', _cv('height') or '—')
+            _br = _cv('bitrate_kbps') or '—'
+            _fps = _cv('fps') or '—'
+            _gs = '、'.join(x for x in _uc_map.get(_tid_i, []) if x) or '未绑定分组'
+            _q = lambda v: html.escape(str(v or ''), quote=True)
+            _tcards.append(
+                '<label class="dtc-card"><input type="radio" class="dtc-radio" name="template_id" form="apply" value="%d" required '
+                'data-name="%s" data-rtmp="%s" data-res="%s" data-br="%s" data-fps="%s" data-groups="%s">'
+                '<span class="dtc-body"><span class="dtc-title">%s</span><span class="dtc-rtmp">%s</span>'
+                '<span class="dtc-params">%s · %s kbps · %s fps</span><span class="dtc-groups">绑定分组：%s</span></span></label>'
+                % (_tid_i, _q(t['name']), _q(_rt), _q(_res), _q(_br), _q(_fps), _q(_gs),
+                   _q(t['name']), _q(_rt), _q(_res), _q(_br), _q(_fps), _q(_gs)))
+        tpl_cards = ''.join(_tcards)
         dcount = q("SELECT COUNT(*) c FROM devices WHERE approved=1", one=True)["c"]
         body = tpl("dispatch.html", {"USERMENU": self.umenu(u), "NAV": self.nav_html(u["role"], "/dispatch"),
                                      "CSRF": u["csrf"], "BANNER": banner,
                                      "TCOUNT": str(len(tpls)), "DCOUNT": str(dcount), "TOTAL": str(total),
-                                     "TPLOPTS": tplopts, "TPLWARN": tplwarn,
+                                     "TPLOPTS": tplopts, "TPLWARN": tplwarn, "TPL_CARDS": tpl_cards,
                                      "GCHECKS": "".join(gchecks), "TPLROWS": "".join(trows),
                                      "DROWS": "".join(dtrs), "PAGER": pager,
                                      "FQ": html.escape(kw), "FGROUP_OPTS": "".join(fopts), "ST_OPTS": st_opts,
@@ -8954,7 +9263,7 @@ class H(BaseHTTPRequestHandler):
                     '<form class="tc-dup" method="post" action="/templates/duplicate">'
                     f'<input type="hidden" name="csrf" value="{csrf}">'
                     f'<input type="hidden" name="id" value="{tid}">'
-                    '<button class="mini" title="复制一份此模板：新模板不绑定任何分组">复制</button>'
+                    '<button class="mini" title="复制一份此模板：新模板不绑定任何分组">另存副本</button>'
                     '</form>'
                     '<form class="tc-del" method="post" action="/templates/delete">'
                     f'<input type="hidden" name="csrf" value="{csrf}">'
@@ -8977,7 +9286,7 @@ class H(BaseHTTPRequestHandler):
                 '</div>'
                 + use_html +
                 '<div class="tc-badges">' + "".join(bds) + '</div>'
-                f'<form class="tc-form" id="tf-{tid}" method="post" action="/templates/save">'
+                f'<details class="tc-editfold"><summary class="tc-edit-sum">编辑参数</summary><form class="tc-form" id="tf-{tid}" method="post" action="/templates/save">'
                 f'<input type="hidden" name="csrf" value="{csrf}">'
                 f'<input type="hidden" name="id" value="{tid}">'
                 + _scre_hidden +
@@ -9015,7 +9324,7 @@ class H(BaseHTTPRequestHandler):
                 '</div>'
                 '<div class="tc-foot"><span class="hint">保存后，绑定此模板的分组设备下次心跳生效。</span>'
                 + save_btn + '</div>'
-                '</form></article>'
+                '</form></details></article>'
             )
         if not rows:
             rows.append(
@@ -9050,7 +9359,27 @@ class H(BaseHTTPRequestHandler):
             banner = ""
         if not can_dispatch:
             banner += '<div class="flash ro">只读角色：可查看模板，不能修改。</div>'
+        _gopts_tpl = ''.join('<option value="%d">%s（%d 台）</option>' % (int(g['id']), esc(g['name']), int(g['cnt'] or 0)) for g in self.group_list())
+        _diff_keys = ['rtmp', 'width', 'height', 'fps', 'bitrate_kbps', 'codec', 'gop', 'report_sec',
+                      'cpu_limit', 'temp_limit', 'battery_stop', 'auto_start', 'reconnect', 'screen_off']
+        def _only_known(d0):
+            return {k: d0[k] for k in _diff_keys if isinstance(d0, dict) and d0.get(k) is not None}
+        _diff_arr = [{'id': 0, 'name': '全局默认（兜底）', 'groups': [], 'cfg': _only_known(base_d), 'eff': _only_known(base_d)}]
+        for _t in tlist:
+            try:
+                _jj = json.loads(_t['json'] or '{}')
+            except Exception:
+                _jj = {}
+            if not isinstance(_jj, dict):
+                _jj = {}
+            _eff_d = dict(base_d)
+            _eff_d.update({k: v for k, v in _jj.items() if v not in (None, '')})
+            _diff_arr.append({'id': int(_t['id']), 'name': str(_t['name'] or ''),
+                              'groups': list(use_map.get(int(_t['id'])) or []),
+                              'cfg': _only_known(_jj), 'eff': _only_known(_eff_d)})
+        _diff_json = json.dumps(_diff_arr, ensure_ascii=False).replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026')
         body = tpl("templates.html", {
+            "GROUP_OPTS": _gopts_tpl, "DIS": dis, "TPL_DIFF_JSON": _diff_json,
             "USERMENU": self.umenu(u), "NAV": self.nav_html(u["role"], "/templates"),
             "CSRF": csrf, "BANNER": banner, "ROWS": "".join(rows),
             "NEWTPL_HIDE": "" if can_dispatch else " hidden",
@@ -9480,6 +9809,12 @@ class H(BaseHTTPRequestHandler):
             finally:
                 try:
                     con.close()
+                except Exception:
+                    pass
+            if not unchanged and gid > 0:
+                try:
+                    _gd = [r['device_id'] for r in q('SELECT device_id FROM devices WHERE group_id=? AND approved=1', (gid,))]
+                    _push_fleet_sync(_gd, u['username'])
                 except Exception:
                     pass
             if unchanged:
@@ -10381,15 +10716,19 @@ class H(BaseHTTPRequestHandler):
                 if _r["device_id"] not in _tgt_seen:
                     _tgt_seen.add(_r["device_id"])
                     _tgt.append(_r["device_id"])
+        try:
+            _push_fleet_sync(_tgt, u['username'])
+        except Exception:
+            pass
         _tnow_d = now()
         _cnt_pend, _cnt_pend_off = 0, 0
         for _i in range(0, len(_tgt), 300):
             _ch = _tgt[_i:_i + 300]
-            for _r in q("SELECT device_id, last_seen, online_win, cfg_changed_at, cfg_version, cfg_applied_version, cfg_acked_at FROM devices "
+            for _r in q("SELECT device_id, approved, last_seen, online_win, cfg_changed_at, cfg_version, cfg_applied_version, cfg_acked_at FROM devices "
                         "WHERE device_id IN (%s)" % ",".join("?" * len(_ch)), tuple(_ch)):
                 if _cfg_pending_row(_r):
                     _cnt_pend += 1
-                    if not _device_online(_(r["approved"] if "approved" in r.keys() else 1), _r["last_seen"], _r["online_win"], _tnow_d):
+                    if not _device_online(_r["approved"] if "approved" in _r.keys() else 1, _r["last_seen"], _r["online_win"], _tnow_d):
                         _cnt_pend_off += 1
         _cnt_line = "已下发 %d 台：待生效 %d（其中离线 %d）" % (len(_tgt), _cnt_pend, _cnt_pend_off)
         parts = []   # 页面提示（保持简短，会进重定向 URL）
@@ -10420,7 +10759,7 @@ class H(BaseHTTPRequestHandler):
             # 审计 detail 用 name（device_id）格式（前 20 台），不再只有显示名（ADB 序列号）导致回溯不到 device_id
             _aparts.append("设备 %s" % self._dev_brief(vdids, 20))
         audit(u["username"], "一键下发模板", target=t["name"],
-              detail="模板 %s · %s%s · %s · 下次心跳生效" % (
+              detail="模板 %s · %s%s · %s · 内网已尝试主动推送，其余下次心跳生效" % (
                   t["name"], _cnt_line, " + ".join(_aparts),
                   "（含全选筛选结果展开）" if selall else ""), ip=ip)
         msg = ("已下发模板「%s」：%s。下次心跳内生效；%s；设备页可按待生效筛选（同选分组与设备时，显式选中的设备优先：保留并写入本次覆盖，不被分组清空）"
@@ -10824,6 +11163,39 @@ class H(BaseHTTPRequestHandler):
         # 带 undo 参数：页面顶部会出一条「撤销」条（app.js 几秒后自动淡出）
         return self.redirect(_with_flash(back, "info", msg) + "&" + urlencode(
             {"undo": "1", "undo_did": did, "undo_kinds": ",".join(kinds)}))
+
+    def do_alerts_monpause(self, form, u):
+        """暂停 / 恢复离线设备的告警监控：需要 approve 权限；暂停只影响离线告警（不进需关注、不推送），
+        设备恢复上报（心跳）时 mon_paused 自动清 0。支持 pause / resume / resume_all。"""
+        if "approve" not in PERM.get(u["role"], set()):
+            return self._send(403, "forbidden", "text/plain; charset=utf-8")
+        ip = client_ip(self)
+        mode = (form.get("mode") or [""])[0].strip().lower()
+        did = (form.get("device_id") or [""])[0].strip()
+        back = self._safe_back((form.get("back") or [""])[0], allow=("/",), default="/")
+        if mode not in ("pause", "resume", "resume_all"):
+            return self.redirect(_with_flash(back, "err", "未知的暂停监控操作"))
+        if mode == "resume_all":
+            gid = fint(form, "gid")
+            if gid > 0:
+                n = q("UPDATE devices SET mon_paused=0 WHERE approved=1 AND mon_paused=1 AND group_id=?", (gid,))
+            else:
+                n = q("UPDATE devices SET mon_paused=0 WHERE approved=1 AND mon_paused=1")
+            audit(u["username"], "恢复离线告警监控", target="%d 台" % (int(n or 0)),
+                  detail="一键恢复当前范围暂停监控设备", ip=ip)
+            return self.redirect(_with_flash(back, "info", "已恢复 %d 台设备的告警监控" % int(n or 0)))
+        if not did:
+            return self.redirect(_with_flash(back, "err", "参数缺失：缺少设备 ID"))
+        d = q("SELECT device_id, name FROM devices WHERE device_id=? AND approved=1", (did,), one=True)
+        if not d:
+            return self.redirect(_with_flash(back, "err", "设备不存在或未认证"))
+        val = 1 if mode == "pause" else 0
+        q("UPDATE devices SET mon_paused=? WHERE device_id=? AND approved=1", (val, did))
+        act = "暂停离线告警监控" if mode == "pause" else "恢复离线告警监控"
+        audit(u["username"], act, target=did,
+              detail=((d["name"] or "").strip() or did) + (" · 暂停期间离线不再提醒，恢复上报自动恢复" if mode == "pause" else " · 已恢复告警监控"), ip=ip)
+        msg = ("已暂停该设备离线监控（恢复上报后自动恢复）" if mode == "pause" else "已恢复该设备告警监控")
+        return self.redirect(_with_flash(back, "info", msg))
 
     def do_password(self, form, u):
         old = (form.get("old") or [""])[0]

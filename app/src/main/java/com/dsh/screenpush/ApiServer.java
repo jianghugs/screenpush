@@ -216,6 +216,27 @@ public class ApiServer {
                     }
                     json(s, 405, err("method_not_allowed", "用 GET/PUT"));
                     return;
+                case "/fleet/sync":
+                    // 局域网可调用（不限回环）：供 fleet-web 下发模板后主动触发一次上报并拉取/应用最新 config。
+                    // Origin / Sec-Fetch-Site 与 Content-Type 检查沿用上方全局规则（urllib 不带 Origin，正常放行）。
+                    if (!"POST".equals(method)) { json(s, 405, err("method_not_allowed", "用 POST")); return; }
+                    try {
+                        boolean queued = FleetReporter.requestSync(app);
+                        JSONObject ok = new JSONObject();
+                        ok.put("code", 0);
+                        ok.put("ok", true);
+                        if (queued) ok.put("queued", true); else ok.put("already_running", true);
+                        json(s, 200, ok);
+                    } catch (Throwable t) {
+                        String msg = t.getClass().getSimpleName()
+                                + (t.getMessage() != null ? ": " + t.getMessage() : "");
+                        JSONObject e = new JSONObject();
+                        e.put("code", 500);
+                        e.put("ok", false);
+                        e.put("msg", msg);
+                        json(s, 500, e);
+                    }
+                    return;
                 case "/config":
                     if ("GET".equals(method)) { json(s, 200, configJson()); return; }
                     if ("PUT".equals(method) || "POST".equals(method)) { json(s, 200, saveConfigJson(bodyText)); return; }
